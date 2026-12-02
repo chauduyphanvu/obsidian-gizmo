@@ -138,6 +138,26 @@ test("a shortcut reading $this runs with the app note as $this, as its panel doe
   assert.deepEqual(t.out.apps, [], "nothing opened the app");
 });
 
+test("a shortcut saves a property its app note doesn't have as empty, a list as a list, and says why when it can't use the property", async () => {
+  const fm = { app: "Walk", panels: [{ view: "button", label: "Walked", save: "walks", row: { kind: "walk", city: "$this.city" }, shortcut: "walked" }] };
+  const t = fakeBackground({ "Apps/Walk.md": { fm } });
+  await t.bg.start();
+  await t.bg.runCommand("Apps/Walk.md:walked");
+  assert.deepEqual(t.f.files.get("Apps/Walk data.md")?.fm?.walks, [{ kind: "walk", city: null, at: savedAt("2026-11-18T12:00") }]);
+
+  const list = fakeBackground({ "Apps/Walk.md": { fm: { ...fm, city: ["Oslo", "Bergen"] } } });
+  await list.bg.start();
+  await list.bg.runCommand("Apps/Walk.md:walked");
+  assert.deepEqual(list.f.files.get("Apps/Walk data.md")?.fm?.walks, [{ kind: "walk", city: ["Oslo", "Bergen"], at: savedAt("2026-11-18T12:00") }]);
+
+  const keys = fakeBackground({ "Apps/Walk.md": { fm: { ...fm, city: { name: "Oslo" } } } });
+  await keys.bg.start();
+  await keys.bg.runCommand("Apps/Walk.md:walked");
+  assert.deepEqual(keys.notices, ["“Walk”'s shortcut “walked” has a problem: row.city: $this.city is a set of keys; say which one, e.g. $this.city.id"]);
+  assert.equal(keys.f.files.get("Apps/Walk data.md"), undefined, "nothing saved");
+  assert.deepEqual(keys.out.apps, [], "opening the app would not answer it");
+});
+
 /** The parameters Obsidian hands the handler for a link: its own `action`, then the query's. */
 function paramsOf(link: string): Record<string, string> {
   const url = new URL(link);

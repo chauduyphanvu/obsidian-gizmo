@@ -218,7 +218,7 @@ export function fillBody(body: string, ctx: Row): string {
  * A value starting with `=` is a formula over the context, whose `$names` are `env.vars`; one that
  * doesn't compile was told when the app was checked, and gives nothing.
  */
-export function fillRow(templates: Record<string, string | number | boolean>, ctx: Row, env: FormulaEnv = { prev: undefined, vars: {}, now: new Date() }): Row {
+export function fillRow(templates: NonNullable<Panel["row"]>, ctx: Row, env: FormulaEnv = { prev: undefined, vars: {}, now: new Date() }): Row {
   return Object.fromEntries(Object.entries(templates).map(([key, t]) => {
     if (typeof t !== "string") return [key, t];
     const formula = rowFormula(t);
@@ -238,7 +238,7 @@ const blank = (v: unknown) => nothing(v) || v === "";
  * Why a row can't be saved: a `row:` formula that worked out to nothing, as when a value it reads is
  * empty or it divides by zero. Names the first such field, and what it reads that has no value.
  */
-function emptyFormula(templates: Record<string, string | number | boolean>, given: Row, ctx: Row, vars: Readonly<Record<string, unknown>>): string | undefined {
+function emptyFormula(templates: NonNullable<Panel["row"]>, given: Row, ctx: Row, vars: Readonly<Record<string, unknown>>): string | undefined {
   for (const [field, t] of Object.entries(templates)) {
     const text = rowFormula(t);
     if (text === undefined || !nothing(given[field])) continue;
@@ -381,7 +381,7 @@ export async function runActions(p: Panel, input: Row, deps: ActionDeps): Promis
     }
     if (p.append) {
       // The row's values are added after filling, so they are never read as placeholders themselves.
-      const fields = Object.entries(row).map(([k, v]) => `${k}: ${oneLine(String(v))}`).join(", ");
+      const fields = Object.entries(row).filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => `${k}: ${oneLine(Array.isArray(v) ? v.join(", ") : String(v))}`).join(", ");
       const line = p.line !== undefined ? fillLine(p.line, ctx) : `${fillLine("- {date} {time}", ctx)}${fields ? ` ${fields}` : ""}`;
       const into = appendPath(p.append);
       const created = await deps.appendLine(into, line);

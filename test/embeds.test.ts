@@ -6,7 +6,8 @@ import { HostedApp, Memories, blockKey, parseHosted } from "../src/hosted.ts";
 import { dropGrants, moveGrants } from "../src/grants.ts";
 import { SAVE_THIS_HOSTED, readSpec, resolvePanel } from "../src/spec.ts";
 import { permissionsOf } from "../src/permissions.ts";
-import { fakeEnv, listsIn } from "./support/fakes.ts";
+import { addLine } from "./support/addline.ts";
+import { fakeEnv, listsIn, savedAt } from "./support/fakes.ts";
 
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 10)); };
 const text = (el: Element | null | undefined) => el?.textContent ?? "";
@@ -61,6 +62,43 @@ test("a block holds an app's keys, or a link to an app and the panels to show", 
   assert.deepEqual(parseHosted({ app: "[[Meds]]", view: "number" }), { error: 'beside app: "[[Meds]]" only panels can go' });
   assert.deepEqual(parseHosted({ app: "[[Meds]]", panels: "Took meds" }), { error: "panels must be a list of panel titles, e.g. panels: [Took meds]" });
   assert.deepEqual(parseHosted("view: countdown"), { error: "a gizmo block holds an app's keys, e.g. view: countdown" });
+});
+
+test("an embedded form makes the note its row gives, also where $this reads a property the note with the block doesn't have", async () => {
+  const at = savedAt("2026-11-18T12:00");
+  for (const [fields, row, saved] of [
+    // A row's name only names the file, so without the rest of the row nothing but `at` was left.
+    [{ name: "text" }, { name: "{name}", status: "idea", project: "$this.project" }, { status: "idea" }],
+    [{ title: "text" }, { heading: "{title}", name: "{title}", status: "idea", project: "$this.project" }, { heading: "Tea", status: "idea" }],
+  ] as const) {
+    const A = "Apps/A.md";
+    const notes = { [A]: { fm: { app: "x", project: "Alpha", panels: [{ view: "form", label: "new-note", save: "Gizmo/Notes/", fields, row }] } } };
+    const made = (t: ReturnType<typeof fakeEnv>) => t.f.files.get("Gizmo/Notes/Tea.md")?.fm;
+    const inB = async (fm: Record<string, unknown>) => {
+      const t = embed({ app: "[[A]]", panels: ["new-note"] }, { ...notes, [HOST]: { fm } });
+      await settle();
+      addLine(t.root, "Tea");
+      await settle();
+      return made(t);
+    };
+    const inTab = async (more: Record<string, unknown>) => {
+      const t = fakeEnv({ [A]: { fm: { ...notes[A].fm, ...more } } });
+      const root = document.createElement("div");
+      document.body.appendChild(root);
+      const c = new AppController(root, A, t.env);
+      c.load();
+      await settle();
+      addLine(root, "Tea");
+      await settle();
+      c.dispose();
+      return made(t);
+    };
+    assert.deepEqual(await inTab({}), { ...saved, project: "Alpha", at }, "in the app's own tab");
+    assert.deepEqual(await inTab({ project: undefined }), { ...saved, project: null, at }, "in the tab of an app without the property");
+    assert.deepEqual(await inB({}), { ...saved, project: null, at }, "in a note without the property");
+    assert.deepEqual(await inB({ project: null }), { ...saved, project: null, at }, "in a note whose property is empty");
+    assert.deepEqual(await inB({ project: "Beta" }), { ...saved, project: "Beta", at }, "in a note with the property");
+  }
 });
 
 test("an embed draws its panels; its identity is its note and its block's text", async () => {
