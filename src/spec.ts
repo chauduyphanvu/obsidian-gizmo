@@ -71,7 +71,8 @@ export interface Panel {
   compute?: Record<string, string | number>;
   select?: string;
   action?: string;
-  row?: Record<string, string | number | boolean>;
+  /** A value that was one whole `$reference` keeps what it gave: nothing, or a list of values (see wholeRefs). */
+  row?: Record<string, string | number | boolean | null | (string | number | boolean)[]>;
   name?: string;
   template?: string;
   open?: string;
@@ -230,7 +231,8 @@ export function startingValues(defs: InputDef[], now: Date): Record<string, Inpu
  * The panel with these values filled in, checked. A name the panel reads that has no value yet (a
  * selection nobody made, an empty search box) leaves it `waiting` for that name. A value that can't
  * be used (a secret or a line break in typed text, a row where text goes) is an error, and the
- * panel isn't drawn.
+ * panel isn't drawn. A row value that reads nothing is saved empty, and one that reads a list is
+ * saved as the list; a header that reads nothing isn't sent.
  */
 export function resolvePanel(ps: PanelSpec, values: Readonly<Record<string, unknown>>): { panel?: Panel; errors: string[]; waiting?: string } {
   if (ps.inputs.length === 0) return { panel: ps.panel, errors: [] };
@@ -241,20 +243,54 @@ export function resolvePanel(ps: PanelSpec, values: Readonly<Record<string, unkn
   if (missing) return { errors: [missing] };
   const template = ps.inputs.includes(THIS) ? absentThis(ps.template, values[THIS]) : ps.template;
   const filled = resolveInputs(template, values, problems) as Record<string, unknown>;
+  const checked = wholeRefs(ps.template, filled, problems);
   if (problems.length) return { errors: problems };
-  const r = checkFilled(ps.template, filled, ps.strict);
+  const r = checkFilled(ps.template, checked, ps.strict);
   return r.panel ? { ...r, panel: keepRowTypes(r.panel, ps.template.row, filled.row) } : r;
 }
 
 /**
+ * `row` and `headers` with each value that was exactly one `$reference` ready to be checked: checking
+ * drops the whole key for one value that isn't text, and the panel would save or send something else.
+ * A row value that reads nothing, or a list of values, is checked as empty text (keepRowTypes puts back
+ * what it read) and a header that reads nothing is left out. A set of keys is added to `problems`, and
+ * so is a list where one value goes: a header, or a field of the kind or block the row is saved to,
+ * whose rows other apps and devices read as that field's type.
+ */
+function wholeRefs(t: Record<string, unknown>, filled: Record<string, unknown>, problems: string[]): Record<string, unknown> {
+  const out = { ...filled };
+  for (const key of ["row", "headers"]) {
+    const written = t[key];
+    const map = filled[key];
+    if (!isPlainObject(written) || !isPlainObject(map)) continue;
+    out[key] = Object.fromEntries(Object.entries(map).flatMap(([k, v]): [string, unknown][] => {
+      const ref = written[k];
+      if (!(ref instanceof InputRef)) return [[k, v]];
+      if (v === undefined || v === null) return key === "row" ? [[k, ""]] : [];
+      if (typeof v !== "object") return [[k, v]];
+      const list = Array.isArray(v) && v.every((x) => ["string", "number", "boolean"].includes(typeof x));
+      const typed = isPlainObject(t.targetFields) && Object.hasOwn(t.targetFields, k);
+      if (key === "row" && list && !typed) return [[k, ""]];
+      const name = `$${typedName(ref.input)}${ref.path ? `.${ref.path}` : ""}`;
+      problems.push(`${key}.${k}: ${name} is ${Array.isArray(v)
+        ? `a list${list ? `, and ${k} takes one value` : ""}; say which item, e.g. ${name}.0`
+        : `a set of keys; say which one, e.g. ${name}.id`}`);
+      return [[k, v]];
+    }));
+  }
+  return out;
+}
+
+/**
  * Checking makes every `row` value text. A value that was exactly one `$reference` keeps what the
- * reference gave, so a number picked from a row is saved as a number.
+ * reference gave, so a number picked from a row is saved as a number and a list as a list; one that
+ * gave nothing is saved as nothing, as a missing `{placeholder}` is.
  */
 function keepRowTypes(p: Panel, written: unknown, filled: unknown): Panel {
   if (!p.row || !isPlainObject(written) || !isPlainObject(filled)) return p;
   const typed = Object.keys(written).filter((k) => written[k] instanceof InputRef && k in p.row!);
   if (typed.length === 0) return p;
-  return { ...p, row: { ...p.row, ...Object.fromEntries(typed.map((k) => [k, filled[k] as string | number | boolean])) } };
+  return { ...p, row: { ...p.row, ...Object.fromEntries(typed.map((k) => [k, (filled[k] ?? null) as NonNullable<Panel["row"]>[string]])) } };
 }
 
 /**

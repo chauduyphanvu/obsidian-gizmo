@@ -261,6 +261,8 @@ export class Shortcuts {
     // Another app's trigger never opens an app: what it can't run is told instead.
     const triggered = chain !== undefined;
     if (!r.panel) {
+      // A value it was given can't be used, which no choice in the app answers.
+      if (r.waiting === undefined) return fail(`“${entry.name}”'s shortcut “${shortcut}” has a problem: ${r.errors.join("; ")}`);
       if (triggered) return fail(`${entry.name}: “${shortcut}” waits for a choice in the app, so it can't run from ${by(actor)}`);
       openApp(entry.path);
       return { ok: false, error: `“${shortcut}” waits for a choice in ${entry.name}` };

@@ -354,6 +354,8 @@ Push `/` to move to the first add line, when no field has focus. After a save, a
 
 Text in braces takes a value from the row, for example `{title}` or `{author_name.0}`.
 
+A `row` value that is only a name, for example `project: $this.project`, saves what the name gives. If the name gives nothing, for example because the note that shows the form has no `project` property, Gizmo saves the field empty. A list, for example `tags: $this.tags`, is saved as a list. A field of a kind or of a `data` block with `fields` takes one value, so there a list stops the panel. A set of keys always stops the panel. The error names the field and says how to pick one value, for example `$this.tags.0`. For `headers`, Gizmo does not send a header whose name gives nothing, and a list or a set of keys stops the panel.
+
 A `row` value that starts with `=` is a formula. Gizmo works it out when it saves the row:
 
 ```yaml

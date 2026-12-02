@@ -70,6 +70,22 @@ test("append, save to a list, notify: in that order, as before", async () => {
   assert.deepEqual(none.log.at(-1), "notify Couldn't save: disk full");
 });
 
+test("an appended line without line: leaves out the fields that have no value", async () => {
+  const row = async (p: Panel, input: Record<string, unknown>) => {
+    const { d, log } = deps();
+    await runActions(p, input, d);
+    return log[0];
+  };
+  const form = { view: "form", fields: { title: "text", kg: "number" }, append: "Daily" };
+  assert.equal(await row(panel(form), { title: "Tea", kg: null }), "append Daily.md: - 2026-11-18 12:00 title: Tea");
+  assert.equal(await row(panel(form), { title: "Tea", kg: 0 }), "append Daily.md: - 2026-11-18 12:00 title: Tea, kg: 0");
+  assert.equal(await row(panel(form), { title: "", kg: null }), "append Daily.md: - 2026-11-18 12:00 title: ");
+  assert.equal(await row(panel({ ...form, row: { gone: "{nope}" } }), { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00");
+  const s = readSpec({ app: "x", panels: [{ ...form, row: { heading: "{title}", project: "$this.project" } }] }, { path: "Apps/X.md" })!;
+  assert.equal(await row(resolvePanel(s.spec!.panels[0], { this: {} }).panel!, { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00 heading: Tea");
+  assert.equal(await row(resolvePanel(s.spec!.panels[0], { this: { project: ["a", "b"] } }).panel!, { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00 heading: Tea, project: a, b");
+});
+
 test("append takes a note's path typed plain or as a [[link]], and asks to write the note it writes", async () => {
   for (const append of ["Journal/Daily", "Journal/Daily.md", "[[Journal/Daily]]", "[[Journal/Daily|my day]]", " [[Journal/Daily#Log]] "]) {
     const { d, log } = deps();
@@ -125,10 +141,10 @@ test("row: a value that is exactly one $reference keeps the referenced value's t
   await runActions(p, { why: "too much" }, d);
   assert.deepEqual(data, { flagged: [{ amount: -489.99, paid: false, who: "Apple", id: "7", text: "-489.99 units", count: 3, literal: "5", why: "too much", at: savedAt("2026-11-18T12:00") }] });
 
-  // A row or a list where one value is expected is still the error it was.
+  // A list of values is saved as the list; a set of keys is an error, and there is no panel to save from.
   const only = r.spec!.panels[2];
-  assert.deepEqual(resolvePanel(only, { tx: { Amount: [1, 2] } }).errors, ['"row" has the wrong type (expected a set of name: text)']);
-  assert.deepEqual(resolvePanel(only, { tx: { Amount: { a: 1 } } }).errors, ['"row" has the wrong type (expected a set of name: text)']);
+  assert.deepEqual(resolvePanel(only, { tx: { Amount: [1, 2] } }).panel?.row, { amount: [1, 2] });
+  assert.deepEqual(resolvePanel(only, { tx: { Amount: { a: 1 } } }), { errors: ["row.amount: $tx.Amount is a set of keys; say which one, e.g. $tx.Amount.id"] });
 });
 
 test("save to a folder creates a note named from the row, never over an existing one", async () => {

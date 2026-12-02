@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseDuration, readSpec } from "../src/spec.ts";
+import { parseDuration, readSpec, resolvePanel } from "../src/spec.ts";
 import { describePermission, permissionsOf } from "../src/permissions.ts";
 
 test("a note without app is not an app", () => {
@@ -174,4 +174,66 @@ test("a request that carries a note's property, a picked row or what someone typ
   // A POST body's values are sent too.
   assert.deepEqual(perms({ inputs: { note: "text" }, panels: [{ view: "text", source: "https://hooks.example/in", body: { text: "$note" }, text: "{ok}" }] }),
     ["net:hooks.example", "post:hooks.example", "send:hooks.example|typed.note"]);
+});
+
+/** The app's last panel filled with these values, as it is drawn and as its saves and requests run. */
+const filled = (fm: Record<string, unknown>, values: Record<string, unknown>) => {
+  const r = readSpec({ app: "x", ...fm }, { path: "Apps/X.md" })!;
+  assert.deepEqual(r.errors, []);
+  return resolvePanel(r.spec!.panels.at(-1)!, values);
+};
+
+test("a row value that reads a property the note doesn't have is saved empty; the rest of the row stays", () => {
+  const row = { heading: "{title}", status: "idea", project: "$this.project", done: "$this.done" };
+  const form = { view: "form", fields: { title: "text" }, row };
+  for (const [what, panel] of [
+    ["a form that makes a note", { ...form, save: "Ideas/" }],
+    ["a form that saves to a list", { ...form, save: "ideas" }],
+    ["a button", { view: "button", label: "Go", save: "ideas", row: { ...row, heading: "x" } }],
+    ["a row action", { view: "table", source: "held", columns: ["title"], action: "Keep", save: "ideas", row }],
+  ] as const) {
+    for (const note of [{}, { project: null }]) {
+      const r = filled({ held: [{ title: "a" }], panels: [panel] }, { this: { ...note, done: true } });
+      assert.deepEqual(r.errors, [], what);
+      assert.deepEqual(Object.entries(r.panel?.row ?? {}), Object.entries({ ...panel.row, project: null, done: true }), what);
+    }
+  }
+});
+
+test("a row value that reads a field the picked row doesn't have is saved empty too", () => {
+  const r = filled({ panels: [
+    { view: "table", source: "https://api.example.com/quakes", columns: ["id"], select: "quake" },
+    { view: "button", label: "Keep", save: "kept", row: { id: "$quake.id", mag: "$quake.properties.mag" } },
+  ] }, { quake: { id: "us1" } });
+  assert.deepEqual([r.errors, r.panel?.row], [[], { id: "us1", mag: null }]);
+});
+
+test("a header that reads a property the note doesn't have isn't sent; the others are", () => {
+  const panel = { view: "number", source: "https://api.example.com/t", field: "t", headers: { "X-Key": "k", "X-City": "$this.city", "X-In": "in $this.city" } };
+  assert.deepEqual(filled({ panels: [panel] }, { this: {} }).panel?.headers, { "X-Key": "k", "X-In": "in " });
+  assert.deepEqual(filled({ panels: [panel] }, { this: { city: "Oslo" } }).panel?.headers, { "X-Key": "k", "X-City": "Oslo", "X-In": "in Oslo" });
+  assert.deepEqual(filled({ panels: [{ ...panel, headers: { "X-City": "$this.city" } }] }, { this: {} }).panel?.headers, {});
+});
+
+test("a row value that reads a list saves the list, where nothing makes the field one value", () => {
+  const row = { title: "{title}", tags: "$this.tags", area: "$this.area" };
+  for (const save of ["Ideas/", "ideas"]) {
+    const r = filled({ panels: [{ view: "form", fields: { title: "text" }, save, row }] }, { this: { tags: ["#idea", "#home"], area: [1, true] } });
+    assert.deepEqual([r.errors, r.panel?.row], [[], { title: "{title}", tags: ["#idea", "#home"], area: [1, true] }], save);
+  }
+  // The rows of a block with fields, or of a kind, are read as each field's type, here and on other devices.
+  const typed = filled({ data: { ideas: { source: "notes", from: "Ideas", fields: { title: "text", area: "text" } } }, panels: [{ view: "form", save: "ideas", fields: ["title"], row }] }, { this: { tags: ["a"], area: ["a", "b"] } });
+  assert.deepEqual(typed, { errors: ["row.area: $this.area is a list, and area takes one value; say which item, e.g. $this.area.0"] });
+});
+
+test("a row value or a header that reads a set of keys, or a header that reads a list, stops the panel, and says which", () => {
+  const form = { view: "form", fields: { title: "text" }, save: "Ideas/", row: { title: "{title}", status: "idea", area: "$this.area" } };
+  const number = { view: "number", source: "https://api.example.com/t", field: "t", headers: { "X-Key": "k", "X-Area": "$this.area" } };
+  for (const [panel, at] of [[form, "row.area"], [number, "headers.X-Area"]] as const) {
+    assert.deepEqual(filled({ panels: [panel] }, { this: { area: { city: "Oslo" } } }), { errors: [`${at}: $this.area is a set of keys; say which one, e.g. $this.area.id`] });
+    // A list holding sets of keys is no list of values to save.
+    assert.deepEqual(filled({ panels: [panel] }, { this: { area: [{ city: "Oslo" }] } }), { errors: [`${at}: $this.area is a list; say which item, e.g. $this.area.0`] });
+    assert.ok(filled({ panels: [panel] }, { this: { area: "a" } }).panel);
+  }
+  assert.deepEqual(filled({ panels: [number] }, { this: { area: ["a", "b"] } }), { errors: ["headers.X-Area: $this.area is a list, and X-Area takes one value; say which item, e.g. $this.area.0"] });
 });
