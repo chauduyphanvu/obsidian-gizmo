@@ -1,4 +1,4 @@
-# Every push to main and every pull request: the build, the unit and DOM tests in three time
+# Every push to main and every pull request: the build, the unit and DOM tests in four time
 # zones, and Obsidian's lint as the community directory applies it. The live checks need a real
 # Obsidian window, so they stay on a Mac (test/live/smoke.mjs).
 name: CI
@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tz: [America/New_York, America/Los_Angeles, Asia/Ho_Chi_Minh]
+        # UTC is where the Release workflow runs its tests.
+        tz: [UTC, America/New_York, America/Los_Angeles, Asia/Ho_Chi_Minh]
     env:
       TZ: ${{ matrix.tz }}
       # A failing assert on a DOM node can grow without bound while node prints it.
