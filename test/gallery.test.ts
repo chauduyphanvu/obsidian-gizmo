@@ -24,6 +24,15 @@ type Notes = Parameters<typeof fakeEnv>[0];
 
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 10)); };
 const text = (el: Element | null | undefined) => el?.textContent ?? "";
+/**
+ * The What-if card says `line`: it fills 50 ms after a change and then walks the days to the time
+ * shown, which ends about when settle does, so it is waited for, up to a second.
+ */
+const aheadSays = async (root: Element, line: RegExp) => {
+  const card = () => text(root.querySelector(".gz-ahead"));
+  for (let i = 0; i < 100 && !line.test(card()); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.match(card(), line);
+};
 /** What the app last said in place, under the panel that did it, with Undo. */
 const saidIn = (root: Element) => text(root.querySelector(".gz-notice-text"));
 const event = (el: Element, type: string) => el.dispatchEvent(new window.Event(type, { bubbles: true, cancelable: true }));
@@ -777,7 +786,7 @@ test("Budget: What if… a big purchase this month says the day the month would 
   await settle();
   assert.equal(big(root, "The month lands at"), "$2,535.58");
   // The month lands at what is planned too, so planning the concert puts the alert on that day, as Keep would.
-  assert.match(text(root.querySelector(".gz-ahead")), /“The month lands at” \(> 2500\) would go on Wed Nov 18/);
+  await aheadSays(root, /“The month lands at” \(> 2500\) would go on Wed Nov 18/);
   assert.equal((await kindRows(t, "spend")).some((r) => r.note === "concert"), false);
 });
 
@@ -1442,7 +1451,7 @@ test("Trip planner: What if… an excursion says the day the trip would pass its
   addLine(titled(root, "Plan a cost"), "320 Mt Fuji day tour @2027-03-16");
   await settle();
   assert.equal(big(root, "The trip comes to"), "$3,250.00");
-  assert.match(text(root.querySelector(".gz-ahead")), /“The trip comes to” \(> 3200\) would go on/);
+  await aheadSays(root, /“The trip comes to” \(> 3200\) would go on/);
   await openTab(root, "Spending");
   assert.deepEqual([big(root, "Spent so far"), big(root, "Still to come")], ["$3,250.00", "$0.00"]);
   assert.equal((await kindRows(t, "spend")).some((r) => r.note === "Mt Fuji day tour"), false);
@@ -1634,7 +1643,7 @@ test("Trades: What if… a buy this month says when the month's buys would pass 
   await settle();
   assert.equal(big(root, "Bought this month"), "$10,940.00");
   assert.deepEqual(cells(titled(root, "What I hold")).find((r) => r[0] === "QQQ"), ["QQQ", "20", "$545.69", "$10,913.80"]);
-  assert.match(text(root.querySelector(".gz-ahead")), /“Bought this month” \(> 6000\) would go on/);
+  await aheadSays(root, /“Bought this month” \(> 6000\) would go on/);
   assert.equal((await kindRows(t, "trade")).some((r) => r.symbol === "QQQ" && r.shares === 10), false);
 });
 
