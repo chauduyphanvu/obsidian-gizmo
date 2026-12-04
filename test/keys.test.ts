@@ -34,6 +34,7 @@ test("internal keys can't be typed", () => {
 test("the new key types read and normalise their values", () => {
   const ok: [Parameters<typeof readValue>[0], unknown, unknown][] = [
     ["stack", false, false],
+    ["stack", "category", "category"],
     ["body", "query { x }", "query { x }"],
     ["body", { query: "{ x }", vars: { n: [1, 2] } }, { query: "{ x }", vars: { n: [1, 2] } }],
     ["format", "$0,0.00", "$0,0.00"],
@@ -51,7 +52,7 @@ test("the new key types read and normalise their values", () => {
 
 test("the new key types say what they expected", () => {
   const bad: [Parameters<typeof readValue>[0], unknown, string][] = [
-    ["stack", "yes", "true or false"],
+    ["stack", ["food", "rent"], "true, or a field to split each bar by"],
     ["body", [1, 2], "text or a set of keys"],
     ["format", { price: ["$"] }, "text, or a set of field: format"],
     ["values", { code: "Clear" }, "a set of field: {value: text}"],

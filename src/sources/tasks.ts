@@ -1,5 +1,6 @@
 import type { Row } from "../data.ts";
 import { notesDep } from "../deps.ts";
+import { stampParts } from "../time.ts";
 import type { SourceDef } from "./types.ts";
 
 /** One checkbox line of a note. `line` counts from 0 at the top of the file. */
@@ -9,6 +10,10 @@ export interface Task {
   status: string;
   line: number;
   due: string | null;
+  completed: string | null;
+  scheduled: string | null;
+  start: string | null;
+  created: string | null;
   tags: string[];
 }
 
@@ -19,7 +24,23 @@ export interface Task {
 const TASK = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)(.)\][ \t](.*)$/u;
 /** A code fence; a run of backticks followed by another backtick on its line is inline code instead. */
 const FENCE = /^[ \t]*(`{3,}(?!.*`)|~{3,})/;
-const DUE = /📅\s*(\d{4}-\d{2}-\d{2})|due::\s*(\d{4}-\d{2}-\d{2})/u;
+/** A date of the Tasks plugin: its emoji then the date, or the Dataview field that means the same. */
+const tasksDate = (emoji: string, field: string) => new RegExp(`${emoji}\\uFE0F?\\s*(\\d{4}-\\d{2}-\\d{2})|${field}::\\s*(\\d{4}-\\d{2}-\\d{2})`, "u");
+const DATES = {
+  due: tasksDate("📅", "due"),
+  completed: tasksDate("✅", "completion"),
+  scheduled: tasksDate("⏳", "scheduled"),
+  start: tasksDate("🛫", "start"),
+  created: tasksDate("➕", "created"),
+};
+/** Any of the Tasks plugin's dates as it writes them, by its emoji: such a line is in the Tasks plugin's format. */
+const TASKS_FORMAT = /[📅✅⏳🛫➕]\uFE0F?\s*\d{4}-\d{2}-\d{2}/u;
+/** The done date, with the spaces before it. */
+const DONE = /[ \t]*✅\uFE0F?[ \t]*(\d{4}-\d{2}-\d{2})/u;
+/** The done date as a Dataview field, `[completion:: …]`, `(completion:: …)` or bare, with the spaces before it. */
+const COMPLETION = /[ \t]*(?:\[completion::[ \t]*\d{4}-\d{2}-\d{2}[^\]]*\]|\(completion::[ \t]*\d{4}-\d{2}-\d{2}[^)]*\)|completion::[ \t]*\d{4}-\d{2}-\d{2}\S*)/u;
+/** A block id at the end of a line, which the done date goes before, as the Tasks plugin writes it. */
+const BLOCK_ID = /[ \t]+\^[A-Za-z0-9-]+[ \t]*$/;
 const TAG = /(?:^|\s)#([\p{L}\p{N}_/-]+)/gu;
 
 interface Found {
@@ -59,26 +80,52 @@ function scan(lines: string[]): Found[] {
 /** Every task in a note's text, nested ones included. */
 export function parseTasks(text: string): Task[] {
   return scan(text.split("\n")).map(({ line, status, text: t }) => {
-    const due = t.match(DUE);
+    const date = (re: RegExp) => {
+      const m = t.match(re);
+      return m ? m[1] ?? m[2] : null;
+    };
     const tags = [...t.matchAll(TAG)].map((m) => m[1]).filter((tag) => !/^\d+$/.test(tag)).map((tag) => `#${tag}`);
-    return { text: t, done: status === "x" || status === "X", status, line, due: due ? due[1] ?? due[2] : null, tags };
+    return {
+      text: t, done: status === "x" || status === "X", status, line,
+      due: date(DATES.due), completed: date(DATES.completed), scheduled: date(DATES.scheduled), start: date(DATES.start), created: date(DATES.created), tags,
+    };
   });
 }
 
+/** A task's text without its done date, in either form: what it read before it was ticked. */
+const undone = (text: string) => text.replace(DONE, "").replace(COMPLETION, "");
+
 /**
  * The note's text with one task ticked (status `x`) or unticked (a space): the task on `line` if
- * it still reads `text`, else the only other task that does (lines move when text is added above).
- * Only that status character changes. Undefined, meaning write nothing, when no task or more than
- * one other task reads `text`.
+ * it still reads `text`, else the only other task that does (lines move when text is added above),
+ * a done date on either aside. A line with a date of the Tasks plugin gets its done date as the
+ * Tasks plugin writes it: ticking adds ` ✅` and the date `text` holds, so Undo of an untick puts
+ * back the date it took, else today's as `now` reads it; unticking takes the done date away. On any
+ * other line only the status character changes. Unticking also takes away a done date in Dataview's
+ * form, which ticking never writes, and Undo of that untick puts it back as `text` holds it.
+ * Undefined, meaning write nothing, when no task or more than one other task reads `text`.
  */
-export function tickLine(fileText: string, line: number, text: string, done: boolean): string | undefined {
+export function tickLine(fileText: string, line: number, text: string, done: boolean, now = new Date()): string | undefined {
   const lines = fileText.split("\n");
-  const same = scan(lines).filter((t) => t.text === text);
+  const same = scan(lines).filter((t) => undone(t.text) === undone(text));
   const task = same.find((t) => t.line === line) ?? (same.length === 1 ? same[0] : undefined);
   if (!task) return undefined;
   if (done ? task.status === "x" || task.status === "X" : task.status === " ") return fileText;
   const l = lines[task.line];
-  lines[task.line] = `${l.slice(0, task.at)}${done ? "x" : " "}${l.slice(task.at + task.status.length)}`;
+  const cr = l.endsWith("\r") ? "\r" : "";
+  // After the status: `] `, the text, the spaces after it.
+  let rest = l.slice(task.at + task.status.length, l.length - cr.length);
+  if (done && COMPLETION.test(text) && !COMPLETION.test(task.text)) rest = `${rest.slice(0, 2)}${text}${rest.slice(2 + task.text.length)}`;
+  let ticked = `${l.slice(0, task.at)}${done ? "x" : " "}${rest}`;
+  if (!done) ticked = ticked.replace(COMPLETION, "");
+  if (TASKS_FORMAT.test(task.text) || TASKS_FORMAT.test(text)) {
+    ticked = ticked.replace(DONE, "");
+    if (done) {
+      const end = BLOCK_ID.exec(ticked)?.index ?? ticked.length;
+      ticked = `${ticked.slice(0, end).trimEnd()} ✅ ${DONE.exec(text)?.[1] ?? stampParts(now).date}${ticked.slice(end)}`;
+    }
+  }
+  lines[task.line] = ticked + cr;
   return lines.join("\n");
 }
 
@@ -95,7 +142,8 @@ export const tasks: SourceDef = {
     // A note deleted while this loads has no tasks; its deletion reloads the panel anyway.
     const found = await Promise.all(notes.map((n) => layer.parseNote(String(n.path), parseTasks).catch(() => [] as Task[])));
     return notes.flatMap((n, i): Row[] => found[i].map((t) => ({
-      text: t.text, done: t.done, status: t.status, path: n.path, name: n.name, line: t.line, due: t.due, tags: [...t.tags],
+      text: t.text, done: t.done, status: t.status, path: n.path, name: n.name, line: t.line,
+      due: t.due, completed: t.completed, scheduled: t.scheduled, start: t.start, created: t.created, tags: [...t.tags],
     })));
   },
 };

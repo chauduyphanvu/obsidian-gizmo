@@ -1,15 +1,20 @@
 import {
-  countedIn, fileRowsAsks, inOrder, plannedAsks, rhythmAnswer, rhythmAsks, rhythmLine, tomorrow, waitingWriterAsks, type Ask, type RowChange, type WriterDecision,
+  countedIn, fileRowsAsks, heldChoiceAsks, inOrder, plannedAsks, rhythmAnswer, rhythmAsks, rhythmLine, tomorrow, waitingWriterAsks,
+  type Ask, type Choice, type RowChange, type WriterDecision,
 } from "./asks.ts";
 import { storeOf } from "./actions.ts";
+import type { LineEdit } from "./activity.ts";
 import type { FiredStore } from "./background-fired.ts";
 import { EXPECT_MISSED } from "./background-rhythms.ts";
+import type { Shares } from "./background-share.ts";
 import type { AppEntry, Background, BackgroundEnv } from "./background.ts";
 import type { CaptureIndex } from "./capture.ts";
 import { rowsOf, type Row } from "./data.ts";
 import type { Edit } from "./datastore.ts";
 import { ASKS_DEP } from "./deps.ts";
 import { plannedPanel, type Rhythm, type Window } from "./expect.ts";
+import { withChoice } from "./kind-convert.ts";
+import { awayFor, leftOut, type Away } from "./away.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { settlements } from "./match.ts";
 import type { Panel } from "./spec.ts";
@@ -28,6 +33,8 @@ export interface AsksHost {
   granted: (entry: AppEntry) => boolean;
   evaluate: Background["evaluate"];
   captureIndex: () => CaptureIndex;
+  /** Shared kinds' rows held for a choice the kind lacks, and leaving them out. */
+  shares: Pick<Shares, "heldChoices" | "leaveOut">;
 }
 
 /** Where a skip is kept in `fired`: under no app's path, so editing or pausing an app keeps it. */
@@ -45,6 +52,7 @@ export class Asks {
   private granted: AsksHost["granted"];
   private evaluate: AsksHost["evaluate"];
   private captureIndex: AsksHost["captureIndex"];
+  private shares: AsksHost["shares"];
   private byApp = new Map<string, Ask[]>();
   /** Until when each skipped ask stays out, by its id. */
   private skips = new Map<string, number>();
@@ -68,6 +76,7 @@ export class Asks {
     this.granted = host.granted;
     this.evaluate = host.evaluate;
     this.captureIndex = host.captureIndex;
+    this.shares = host.shares;
   }
 
   /** Works out an app's asks again; asked again meanwhile, it runs once more after. */
@@ -107,14 +116,12 @@ export class Asks {
     const rules = entry.spec.expect.filter((r): r is Rhythm => r.kind === "rhythm");
     const missed = rules.length ? await read(EXPECT_MISSED) : [];
     const index = this.captureIndex();
+    const away = awayFor(this.env.away?.() ?? [], entry.path);
     for (const rule of rules) {
-      const ps = entry.spec.expected[rule.id];
-      const r = ps && (await this.evaluate(entry.path, ps));
-      if (!r || !("panel" in r)) continue;
-      const plan = plannedPanel(ps);
-      const p = plan && (await this.evaluate(entry.path, plan));
-      const planned = p && "panel" in p ? rowsOf(p.rows) : [];
-      out.push(...rhythmAsks({ path: entry.path, app: entry.name, rule, rows: rowsOf(r.rows), planned, missed, start: this.lineStart(entry, rule, ps.panel, index), index, now, zone }));
+      const counted = await this.rhythmRows(entry, rule);
+      if (!counted) continue;
+      const { rows, planned } = counted;
+      out.push(...rhythmAsks({ path: entry.path, app: entry.name, rule, rows, planned, missed, start: this.lineStart(entry, rule, entry.spec.expected[rule.id].panel, index), index, now, zone, away }));
     }
     const kind = entry.spec.kind;
     if (kind) {
@@ -123,9 +130,42 @@ export class Asks {
         ...plannedAsks({ path: entry.path, app: entry.name, list: kind.name, fields: Object.keys(kind.fields), rows, now }),
         ...fileRowsAsks({ path: entry.path, app: entry.name, rows, rule: kind.match }),
         ...(kind.share ? this.writerAsks(entry, rows) : []),
+        ...heldChoiceAsks({ path: entry.path, app: entry.name, held: await this.shares.heldChoices(entry) }),
       );
     }
     return out;
+  }
+
+  /** The rows a rhythm counts, and its kind's planned rows; undefined while they can't be read. */
+  private async rhythmRows(entry: AppEntry, rule: Rhythm): Promise<{ rows: unknown[]; planned: unknown[] } | undefined> {
+    const ps = entry.spec.expected[rule.id];
+    const r = ps && (await this.evaluate(entry.path, ps));
+    if (!r || !("panel" in r)) return undefined;
+    const plan = plannedPanel(ps);
+    const p = plan && (await this.evaluate(entry.path, plan));
+    return { rows: rowsOf(r.rows), planned: p && "panel" in p ? rowsOf(p.rows) : [] };
+  }
+
+  /**
+   * What a range of away days left out of the queue, by app: in each allowed app it covers, its
+   * rhythms' windows the range counts as away that no row met and that would have asked, after the
+   * rhythm was first checked (see leftOut); apps with none are left out.
+   */
+  async leftOut(range: Away): Promise<{ app: string; n: number }[]> {
+    const now = this.env.now();
+    const zone = this.env.zone?.();
+    const out: { app: string; n: number }[] = [];
+    for (const path of range.apps) {
+      const entry = this.apps.get(path);
+      if (!entry || !this.granted(entry)) continue;
+      let n = 0;
+      for (const rule of entry.spec.expect.filter((r): r is Rhythm => r.kind === "rhythm")) {
+        const counted = await this.rhythmRows(entry, rule);
+        if (counted) n += leftOut(rule, counted.rows, counted.planned, range, now, zone, await this.fired.firstChecked(`${entry.path}\nexpect:${rule.id}`));
+      }
+      if (n) out.push({ app: entry.name, n });
+    }
+    return out.sort((a, b) => a.app.localeCompare(b.app));
   }
 
   private lineStart(entry: AppEntry, rule: Rhythm, counted: Panel, index: CaptureIndex) {
@@ -186,6 +226,8 @@ export class Asks {
   async settle(ask: Ask, how: "answer" | "dismiss"): Promise<{ ok: boolean; error?: string; entryId?: string; what?: string }> {
     const decision = how === "dismiss" ? ask.refuse : "writer" in ask.answer ? ask.answer.writer : undefined;
     if (decision) return this.decide(ask, decision);
+    if (how === "dismiss" && ask.leave) return this.leaveOut(ask, ask.leave);
+    if (how === "answer" && "choice" in ask.answer) return this.addChoice(ask, ask.answer.choice);
     const change: RowChange | undefined = how === "dismiss" ? ask.dismiss : "change" in ask.answer ? ask.answer.change : undefined;
     const entry = this.apps.get(ask.path);
     if (!change || !entry) return { ok: false, error: `${ask.app} has nothing to change for that` };
@@ -234,6 +276,39 @@ export class Asks {
     }
     void this.check(entry);
     return { ok: true, entryId, what };
+  }
+
+  /**
+   * Adds a choice to a field of a shared kind, as kind-convert.ts changes a note: one line of its
+   * `fields`, checked by reading the note again, kept in the activity log as the person's change.
+   * The kind, read again, takes in the rows that waited for it (see Background.index).
+   */
+  private async addChoice(ask: Ask, c: Choice): Promise<{ ok: boolean; error?: string; entryId?: string; what?: string }> {
+    const entry = this.apps.get(ask.path);
+    if (!entry?.spec.kind) return { ok: false, error: `${ask.app} has nothing to change for that` };
+    if (!this.env.processText) return { ok: false, error: `Add ${String(c.value)} to ${entry.name} in Obsidian` };
+    if (!this.granted(entry)) return { ok: false, error: `Open ${entry.name} once to allow it` };
+    const made: { edit?: LineEdit; error?: string } = {};
+    const written = await this.env.processText(entry.path, (text) => {
+      const r = withChoice(text, c.field, c.value, (yaml) => this.env.data.host.parseYaml(yaml));
+      Object.assign(made, r);
+      return "error" in r ? text : r.text;
+    });
+    if (!written) return { ok: false, error: `${entry.name} is gone` };
+    if (!made.edit) return { ok: false, error: made.error ?? `${entry.name} has changed meanwhile` };
+    const what = `Added ${String(c.value)} to ${c.field} in ${entry.name}`;
+    const deps = this.env.actionDeps(entry.path, entry.dataPath, "you");
+    const entryId = await deps.log?.(what, [{ kind: "choice-added", path: entry.path, field: c.field, value: c.value, edit: made.edit }])?.catch(() => undefined) ?? undefined;
+    return { ok: true, entryId, what };
+  }
+
+  /** Leaves out the rows of a shared kind that use a choice it lacks: those held are refused, and later ones too. */
+  private async leaveOut(ask: Ask, c: Choice): Promise<{ ok: boolean; error?: string; what?: string }> {
+    const entry = this.apps.get(ask.path);
+    if (!entry?.spec.kind) return { ok: false, error: `${ask.app} has nothing to change for that` };
+    const n = await this.shares.leaveOut(entry, c.field, c.value);
+    void this.check(entry);
+    return { ok: true, what: `Left out ${n} ${n === 1 ? "row" : "rows"} with ${c.field} ${String(c.value)}` };
   }
 
   /** Takes an app's asks out of the queue: it's gone, paused or no longer allowed. */

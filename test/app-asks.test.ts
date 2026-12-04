@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { undoEntry, undoMessage } from "../src/activity.ts";
 import { AppController } from "../src/app.ts";
-import { ownAsks, type AppAsks } from "../src/app-asks.ts";
-import type { Ask } from "../src/asks.ts";
+import { AsksCard, ownAsks, type AppAsks } from "../src/app-asks.ts";
+import { heldChoiceAsks, type Ask } from "../src/asks.ts";
 import { pastEnv } from "../src/replay.ts";
 import { aheadEnv } from "../src/ahead.ts";
 import { fakeBackground } from "./support/fakes.ts";
@@ -140,4 +140,29 @@ test("only this app's asks, less those whose answer is only to open it", () => {
   const line = { line: "meds", cursor: 4, ready: true };
   const all = [ask("A.md", line), ask("B.md", line), ask("A.md", { open: true })];
   assert.deepEqual(ownAsks(all, "A.md").map((a) => a.answer), [line]);
+});
+
+test("a shared kind's new choice has Leave out on the card, as in Next: its button and x leave the rows out", async () => {
+  const [ask] = heldChoiceAsks({ path: "Kinds/Chore.md", app: "Chore", held: [{ field: "who", value: "Kim", names: ["Sam"], rows: 2, since: 0 }] });
+  const settled: string[] = [];
+  const asks: AppAsks = {
+    list: () => [ask],
+    subscribe: () => () => {},
+    settle: async (a, how) => { settled.push(`${how}: ${a.text}`); return { ok: true, what: "Left out 2 rows with who Kim" }; },
+    skip: async () => {},
+    run: async () => ({ ok: true }),
+    fill: () => {},
+  };
+  const host = document.body.createDiv();
+  const said: string[] = [];
+  const card = new AsksCard({ asks, host: () => host, said: (_, text) => { said.push(text); }, notify: (text) => { said.push(text); } });
+  started.push({ dispose: () => { card.stop(); host.remove(); } });
+  card.draw();
+  const li = host.querySelector(".gz-asks li")!;
+  assert.deepEqual([...li.querySelectorAll("button")].map(text), ["Skip", "Leave out", "Add Kim to Chore"]);
+  assert.match(text(host.querySelector(".gz-queue-keys")), /x leaves them out/);
+  assert.equal(key(li, "x"), true);
+  await settle();
+  assert.deepEqual(settled, [`dismiss: ${ask.text}`]);
+  assert.deepEqual(said, ["Left out 2 rows with who Kim"]);
 });

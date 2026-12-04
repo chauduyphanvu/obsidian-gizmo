@@ -4,7 +4,7 @@ import type { Row } from "./data.ts";
 import { DataLayer, type AppFiles } from "./datalayer.ts";
 import { panelName } from "./definitions.ts";
 import { editableSource } from "./edit.ts";
-import { explain, waterfall, type Explanation } from "./explain.ts";
+import { explain, explainGroup, groupField, waterfall, type Explanation } from "./explain.ts";
 import type { ExplainSource } from "./explain-view.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { knobsOf, solve, withProperty } from "./pull.ts";
@@ -27,21 +27,23 @@ export interface ExplainApp {
 }
 
 /**
- * What the Explain window shows of a panel's figure: its rows as shown, as they were at any past time
- * (read as As of… reads them), where each came from and, in an app's own tab as it is now, the
- * rows it may delete and what the figure could be pulled by.
+ * What the Explain window shows of a panel's figure, or of the figure of one bar, day or slice of
+ * it (`group`: the row the panel drew for it, and its name): its rows as shown, as they were at any
+ * past time (read as As of… reads them), where each came from and, in an app's own tab as it is
+ * now, the rows it may delete and what a panel's figure could be pulled by.
  */
-export function explainSource(m: Mounted, app: ExplainApp): ExplainSource {
+export function explainSource(m: Mounted, app: ExplainApp, group?: { row: Row; name: string }): ExplainSource {
   const env = app.env;
   const opts = (now: Date) => ({ ttlMs: app.ttlMs(), now });
   const raw = () => env.data.rawData(m.source, m.p, app.files(), opts(env.now()));
   // A property Pull just set reads at its new value here, before the app has drawn it again.
   let read = m.p;
-  const shown = async () => explain(read, await raw(), env.now());
+  const figure = (data: unknown, now: Date) => (group ? explainGroup(read, data, now, group.row) : explain(read, data, now));
+  const shown = async () => figure(await raw(), env.now());
   const at = async (t: number): Promise<Explanation | undefined> => {
     const past = new DataLayer(env.data.host, { at: t, like: env.data });
     try {
-      return explain(read, await past.rawData(m.source, m.p, app.files(), opts(new Date(t))), new Date(t));
+      return figure(await past.rawData(m.source, m.p, app.files(), opts(new Date(t))), new Date(t));
     } finally {
       past.dispose();
     }
@@ -57,7 +59,8 @@ export function explainSource(m: Mounted, app: ExplainApp): ExplainSource {
   const live = env.data.at === undefined && !env.ahead && !env.preview && !app.hosting;
   const undoOf = (entry: string | undefined) => (entry && env.undo ? { undo: () => env.undo!(entry) } : {});
   return {
-    panel: m.p,
+    // A group's figure is its one y, shown in that field's format, under the group's name.
+    panel: group ? { ...m.p, field: groupField(m.p), title: group.name } : m.p,
     now: env.now(),
     past: env.data.at !== undefined,
     shown,
@@ -78,8 +81,10 @@ export function explainSource(m: Mounted, app: ExplainApp): ExplainSource {
         const done = row ? await app.writes.deleteRow(m, row, () => app.reload(m)) : undefined;
         return done ? { text: "Deleted the row.", ...undoOf(done.entry) } : { text: "The row wasn't deleted." };
       },
+      mayRemove: (part) => app.writes.theirs(m.p, part.row) === undefined,
     }),
-    ...(live && {
+    // Pull solves for the panel's one figure, which a group's isn't.
+    ...(live && !group && {
       pull: {
         knobs: async () => knobsOf(read, await raw(), env.now()).filter((k) => k.kind === "property" || (saved && app.writes.mayChange(m.p))),
         solve: async (knob, target) => solve(read, await raw(), env.now(), knob, target),

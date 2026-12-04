@@ -10,7 +10,7 @@ import type { Panel } from "./spec.ts";
  */
 export type KeyType =
   | "string" | "number" | "strings" | "names" | "stringMap" | "fieldMap" | "where"
-  | "boolean" | "json" | "format" | "valueMap" | "alert" | "compute" | "textMap" | "edit" | "then";
+  | "boolean" | "json" | "format" | "valueMap" | "alert" | "compute" | "textMap" | "edit" | "then" | "stack";
 
 /** Keys expansion adds to a panel. They have no YAML type, so typing one is an unknown key. */
 export const INTERNAL_KEYS = ["upstream", "schema", "vars", "rowVars", "target", "targetFields", "secrets", "kept", "fieldInfo", "kind"] as const;
@@ -29,7 +29,7 @@ export const KEY_TYPES: Record<PanelKey, KeyType> = {
   line: "string", notify: "string",
   compute: "compute", select: "string", action: "string", row: "textMap", name: "string", template: "string",
   open: "string", edit: "edit", format: "format", labels: "textMap", values: "valueMap", cells: "textMap",
-  layout: "string", compare: "string", goal: "number", stack: "boolean", body: "json", start: "string",
+  layout: "string", compare: "string", goal: "number", stack: "stack", body: "json", start: "string",
   end: "string", shortcut: "string", alias: "string", pin: "string", alert: "alert", detail: "string", of: "where",
   then: "then", empty: "string", lines: "names",
 };
@@ -45,6 +45,7 @@ const EXPECTED: Partial<Record<KeyType, string>> = {
   textMap: "a set of name: text",
   fieldMap: "a set of name: type, or a list of field names",
   edit: "a list of fields, or true",
+  stack: "true, or a field to split each bar by",
   then: 'a set like {app: "[[Task inbox]]", do: add, fill: {task: "Renew {what}"}}',
 };
 
@@ -83,6 +84,7 @@ function checkType(value: unknown, type: KeyType): boolean {
     case "valueMap": return isMap(value) && Object.values(value).every(scalarMap);
     case "compute": return isMap(value) && Object.values(value).every(isText);
     case "edit": return value === true || (Array.isArray(value) && value.every(scalar));
+    case "stack": return typeof value === "boolean" || typeof value === "string";
     case "then":
       return isMap(value) && typeof value.app === "string" && isText(value.do)
         && (value.fill === undefined || scalarMap(value.fill)) && Object.keys(value).every((k) => ["app", "do", "fill"].includes(k));

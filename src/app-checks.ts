@@ -1,7 +1,7 @@
 import { aheadLines, discard, keep, lookAhead, readAsNow, whatIfNotes, whatIfRows } from "./ahead.ts";
 import { renderAheadCard, type AheadActions, type AheadCard } from "./ahead-card.ts";
 import type { AppEnv, Hosting } from "./app.ts";
-import { editWords, findRenames, renameKey, renderHandEdit, renderRename, type KindToAllow } from "./app-cards.ts";
+import { editWords, findRenames, renameKey, renderHandEdit, renderRename, renderSyncCopies, type KindToAllow, type SyncCopy } from "./app-cards.ts";
 import type { AppWrites } from "./app-writes.ts";
 import type { Row } from "./data.ts";
 import type { AppFiles } from "./datalayer.ts";
@@ -43,6 +43,9 @@ export class AppChecks {
   /** The card offering to bring saved rows along with a rename in the app's keys, while one is found; and which look for one is the latest. */
   private renameCard: HTMLElement | undefined;
   private renameChecks = 0;
+  /** The card saying a sync made copies of the data note, while there are any; and which look for them is the latest. */
+  private copiesCard: HTMLElement | undefined;
+  private copyChecks = 0;
   /** In a kind's own tab: the rows read from a file that wait to be accepted or set aside. */
   private reconcileCard: HTMLElement | undefined;
   private reconcileChecks = 0;
@@ -168,13 +171,14 @@ export class AppChecks {
     if (check !== this.reconcileChecks || kind !== this.spec?.kind) return;
     this.reconcileCard?.remove();
     this.reconcileCard = undefined;
-    const r = reconcileOf(state.lists.get(kind.name)?.rows ?? [], kind.match);
+    const fields = cardFields(this.env.frontmatter(this.appPath)?.fields, this.env.now());
+    const r = reconcileOf(state.lists.get(kind.name)?.rows ?? [], kind.match, fields.types);
     const host = r && attentionSection(this.shell);
     if (!r || !host) return;
-    this.reconcileCard = renderReconcile(host, r, cardFields(this.env.frontmatter(this.appPath)?.fields, this.env.now()), {
+    this.reconcileCard = renderReconcile(host, r, fields, {
       accept: (open) => this.writes.settleRows(kind.name, open, false, kind.match),
       dismiss: (rows) => this.writes.settleRows(kind.name, rows.map((row) => ({ row })), true),
-    }, this);
+    }, this, { ledger, dataPath: this.dataPath });
   }
 
   /**
@@ -187,14 +191,17 @@ export class AppChecks {
     const ref = p.kind;
     if (!ledger || !ref || this.frozen) return undefined;
     const kindFm = env.frontmatter(ref.path);
-    const state = await ledger.state(kindFiles(ref).dataPath, kindFm ?? {});
+    const dataPath = kindFiles(ref).dataPath;
+    const state = await ledger.state(dataPath, kindFm ?? {});
     const rule = ruleOf(kindFm);
-    const card = reconcileOf(state.lists.get(ref.name)?.rows ?? [], rule);
+    const fields = cardFields(kindFm?.fields, env.now());
+    const card = reconcileOf(state.lists.get(ref.name)?.rows ?? [], rule, fields.types);
     const waiting = card ? undefined : await this.unread(ref.path, state);
     return {
       card,
       ...(waiting && { waiting }),
-      fields: cardFields(kindFm?.fields, env.now()),
+      fields,
+      keptIn: { ledger, dataPath },
       accept: (open) => this.writes.settleRows(ref.name, open, false, rule, p),
       dismiss: (rows) => this.writes.settleRows(ref.name, rows.map((row) => ({ row })), true, {}, p),
     };
@@ -210,11 +217,12 @@ export class AppChecks {
     const kind = !k || k.blocked || !fm ? undefined : readSpec(fm, { now: this.env.now(), notes: this.env.notes, path: kindPath })?.spec?.kind;
     if (!k || !kind) return undefined;
     const has = new Set((state.lists.get(kind.name)?.rows ?? []).map(rowIdOf));
+    const known = (id: string) => has.has(id) || state.gone(kind.name, id);
     const files: string[] = [];
     for (const map of kind.imports) {
       for (const path of map.folder === undefined ? [] : (this.env.data.host.filesIn?.(map.folder) ?? []).filter(importable)) {
         const text = await this.env.data.host.readFile(path).catch(() => "");
-        if (fileRowIds(kind, map, { path, text }, this.env.now()).some((id) => !has.has(id) && !state.gone(kind.name, id))) files.push(path);
+        if (fileRowIds(kind, map, { path, text }, this.env.now()).some((r) => !known(r.id) && !(r.was && known(r.was)))) files.push(path);
       }
     }
     if (!files.length) return undefined;
@@ -244,6 +252,46 @@ export class AppChecks {
         await this.env.data.snapshotNow(dataPath, true);
       },
       discard: () => this.env.data.snapshotNow(dataPath, true),
+    });
+  }
+
+  /**
+   * Says so when a sync made copies of the data note beside it, which Bases, Dataview and search
+   * count again: once every row of a copy is in the logs, it can go to the trash; a copy holding rows
+   * the logs never had is imported first, as a hand edit is. Which notes are copies, Ledger.copiesOf
+   * says.
+   */
+  async checkSyncCopies(): Promise<void> {
+    const env = this.env;
+    const ledger = env.data.ledger;
+    const check = ++this.copyChecks;
+    if (!ledger || !env.data.host.filesIn || !env.store || this.hosting?.kind === "lens" || this.frozen) return;
+    const dataPath = this.dataPath;
+    const appFm = env.frontmatter(this.appPath) ?? {};
+    const found = (): Promise<SyncCopy[]> => ledger.copiesOf(dataPath, env.data.host.filesIn?.(dataPath.slice(0, Math.max(0, dataPath.lastIndexOf("/")))) ?? [], appFm);
+    const copies = await found();
+    if (check !== this.copyChecks || this.dataPath !== dataPath) return;
+    this.copiesCard?.remove();
+    this.copiesCard = undefined;
+    const header = this.shell.querySelector<HTMLElement>(".gz-header");
+    if (!copies.length || !header) return;
+    this.copiesCard = renderSyncCopies(header, basename(dataPath), copies, {
+      ...(env.trash && env.askToTrash && {
+        trash: async () => {
+          const clean = copies.filter((c) => !c.unlogged).map((c) => c.path);
+          const note = "Every row in them is in the logs, so the app keeps all it had. Your trash setting says where they go, and you can bring them back from there.";
+          if (!(await env.askToTrash?.(`Move ${clean.length === 1 ? "this copy" : `${clean.length} copies`} of ${basename(dataPath)} to the trash?`, clean.map(basename), note, "Move to trash"))) return;
+          // Looked at again as they are now: a copy that changed meanwhile, or stopped being one, stays.
+          const now = new Set((await found()).filter((c) => !c.unlogged).map((c) => c.path));
+          for (const path of clean) if (now.has(path)) await env.trash?.(path);
+          void this.checkSyncCopies();
+        },
+      }),
+      import: async (path) => {
+        await ledger.write(dataPath, (await ledger.unlogged(dataPath, path, appFm)).ops);
+        await env.data.snapshotNow(dataPath, false);
+        void this.checkSyncCopies();
+      },
     });
   }
 

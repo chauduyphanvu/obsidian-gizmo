@@ -5,6 +5,7 @@ import type { FiredStore } from "./background-fired.ts";
 import type { AppEntry, Background, BackgroundEnv } from "./background.ts";
 import { rowsOf } from "./data.ts";
 import { stampOf } from "./time.ts";
+import { awayFor, awayWindow } from "./away.ts";
 
 /** Where a rhythm's misses are kept, in the app's data note. */
 export const EXPECT_MISSED = "expect_missed";
@@ -38,7 +39,9 @@ export class Rhythms {
    * Decides each rhythm's deadlines that passed since it last decided, once: a window with no row
    * by its deadline is a miss, kept in the data note's `expect_missed` under an id made from the
    * rule and window (so two runners keep it once and only the first tells it), told, and its then
-   * run. A rule seen for the first time starts from now; one that can't be read now waits a tick.
+   * run. A window the away days cover is neither met nor missed; while its range still runs it is
+   * `held`, decided again on each run, so a range that End now cuts short leaves it a window like any
+   * other. A rule seen for the first time starts from now; one that can't be read now waits a tick.
    */
   async run(entry: AppEntry): Promise<void> {
     if (!this.env.runsBackground()) {
@@ -60,30 +63,38 @@ export class Rhythms {
     const fired = await this.fired.state();
     const now = this.env.now();
     const zone = this.env.zone?.();
+    const away = awayFor(this.env.away?.() ?? [], entry.path);
     for (const rule of rules) {
       const key = `${entry.path}\nexpect:${rule.id}`;
       const before = fired[key];
       if (!before || !("decided" in before)) {
-        fired[key] = { decided: now.getTime() };
+        fired[key] = { decided: now.getTime(), since: now.getTime() };
         this.fired.save();
         continue;
       }
-      const due = windowsDue(rule, before.decided, now.getTime(), zone);
+      const from = before.held ?? before.decided;
+      const due = windowsDue(rule, from, now.getTime(), zone);
       if (!due.length) continue;
-      const ps = entry.spec.expected[rule.id];
-      const r = ps && (await this.evaluate(entry.path, ps, true));
-      if (!r || !("panel" in r)) continue;
-      const rows = rowsOf(r.rows);
-      const plan = plannedPanel(ps);
-      const p = plan && (await this.evaluate(entry.path, plan, true));
-      const planned = p && "panel" in p ? rowsOf(p.rows) : [];
-      // Every window missed is kept; only the newest few are told, the rest were long ago.
-      const misses = due.filter((w) => !metIn(rows, rule, w, now));
-      for (const [i, w] of misses.entries()) {
-        const whilePaused = entry.pausedSince !== undefined && w.deadline >= entry.pausedSince;
-        await this.missed(entry, rule, w, zone, i >= misses.length - MAX_CATCH_UP, whilePaused, plannedIn(planned, rule, w, now));
+      const open = due.filter((w) => !awayWindow(away, w));
+      if (open.length) {
+        const ps = entry.spec.expected[rule.id];
+        const r = ps && (await this.evaluate(entry.path, ps, true));
+        if (!r || !("panel" in r)) continue;
+        const rows = rowsOf(r.rows);
+        const plan = plannedPanel(ps);
+        const p = plan && (await this.evaluate(entry.path, plan, true));
+        const planned = p && "panel" in p ? rowsOf(p.rows) : [];
+        // Every window missed is kept; only the newest few are told, the rest were long ago.
+        const misses = open.filter((w) => !metIn(rows, rule, w, now));
+        for (const [i, w] of misses.entries()) {
+          const whilePaused = entry.pausedSince !== undefined && w.deadline >= entry.pausedSince;
+          await this.missed(entry, rule, w, zone, i >= misses.length - MAX_CATCH_UP, whilePaused, plannedIn(planned, rule, w, now));
+        }
       }
-      fired[key] = { decided: due.at(-1)!.deadline };
+      const running = away.filter((s) => s.to > now.getTime());
+      const first = due.findIndex((w) => awayWindow(running, w));
+      const held = first < 0 ? undefined : first ? due[first - 1].deadline : from;
+      fired[key] = { decided: due.at(-1)!.deadline, ...(held !== undefined && { held }), ...(before.since !== undefined && { since: before.since }) };
       this.fired.save();
     }
     entry.pausedSince = undefined;

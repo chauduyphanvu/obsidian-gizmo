@@ -7,8 +7,9 @@ import { undoMessage, type LogStore, type UndoIO } from "./activity.ts";
 import type { AppEnv } from "./app.ts";
 import type { AppAsks } from "./app-asks.ts";
 import { openCaptureWith } from "./capture-command.ts";
-import { DEVICE_FOLDERS, deviceFile, otherLogs, type PluginFiles } from "./device.ts";
+import { DEVICE_FOLDERS, beatsIn, deviceFile, otherLogs, type PluginFiles } from "./device.ts";
 import { withPanels } from "./insert.ts";
+import { askToTrash } from "./link-command.ts";
 import { ResponseHistory } from "./responses.ts";
 import { urlHost } from "./sources/url.ts";
 import { WebError, type FileInfo, type Host } from "./datalayer.ts";
@@ -17,6 +18,8 @@ import type GizmoPlugin from "./main.ts";
 import { tryVaultApp } from "./try-modal.ts";
 import { ExplainModal } from "./explain-command.ts";
 import { notePath, storeTarget } from "./store.ts";
+import { awayFor, awayRanges } from "./away.ts";
+import type { SinceEnv } from "./since.ts";
 import { vaultWrites, type VaultFiles, type VaultWrites } from "./vault-ops.ts";
 
 /** A note's frontmatter by its path, from Obsidian's metadata cache. */
@@ -61,6 +64,17 @@ export async function pluginFolder(plugin: GizmoPlugin, name: string): Promise<{
     }
   }
   return out;
+}
+
+/** What Since you last looked reads in Obsidian (see since.ts). */
+export function sinceEnv(plugin: GizmoPlugin): SinceEnv {
+  return {
+    ledger: plugin.dataLayer.ledger,
+    me: plugin.device.id,
+    // Read from each device's file, which a sync may have brought before the heartbeat reads it.
+    deviceNames: async () => new Map((await beatsIn(pluginFiles(plugin)).catch(() => plugin.beat?.beats ?? [])).map((b) => [b.id, b.name])),
+    entries: () => plugin.activity.list(),
+  };
 }
 
 /** The plugin's folder, as both hosts read and write it (see device.ts). */
@@ -296,6 +310,13 @@ export function obsidianAppEnv(plugin: GizmoPlugin, leaf: WorkspaceLeaf | undefi
       (plugin.store.leftAlone ??= {})[key] = true;
       void plugin.saveSettings();
     },
+    askToTrash: (heading, lines, note, action) => askToTrash(app, heading, lines, note, action),
+    async trash(path) {
+      const f = app.vault.getFileByPath(path);
+      if (f) await app.fileManager.trashFile(f);
+    },
+    since: plugin.since,
+    away: (path) => awayFor(awayRanges(plugin.store.away), path),
   };
 }
 

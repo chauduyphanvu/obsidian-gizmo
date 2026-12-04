@@ -70,7 +70,7 @@ export const KEY_HINTS: Record<string, string> = {
   layout: "cards shows table rows as cards; year draws a calendar as a year",
   compare: "previous: show the change against the window just before (needs a date window in where)",
   goal: "A target line across a line or bar chart",
-  stack: "true stacks the bars of several y fields",
+  stack: "true stacks the bars of several y fields; a field splits each bar by its values, e.g. stack: category",
   start: "The field a timeline bar starts at",
   end: "The field a timeline bar ends at",
   empty: "What the panel says when it has no rows, e.g. \"No doses yet today. Tap the button above.\"",

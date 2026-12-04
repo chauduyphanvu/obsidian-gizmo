@@ -3,6 +3,7 @@ import { ActivityLog, type UndoIO } from "../../src/activity.ts";
 import type { AppEnv } from "../../src/app.ts";
 import { Background, type AlertNotice, type PausedApp } from "../../src/background.ts";
 import type { WriterRecord } from "../../src/background-share.ts";
+import type { Away } from "../../src/away.ts";
 import { writersOf } from "../../src/stored.ts";
 import { ResponseHistory, type FolderAdapter } from "../../src/responses.ts";
 import { DataLayer, type FileInfo, type Host } from "../../src/datalayer.ts";
@@ -232,7 +233,7 @@ export function fakeEnv(notes: Notes = {}, responses: Record<string, unknown> = 
     },
     setTaskDone: async (path, line, text, done) => {
       const note = f.files.get(path);
-      const next = note ? tickLine(note.body ?? "", line, text, done) : undefined;
+      const next = note ? tickLine(note.body ?? "", line, text, done, env.now()) : undefined;
       if (!note || next === undefined) return false;
       writes.push(path);
       note.body = next;
@@ -265,7 +266,8 @@ export function fakeEnv(notes: Notes = {}, responses: Record<string, unknown> = 
       const note = f.files.get(path);
       if (!note) return false;
       writes.push(path);
-      note.body = fn(note.body ?? "");
+      if (note.raw !== undefined) textEdit(note, fn);
+      else note.body = fn(note.body ?? "");
       changed(path);
       return true;
     },
@@ -303,6 +305,17 @@ function snapshotting(store: DataStore, data: DataLayer): DataStore {
 /** A data note's properties without the keys the ledger's snapshot adds: its lists, as an app shows them. */
 export function listsIn(fm: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   return fm && Object.fromEntries(Object.entries(fm).filter(([k]) => !k.startsWith("gizmo-")));
+}
+
+/**
+ * Changes a note given as `raw`, its whole text as typed (properties and body), the way Obsidian
+ * changes a note's text: its properties are read again from what the edit leaves.
+ */
+function textEdit(note: { fm?: Record<string, unknown>; body?: string; raw?: string }, fn: (text: string) => string): void {
+  note.raw = fn(note.raw ?? "");
+  const [, yaml, body] = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(note.raw) ?? [];
+  note.fm = yaml === undefined ? {} : parseYaml(yaml) as Record<string, unknown>;
+  note.body = body ?? note.raw;
 }
 
 /** A fake note's whole text, as Obsidian would have written it. */
@@ -368,6 +381,8 @@ export function fakeBackground(
   const policy = { rules: opts.policy };
   /** Where the person is, as the beats say: the zone rhythms' deadlines are worked out in; this machine's own when undefined. */
   const where = { zone: undefined as string | undefined };
+  /** The away days data.json keeps (see away.ts); change `ranges`, then call `bg.awayChanged()`, as the Away window does. */
+  const away = { ranges: [] as Away[] };
   /** What this vault decided about writers of shared kinds, as data.json keeps it; and this device's share file. */
   const writers: Record<string, WriterRecord> = {};
   const shareState = { text: undefined as string | undefined };
@@ -406,6 +421,7 @@ export function fakeBackground(
       if (record) writers[`${kindPath}\n${writer}`] = record;
       else delete writers[`${kindPath}\n${writer}`];
     },
+    processText: t.undoIO.processText,
     renamed: (from, to) => { out.renamed.push([from, to]); },
     dropped: (path) => { out.dropped.push(path); },
     linkKey: (path, shortcut, create) => {
@@ -422,6 +438,7 @@ export function fakeBackground(
     logSent: (entry) => void t.activity.add(entry),
     runsBackground: () => device.background,
     zone: () => where.zone,
+    away: () => away.ranges,
     sink: {
       notify: t.env.notify,
       setCommands: (list) => { out.commands = list; },
@@ -451,6 +468,7 @@ export function fakeBackground(
     device,
     policy,
     where,
+    away,
     triggers,
     others,
     writers,

@@ -188,3 +188,210 @@ test("a note that can be both made and changed by an app is said to be changed b
   const reasons = writersOf("Health/Dentist.md", t.bg.list(), [], (scope, path) => t.data.inScope(scope, path)).map((w) => w.reason);
   assert.deepEqual(reasons, ["Change properties of notes in Health"]);
 });
+
+// ---- Data with no app ---------------------------------------------------------------------------
+
+const MARKED = { "gizmo-snapshot": { files: { "d1mac000-2026-11.jsonl": 1 }, at: "2026-11-18T11:00:00.000Z/0" }, habits: [{ name: "Run" }] };
+const logOf = (dataPath: string) => `${dataPath.replace(/\.md$/, "")}/log/d1mac000-2026-11.jsonl`;
+const LINE = `${JSON.stringify({ t: "2026-11-18T11:00:00.000Z/0", d: "d1mac000", op: "add", l: "habits", row: "r1", v: { name: "Run" } })}\n`;
+const HABITS = { app: "Habits", panels: [{ view: "form", fields: { name: "text" }, save: "habits" }] };
+
+/** What the map lists under Data with no app, from the fake vault as it is now. */
+async function leftIn(t: ReturnType<typeof fakeBackground>): Promise<string[]> {
+  const { dataLeftBehind, withoutSyncCopies } = await import("../src/map.ts");
+  const { readMark } = await import("../src/ledger-store.ts");
+  const { logFileParts } = await import("../src/ledger.ts");
+  const marked = [...t.f.files].filter(([, n]) => readMark(n.fm) !== undefined).map(([path]) => path);
+  const logged = [...t.f.others.keys()].filter((p) => logFileParts(p) && /\/log\/[^/]+$/.test(p)).map((p) => `${p.slice(0, p.lastIndexOf("/log/"))}.md`);
+  const kept = t.bg.dataNotes().paths;
+  const left = await withoutSyncCopies(dataLeftBehind(marked, logged, kept, (p) => t.f.files.has(p)), kept, (dataPath, paths) => t.data.ledger!.copiesOf(dataPath, paths));
+  return left.map((d) => `${d.dataPath}${d.note ? " note" : ""}${d.log ? " log" : ""}`);
+}
+
+test("data with no app: a marked data note or a log nothing points at is listed; an app's, a kind's, a store's and a note's own are not", async () => {
+  const t = fakeBackground({
+    "Apps/Habits.md": { fm: HABITS },
+    "Apps/Habits data.md": { fm: MARKED },
+    "Apps/Weight.md": { fm: { ...HABITS, app: "Weight", store: "Logs/Weight" } },
+    "Logs/Weight.md": { fm: MARKED },
+    "Kinds/Chore.md": { fm: { kind: "chore", fields: { task: "text" } } },
+    "Kinds/Chore data.md": { fm: MARKED },
+    // A gizmo block or a lens in Trip may keep it.
+    "Notes/Trip.md": { fm: {} },
+    "Notes/Trip data.md": { fm: MARKED },
+    "Old/Gone data.md": { fm: MARKED },
+    // No snapshot wrote it, so it may be the person's own.
+    "Old/Plain data.md": { fm: { habits: [{ name: "Walk" }] } },
+  });
+  for (const data of ["Apps/Habits data.md", "Logs/Weight.md", "Kinds/Chore data.md", "Old/Gone data.md", "Old/Lost data.md"]) t.f.others.set(logOf(data), LINE);
+  await t.bg.start();
+  assert.deepEqual(await leftIn(t), ["Old/Gone data.md note log", "Old/Lost data.md log"]);
+});
+
+test("data with no app: a deleted app's data is listed once a sync's rename can no longer bring the app back, and not while it can", async () => {
+  const { RENAME_MS } = await import("../src/identity.ts");
+  const t = fakeBackground({ "Apps/Habits.md": { fm: HABITS }, "Apps/Habits data.md": { fm: MARKED }, "Apps/Meds.md": { fm: { ...HABITS, app: "Meds" } } });
+  t.f.others.set(logOf("Apps/Habits data.md"), LINE);
+  await t.bg.start();
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 10)); };
+  const gone = async (path: string) => {
+    t.f.files.delete(path);
+    t.data.fileDeleted(path);
+    t.f.flush();
+    t.bg.noteChanged(path);
+    await settle();
+  };
+  await gone("Apps/Habits.md");
+  assert.deepEqual(await leftIn(t), [], "a sync's create may still come");
+  assert.equal(t.bg.wentAlone("Apps/Habits.md"), true);
+  assert.equal(t.bg.dataNotes().until, new Date(2026, 10, 18, 12, 0).getTime() + RENAME_MS);
+  t.advance(RENAME_MS - 1000);
+  assert.deepEqual(await leftIn(t), []);
+  t.advance(2000);
+  assert.deepEqual(await leftIn(t), ["Apps/Habits data.md note log"]);
+  assert.equal(t.bg.dataNotes().until, undefined);
+  // Meds renamed on another device: its delete, then its create, as a sync brings them; its data comes along under the new name.
+  t.f.files.set("Apps/Meds data.md", { fm: MARKED });
+  await gone("Apps/Meds.md");
+  t.f.files.set("Health/Pills.md", { fm: { ...HABITS, app: "Meds" } });
+  t.changed("Health/Pills.md");
+  t.bg.noteChanged("Health/Pills.md");
+  await settle();
+  assert.deepEqual(t.out.renamed, [["Apps/Meds.md", "Health/Pills.md"]]);
+  assert.equal(t.bg.wentAlone("Apps/Meds.md"), false, "a rename: nothing is told");
+  t.f.files.delete("Apps/Meds data.md");
+  t.f.files.set("Health/Pills data.md", { fm: MARKED });
+  t.advance(RENAME_MS + 1000);
+  assert.deepEqual(await leftIn(t), ["Apps/Habits data.md note log"]);
+});
+
+test("data with no app: an app deleted moments after it was made went alone too; it is no rename of itself", async () => {
+  const { RENAME_MS } = await import("../src/identity.ts");
+  const t = fakeBackground({});
+  t.f.others.set(logOf("Apps/Jar data.md"), LINE);
+  await t.bg.start();
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 10)); };
+  t.f.files.set("Apps/Jar.md", { fm: { ...HABITS, app: "Jar" } });
+  t.changed("Apps/Jar.md");
+  t.bg.noteChanged("Apps/Jar.md");
+  await settle();
+  t.advance(30_000);
+  t.f.files.delete("Apps/Jar.md");
+  t.data.fileDeleted("Apps/Jar.md");
+  t.f.flush();
+  t.bg.noteChanged("Apps/Jar.md");
+  await settle();
+  assert.deepEqual(t.out.renamed, []);
+  assert.equal(t.bg.wentAlone("Apps/Jar.md"), true);
+  t.advance(RENAME_MS + 1000);
+  assert.deepEqual(await leftIn(t), ["Apps/Jar data.md log"]);
+});
+
+test("data with no app: the delete notice sends the person to the map only for what the map lists, and says it lists it after the wait for a rename", async () => {
+  const { obsidian } = await import("./support/plugin.ts");
+  const { default: GizmoPlugin } = await import("../src/main.ts");
+  const notes: Record<string, Record<string, unknown>> = { "Apps/Weight data.md": { weights: [{ kg: 80 }] }, "Apps/Jar data.md": MARKED };
+  const fileOf = (path: string) => (notes[path] ? Object.assign(new obsidian.TFile(), { path }) : null);
+  const app = {
+    vault: { getFileByPath: fileOf, getAbstractFileByPath: fileOf, getFolderByPath: () => null },
+    metadataCache: { getFileCache: (f: { path: string }) => ({ frontmatter: notes[f.path] }) },
+  };
+  const plugin = new GizmoPlugin(app as never, { id: "gizmo", dir: ".obsidian/plugins/gizmo" } as never);
+  Object.assign(plugin, { background: { wentAlone: () => true } });
+  const told = (appPath: string, dataPath: string) => {
+    obsidian.Notice.shown.length = 0;
+    (plugin as unknown as { dataStays(a: string, d: string): void }).dataStays(appPath, dataPath);
+    return [...obsidian.Notice.shown];
+  };
+  // No snapshot wrote it and it has no log: the map never lists it.
+  assert.deepEqual(told("Apps/Weight.md", "Apps/Weight data.md"), ["Weight is deleted, but its data stays in Weight data. Bases, Dataview and search still count its rows."]);
+  assert.deepEqual(told("Apps/Jar.md", "Apps/Jar data.md"), ["Jar is deleted, but its data stays in Jar data. Within 2 minutes, the automation map lists it under Data with no app, where you can move it to the trash."]);
+  assert.deepEqual(told("Apps/Gone.md", "Apps/Gone data.md"), []);
+});
+
+test("data with no app: moving it to the trash takes the data note and its log folder together, and leaves what Gizmo didn't make", async () => {
+  const { trashDataLeft } = await import("../src/vault-ops.ts");
+  const vault = (paths: string[], marked: string[]) => {
+    const trashed: string[] = [];
+    const files = {
+      marked: (path: string) => marked.includes(path) && paths.includes(path),
+      children: (folder: string) => {
+        const under = paths.filter((p) => p.startsWith(`${folder}/`) && !trashed.some((x) => p === x || p.startsWith(`${x}/`)));
+        if (!under.length) return undefined;
+        return [...new Set(under.map((p) => `${folder}/${p.slice(folder.length + 1).split("/")[0]}`))].map((path) => ({ path, folder: !paths.includes(path) }));
+      },
+      trash: async (path: string) => { trashed.push(path); },
+    };
+    return { files, trashed };
+  };
+  const log = ["Old/Gone data/log/d1mac000-2026-11.jsonl", "Old/Gone data/log/aaaa1111-2026-10 2.jsonl", "Old/Gone data/log/checkpoint-d1mac000.json", "Old/Gone data/log/base.json"];
+  const both = vault(["Old/Gone data.md", ...log], ["Old/Gone data.md"]);
+  assert.deepEqual(await trashDataLeft(both.files, "Old/Gone data.md"), ["Old/Gone data.md", "Old/Gone data"], "the folder above the log goes with it, as it holds nothing else");
+  // The person's own note beside the log keeps the folder above it; a note with no snapshot mark stays.
+  const mine = vault(["Old/Gone data.md", ...log, "Old/Gone data/Plan.md"], []);
+  assert.deepEqual(await trashDataLeft(mine.files, "Old/Gone data.md"), ["Old/Gone data/log"]);
+  // A file Gizmo didn't make in the log folder keeps the folder where it is.
+  const odd = vault(["Old/Gone data.md", ...log, "Old/Gone data/log/notes.txt"], ["Old/Gone data.md"]);
+  assert.deepEqual(await trashDataLeft(odd.files, "Old/Gone data.md"), ["Old/Gone data.md"]);
+  assert.deepEqual(odd.trashed, ["Old/Gone data.md"]);
+});
+
+test("data with no app: a sync's copy of a kept data note isn't listed, as the app's own card offers it; a note that card wouldn't take for a copy still is", async () => {
+  const copy = (ids: string[]) => ({ fm: { ...MARKED, "gizmo-ids": { habits: ids } } });
+  const t = fakeBackground({
+    "Apps/Habits.md": { fm: HABITS },
+    "Apps/Habits data.md": { fm: MARKED },
+    "Apps/Habits data (conflict iPhone 20261122-003047).md": copy(["r9"]),
+    "Apps/Habits data.sync-conflict-20261122-003047-ABC1234.md": copy(["r1"]),
+    "Apps/Habits data 2.md": copy(["r1"]),
+    // Named as iCloud names a copy, but none of its rows is in the logs: it may be a note of its own.
+    "Apps/Habits data 3.md": copy(["r9"]),
+    // A copy of data no app keeps any more is data with no app too.
+    "Old/Gone data 2.md": copy(["r1"]),
+  });
+  for (const data of ["Apps/Habits data.md", "Old/Gone data.md"]) t.f.others.set(logOf(data), LINE);
+  await t.bg.start();
+  assert.deepEqual(await leftIn(t), ["Apps/Habits data 3.md note", "Old/Gone data 2.md note", "Old/Gone data.md log"]);
+});
+
+test("data with no app: a marked data note with no log counts the rows it holds, and the trash confirm says them", async () => {
+  const { document } = await import("./support/dom.ts");
+  const { obsidian } = await import("./support/plugin.ts");
+  const { MapView } = await import("../src/map-view.ts");
+  const { Ledger } = await import("../src/ledger-store.ts");
+  const fm = { ...MARKED, habits: [{ name: "Run" }, { name: "Walk" }] };
+  const file = Object.assign(new obsidian.TFile(), { path: "Old/Jar data 3.md", stat: { mtime: 1000 } });
+  const app = {
+    vault: { getFileByPath: (p: string) => (p === file.path ? file : null), getFolderByPath: () => null },
+    metadataCache: { getFileCache: (f: unknown) => (f === file ? { frontmatter: fm } : null) },
+  };
+  const ledger = new Ledger({
+    filesIn: () => [], readFile: async () => "", append: async () => {}, writeFile: async () => {}, frontmatter: (p) => (p === file.path ? fm : undefined),
+  }, () => "d1mac000", () => 0);
+  const view = new MapView({} as never, { dataLayer: { ledger } } as never) as unknown as {
+    app: unknown;
+    leftSize(d: { dataPath: string; note: boolean; log: boolean }): Promise<{ rows: number }>;
+    trashLeft(d: { dataPath: string; note: boolean; log: boolean }, rows: number): Promise<void>;
+  };
+  view.app = app;
+  const d = { dataPath: file.path, note: true, log: false };
+  const { rows } = await view.leftSize(d);
+  assert.equal(rows, 2);
+  // The confirm as Obsidian would open it, answered Cancel.
+  const proto = obsidian.Modal.prototype as unknown as { open?: () => void };
+  let asked: Element | undefined;
+  proto.open = function (this: { titleEl: Element; contentEl: Element; onOpen(): void }) {
+    this.titleEl = document.createElement("div");
+    this.contentEl = document.createElement("div");
+    this.onOpen();
+    asked = this.contentEl;
+    (this.contentEl.querySelector("button") as HTMLElement).click();
+  };
+  try {
+    await view.trashLeft(d, rows);
+  } finally {
+    delete proto.open;
+  }
+  assert.deepEqual([...asked!.querySelectorAll("li")].map((li) => li.textContent), ["Jar data 3, with 2 rows"]);
+  assert.equal(asked!.querySelector("p")?.textContent, "No app, kind or store key points at it any more. Your trash setting says where it goes, and you can bring it back from there.");
+});

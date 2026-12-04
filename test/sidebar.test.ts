@@ -92,3 +92,65 @@ test("an app's own tab tells its headline when it changes, for the sidebar to sh
   const m = sidebarModel(map, [], new Map([["Apps/W.md", "Spent: 12"], ["Apps/P.md", "Old: 1"]]));
   assert.deepEqual(m.apps.map((a) => a.headline), ["Spent: 12", undefined], "a paused app's figure isn't shown");
 });
+
+test("beside each allowed app the sidebar counts what came since the person last looked; none, or an app not allowed, shows nothing", () => {
+  const app = (name: string, state: VaultMap["apps"][number]["state"]) => ({ path: `Apps/${name}.md`, name, state }) as VaultMap["apps"][number];
+  const map = { apps: [app("A", "allowed"), app("B", "allowed"), app("C", "paused")], embeds: [], lenses: [] } as VaultMap;
+  const m = sidebarModel(map, [], new Map(), new Map([["Apps/A.md", 3], ["Apps/B.md", 0], ["Apps/C.md", 2]]));
+  assert.deepEqual(m.apps.map((a) => [a.name, a.arrived]), [["A", 3], ["B", undefined], ["C", undefined]]);
+});
+
+test("a sidebar closed while it counts what came since doesn't go on hearing of new rows in the apps' logs", async () => {
+  // Loaded for its "obsidian" stand-in, which the sidebar's view takes its classes from.
+  await import("./support/plugin.ts");
+  const { HomeView } = await import("../src/sidebar-view.ts");
+  const t = fakeBackground({ "Apps/Other.md": { fm: OTHER } });
+  await t.bg.start();
+  let counted: (n: number) => void = () => {};
+  const listening = new Set<() => void>();
+  const plugin = {
+    background: t.bg,
+    since: { count: () => new Promise<number>((r) => { counted = r; }) },
+    dataLayer: { subscribe: (_deps: Set<string>, cb: () => void) => { listening.add(cb); return () => void listening.delete(cb); } },
+  };
+  const view = new HomeView({} as never, plugin as never);
+  Object.assign(view, { app: { workspace: { getLeavesOfType: () => [] } } });
+  const map = { apps: [{ path: "Apps/Other.md", name: "Other", state: "allowed", dataPath: "Apps/Other data.md" }], embeds: [], lenses: [] };
+  const arrived = (view as unknown as { arrived(map: unknown): Promise<Map<string, number>> }).arrived(map);
+  await view.onClose();
+  counted(2);
+  assert.equal((await arrived).get("Apps/Other.md"), 2);
+  assert.equal(listening.size, 0);
+});
+
+test("an answer in the sidebar's card that keeps nothing to undo, as Leave out, is still told, as Next tells it", async () => {
+  const { obsidian } = await import("./support/plugin.ts");
+  const { undoNotice } = await import("../src/capture-command.ts");
+  obsidian.Notice.shown.length = 0;
+  undoNotice({} as never, "Left out 2 rows with area attic", undefined);
+  assert.deepEqual(obsidian.Notice.shown, ["Left out 2 rows with area attic"]);
+});
+
+test("in the sidebar an ask's buttons go onto more lines when they don't fit, and a long label wraps in its button", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const rules = css.split("\n").filter((l) => l.startsWith(".gizmo.gz-home .gz-asks-rows"));
+  assert.ok(rules.some((l) => /li \.gz-actions \{[^}]*flex-wrap: wrap/.test(l)), rules.join("\n"));
+  assert.ok(rules.some((l) => /\.gz-actions > button \{[^}]*white-space: normal/.test(l)), rules.join("\n"));
+});
+
+test("the sidebar counts nothing new for an app open in a tab here: what comes while it is open is in view", async () => {
+  const { obsidian } = await import("./support/plugin.ts");
+  const { HomeView } = await import("../src/sidebar-view.ts");
+  const { VIEW_TYPE } = await import("../src/view.ts");
+  const t = fakeBackground({ "Apps/Other.md": { fm: OTHER }, "Apps/Shut.md": { fm: OTHER } });
+  await t.bg.start();
+  const plugin = { background: t.bg, since: { count: async () => 2 }, dataLayer: { subscribe: () => () => {} } };
+  const view = new HomeView({} as never, plugin as never);
+  const tab = Object.assign(new obsidian.FileView({}), { file: { path: "Apps/Other.md" } });
+  Object.assign(view, { app: { workspace: { getLeavesOfType: (type: string) => (type === VIEW_TYPE ? [{ view: tab }] : []) } } });
+  const map = { apps: ["Other", "Shut"].map((name) => ({ path: `Apps/${name}.md`, name, state: "allowed", dataPath: `Apps/${name} data.md` })), embeds: [], lenses: [] };
+  const arrived = await (view as unknown as { arrived(map: unknown): Promise<Map<string, number>> }).arrived(map);
+  assert.deepEqual([...arrived], [["Apps/Shut.md", 2]]);
+  await view.onClose();
+});

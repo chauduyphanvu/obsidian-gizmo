@@ -2,6 +2,7 @@ import { listed, textOf } from "../text.ts";
 import { extent, formatValue, getPath, rowsOf, seriesOf, type Point, type Row } from "../data.ts";
 import { dateWindow, periodStart, shiftPeriod, toTime, type Per } from "../time.ts";
 import { formatErrors, formatFor, formatWith, labelFor, labelOf, mapped } from "../format.ts";
+import { NONE, OTHER, partColumn } from "../group.ts";
 import type { Panel } from "../spec.ts";
 import { LEFT_RIGHT, describeChart, emptyText, groupedTotals, heading, picks, roving, selectable, seriesNames, whyEmpty } from "./common.ts";
 import { DATA_KEYS, GROUP_KEYS } from "../keys.ts";
@@ -469,6 +470,24 @@ function rowAt(data: unknown, x: string, at: unknown, series: Series[]): Row {
   return (found as Row | undefined) ?? Object.fromEntries<unknown>([[x, at], ...values]);
 }
 
+/** `stack: true` stacks a y list; `stack: <field>` splits the one y of each group's bar by the field. */
+function stackErrors(p: Panel, ys: string[]): string[] {
+  if (p.stack === true) return ys.length < 2 ? ["stack needs two or more y series"] : [];
+  if (typeof p.stack !== "string") return [];
+  if (!p.group) return [`stack: ${p.stack} needs group, e.g. group: at with per: week`];
+  return ys.length > 1 ? [`stack: ${p.stack} splits one y; give y one field`] : [];
+}
+
+/** A bar stacked by a field: one series per part, in the order groupRows gave the parts columns. */
+function partSeries(p: Panel, data: unknown, x: string, by: string): Series[] {
+  const prefix = partColumn(by, "");
+  return Object.keys(rowsOf(data)[0] ?? {}).filter((k) => k.startsWith(prefix)).map((name) => {
+    const part = name.slice(prefix.length);
+    const label = part === NONE ? "None" : part === OTHER ? "Other" : mapped(p, by, part) ?? part;
+    return { name, label, points: seriesOf(data, x, name) };
+  });
+}
+
 function chartView(kind: "line" | "bar"): ViewDef {
   return {
     id: kind,
@@ -478,7 +497,7 @@ function chartView(kind: "line" | "bar"): ViewDef {
     validate(p: Panel) {
       const ys = seriesNames(p);
       const many = ys.length > MAX_SERIES ? [`at most ${MAX_SERIES} series in y`] : [];
-      const other = [...formatErrors(p), ...(p.stack && ys.length < 2 ? ["stack needs two or more y series"] : [])];
+      const other = [...formatErrors(p), ...stackErrors(p, ys)];
       if (p.group) return [...(p.x ? ["leave out x: the x axis is the group"] : []), ...groupedTotals(p, ys, "y"), ...many, ...other];
       return [...(p.x && ys.length ? [] : [`${kind} needs x and y`]), ...groupedTotals(p, [], "y"), ...many, ...other];
     },
@@ -506,11 +525,15 @@ function chartView(kind: "line" | "bar"): ViewDef {
         { panel: { view: kind, source: "spending", group: "at", per: "week", y: ["food", "rent"], agg: "sum", stack: true } },
         { panel: { view: kind, source: "spending", group: "at", per: "week", y: "food", agg: "sum", stack: true }, errors: ["stack needs two or more y series"] },
         { panel: { view: kind, source: "spending", group: "category", stack: true }, errors: ["stack needs two or more y series"] },
+        { panel: { view: kind, source: "spending", group: "at", per: "week", y: "amount", agg: "sum", stack: "category" } },
+        { panel: { view: kind, source: "spending", x: "at", y: "amount", stack: "category" }, errors: ["stack: category needs group, e.g. group: at with per: week"] },
+        { panel: { view: kind, source: "spending", group: "at", per: "week", y: ["food", "rent"], agg: "sum", stack: "category" }, errors: ["stack: category splits one y; give y one field"] },
         { panel: { view: kind, source: "spending", group: "category", y: "amount", agg: "sum", detail: "{category}: {amount} over {count} entries" } },
         { panel: { view: kind, source: "decisions", group: "confidence", agg: "share", of: { outcome: "right" } } },
         { panel: { view: kind, source: "decisions", group: "confidence", y: "hit", agg: "share", of: { outcome: "right" } }, errors: ['agg: share gives each group its share; use share in y, not "hit"'] },
       ] : [
         { panel: { view: kind, source: "weights", x: "at", y: ["a", "b"], stack: true }, errors: ['"stack" doesn\'t apply to line'] },
+        { panel: { view: kind, source: "spending", group: "at", per: "week", y: "amount", agg: "sum", stack: "category" }, errors: ['"stack" doesn\'t apply to line'] },
         { panel: { view: kind, source: "weights", x: "at", y: "weight", detail: "{weight} on {at}" }, errors: ['"detail" doesn\'t apply to line'] },
       ]),
     ],
@@ -522,16 +545,19 @@ function chartView(kind: "line" | "bar"): ViewDef {
         heading(el, p, p.label);
         const x = p.group ?? p.x!;
         const ys = seriesNames(p);
-        const series = (ys.length ? ys : ["count"]).map((y) => ({ name: y, label: labelFor(p, y), points: seriesOf(last, x, y) }));
-        const mark = picks(p) ? (bar: SVGElement, at: unknown, label: string) => selectable(bar, p, ctx, rowAt(last, x, at, series), label) : undefined;
+        const by = typeof p.stack === "string" ? p.stack : undefined;
+        const series = by !== undefined ? partSeries(p, last, x, by)
+          : (ys.length ? ys : ["count"]).map((y) => ({ name: y, label: labelFor(p, y), points: seriesOf(last, x, y) }));
+        const mark = kind === "bar" && picks(p, ctx) ? (bar: SVGElement, at: unknown, label: string) => selectable(bar, p, ctx, rowAt(last, x, at, series), label) : undefined;
         const format = (v: number, s: number) => {
-          const f = formatFor(p, series[s].name);
+          // Each part of a bar split by a field is some of its one y.
+          const f = formatFor(p, by !== undefined ? ys[0] ?? "count" : series[s].name);
           return f === undefined ? undefined : formatWith(v, f, ctx.now);
         };
         const category = (at: unknown) => mapped(p, x, at) ?? textOf(at ?? "");
         const within = p.where?.[x];
         const empty = renderChart(el, series, {
-          kind, unit: p.unit, decimals: p.decimals, format, category, width: width ?? ctx.width(key), per: p.per, mark, goal: p.goal, stack: p.stack, now: ctx.now,
+          kind, unit: p.unit, decimals: p.decimals, format, category, width: width ?? ctx.width(key), per: p.per, mark, goal: p.goal, stack: !!p.stack, now: ctx.now,
           title: p.title ?? p.label, xName: labelOf(p, x), window: typeof within === "string" && dateWindow(within, ctx.now) ? within : undefined,
           // Rows with nothing to plot aren't an empty panel.
           empty: rowsOf(last).length ? undefined : emptyText(p, ctx.now, "No data to chart yet."),

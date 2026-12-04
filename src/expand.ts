@@ -229,11 +229,23 @@ export interface Stage {
   keys: Record<string, unknown>;
 }
 
+/** Keys whose map a panel adds to its block's, entry by entry, rather than replacing it. */
+const ADDED_KEYS: readonly string[] = ["where", "compute"];
+
+/**
+ * A block's map with a panel's entries over it, the block's first: an entry the panel leaves empty
+ * removes the block's. A block's value that isn't a map is replaced, as any other key is.
+ */
+function addedTo(block: unknown, own: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries({ ...(isPlainObject(block) ? block : {}), ...own }).filter(([, v]) => v !== null && v !== undefined));
+}
+
 /**
  * A panel whose `source` names a block gets the block's keys; the panel's own keys then replace
- * them one by one, and an empty panel key removes the key it would have inherited. When the block
- * reads another block, the source keys come from the chain's root and the blocks above the named
- * one become fixed stages, root first. `schema` is the nearest `fields` up the chain.
+ * them one by one, and an empty panel key removes the key it would have inherited. A panel's
+ * `where` or `compute` map adds to the block's instead (see addedTo). When the block reads another
+ * block, the source keys come from the chain's root and the blocks above the named one become fixed
+ * stages, root first. `schema` is the nearest `fields` up the chain.
  */
 export function expandPanel(raw: Record<string, unknown>, blocks: Blocks): {
   template: Record<string, unknown>;
@@ -253,6 +265,13 @@ export function expandPanel(raw: Record<string, unknown>, blocks: Blocks): {
   const template: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (key !== "source" && value !== null && value !== undefined) template[key] = value;
+  }
+  for (const key of ADDED_KEYS) {
+    const own = raw[key];
+    if (!isPlainObject(own)) continue;
+    const added = addedTo(block[key], own);
+    if (Object.keys(added).length) template[key] = added;
+    else delete template[key];
   }
   const inherit = (from: string, keys: Record<string, unknown>) => {
     for (const [key, value] of Object.entries(keys)) {

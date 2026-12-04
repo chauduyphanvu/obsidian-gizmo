@@ -149,7 +149,7 @@ export const board: ViewDef = {
       const drawCard = (parent: HTMLElement, row: Row, column: Column) => {
         const text = itemText(p, row, ctx.now);
         const key = rowKey(row);
-        const card = parent.createDiv({ cls: "gz-board-card" });
+        const card = parent.createDiv({ cls: ctx.arrived?.(row) ? "gz-board-card gz-arrived" : "gz-board-card" });
         if (key !== undefined) card.setAttribute("data-key", textOf(key));
         const title = card.createDiv({ cls: "gz-board-text" });
         const [name, rest] = splitItem(text);

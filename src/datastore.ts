@@ -22,10 +22,11 @@ export type DeleteResult = { row: Row; event?: string; index?: number } | { refu
 
 /**
  * One of the changes `batch` writes together; a `set` to undefined takes the field out. An `add`
- * with an `id` adds that row once, wherever it runs (an import read twice adds nothing more).
+ * with an `id` adds that row once, wherever it runs (an import read twice adds nothing more); with
+ * `was`, an id the row had before, it adds nothing either when a row was added under that one.
  */
 export type Edit =
-  | { op: "add"; list: string; row: Row; id?: string }
+  | { op: "add"; list: string; row: Row; id?: string; was?: string }
   | { op: "set"; list: string; ref: RowRef; field: string; value: unknown }
   | { op: "delete"; list: string; ref: RowRef };
 
@@ -185,7 +186,7 @@ export function frontmatterStore(
             if (e.id !== undefined) {
               const ids = seeded.get(e.list) ?? idsIn(fm, e.list);
               seeded.set(e.list, ids);
-              if (ids.includes(e.id)) {
+              if (ids.includes(e.id) || (e.was !== undefined && ids.includes(e.was))) {
                 done.push({ row: e.row, already: "there" });
                 continue;
               }
@@ -303,7 +304,8 @@ export function ledgerStore(ledger: Ledger, dataPath: string, appFm: () => Recor
         if (e.op === "add") {
           if (e.id !== undefined) {
             const rows = rowsOf(e.list);
-            const already = rows.has(e.id) ? "there" : state.gone(e.list, e.id) ? "gone" : undefined;
+            const ids = e.was === undefined ? [e.id] : [e.id, e.was];
+            const already = ids.some((id) => rows.has(id)) ? "there" : ids.some((id) => state.gone(e.list, id)) ? "gone" : undefined;
             if (already) {
               done.push({ row: e.row, already });
               wrote.push(undefined);

@@ -58,7 +58,7 @@ for (const order of ["delete first", "create first"] as const) {
     await t.bg.tick();
     await settle();
     assert.equal(fired(t)["Apps/Meds.md\nexpect:meds"], undefined);
-    assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime() }, "decided from Wednesday noon, not from the rename");
+    assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime(), since: new Date(2026, 10, 18, 12).getTime() }, "decided from Wednesday noon, not from the rename");
     // Thursday 10:00 passes with no dose: told under the app's new name.
     t.advance(22 * HOUR);
     await t.bg.tick();
@@ -107,7 +107,7 @@ test("a rename made here moves this device's state at once; the caller moves the
   await settle();
   await t.bg.tick();
   await settle();
-  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime() });
+  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime(), since: new Date(2026, 10, 18, 12).getTime() });
   assert.deepEqual(t.out.renamed, [], "a rename made here: the caller moves the rest itself");
 });
 
@@ -121,9 +121,9 @@ test("until the renaming device's data.json arrives, what the renamed app carrie
   t.advance(HOUR);
   await t.bg.tick();
   await settle();
-  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime() });
+  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime(), since: new Date(2026, 10, 18, 12).getTime() });
   movedGrants(t, "Apps/Meds.md", "Health/Pills.md");
   await t.bg.tick();
   await settle();
-  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime() }, "kept once allowed");
+  assert.deepEqual(fired(t)["Health/Pills.md\nexpect:meds"], { decided: new Date(2026, 10, 18, 12).getTime(), since: new Date(2026, 10, 18, 12).getTime() }, "kept once allowed");
 });

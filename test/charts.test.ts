@@ -2,6 +2,8 @@ import { document } from "./support/dom.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checkPanel, type Panel } from "../src/spec.ts";
+import { groupRows } from "../src/group.ts";
+import { compilePipeline } from "../src/pipeline.ts";
 import { bar, line, renderChart } from "../src/views/chart.ts";
 import { pie, slicesOf } from "../src/views/pie.ts";
 import type { PanelCtx, ViewDef } from "../src/views/registry.ts";
@@ -160,4 +162,87 @@ test("pie colours follow names, not sizes; one slice is a full ring; nothing pos
   assert.equal(one.querySelectorAll("circle.gz-ring").length, 1);
   const empty = draw(pie, { view: "pie", source: "s", x: "n", y: "v" }, [{ n: "neg", v: -2 }]);
   assert.equal(empty.querySelector(".gz-empty")!.textContent, "Nothing to show yet.");
+});
+
+const SPENT = [
+  { at: "2026-11-09T09:00", category: "food", amount: 30 },
+  { at: "2026-11-10T09:00", category: "home", amount: 100 },
+  { at: "2026-11-11T09:00", amount: 5 },
+  { at: "2026-11-16T09:00", category: "gifts", amount: 20 },
+  { at: "2026-11-16T10:00", category: "food", amount: 60 },
+  { at: "2026-11-17T09:00", category: "home", amount: 150 },
+  { at: "2026-11-17T10:00", category: "", amount: 4 },
+];
+const SPENT_FIELDS = { at: "datetime", category: ["food", "home", "fun"], amount: "number" };
+
+/** A bar chart over rows as they come from a kind with these fields, through the panel's own grouping. */
+function grouped(keys: Record<string, unknown>, rows: unknown[], schema: Record<string, string | string[]> = SPENT_FIELDS): HTMLElement {
+  const { panel, errors } = checkPanel({ view: "bar", source: "s", ...keys }, true);
+  assert.deepEqual(errors, []);
+  const p = { ...panel, schema } as Panel;
+  const el = document.createElement("div");
+  bar.mount(el, p, ctx, "k").update(compilePipeline(p, ctx.now)(rows));
+  return el;
+}
+
+test("a bar stacked by a field is split into every choice of the field in its order, then other values, then None", () => {
+  const weekly = { group: "at", per: "week", y: "amount", agg: "sum", stack: "category", schema: SPENT_FIELDS } as const;
+  assert.deepEqual(groupRows(SPENT, weekly, ctx.now), [
+    { at: "2026-11-09", count: 3, amount: 135, "category.food": 30, "category.home": 100, "category.fun": 0, "category.gifts": 0, "category.(none)": 5 },
+    { at: "2026-11-16", count: 4, amount: 234, "category.food": 60, "category.home": 150, "category.fun": 0, "category.gifts": 20, "category.(none)": 4 },
+  ]);
+  // Without y, each part is a count.
+  assert.deepEqual(groupRows(SPENT, { ...weekly, y: undefined, agg: undefined }, ctx.now)[0], {
+    at: "2026-11-09", count: 3, "category.food": 1, "category.home": 1, "category.fun": 0, "category.gifts": 0, "category.(none)": 1,
+  });
+
+  const el = grouped({ group: "at", per: "week", y: "amount", agg: "sum", stack: "category", goal: 200, format: "$0,0", values: { category: { food: "Food", home: "Home" } } }, SPENT);
+  assert.equal(el.querySelectorAll("path.gz-bar").length, 2, "one bar per week");
+  assert.deepEqual([...el.querySelectorAll(".gz-legend-name")].map(text), ["Food", "Home", "fun", "gifts", "None"]);
+  assert.equal(text(el.querySelector(".gz-stack-head")), "Week of Nov 16$234 of $200 · $34 over");
+  assert.deepEqual([...el.querySelectorAll(".gz-strip span")].map((s) => [s.getAttribute("class"), (s as HTMLElement).style.flexGrow]), [
+    ["gz-s1", "60"], ["gz-s2", "150"], ["gz-s4", "20"], ["gz-s5", "4"],
+  ]);
+  assert.deepEqual([...el.querySelectorAll(".gz-legend-value")].map(text), ["$60", "$150", "$0", "$20", "$4"]);
+});
+
+test("a bar stacked by a field shows six parts at most: past five, the rest fold into Other", () => {
+  const rows = ["a", "b", "c", "d", "e", "f", "g", "h"].map((tag, i) => ({ at: "2026-11-16T09:00", tag, n: i + 1 }));
+  const keys = { group: "at", per: "week", y: "n", agg: "sum", stack: "tag" } as const;
+  const [week] = groupRows(rows, { ...keys, schema: {} }, ctx.now);
+  assert.deepEqual(week, { at: "2026-11-16", count: 8, n: 36, "tag.d": 4, "tag.e": 5, "tag.f": 6, "tag.g": 7, "tag.h": 8, "tag.(other)": 6 });
+  const el = grouped(keys, rows, {});
+  assert.deepEqual([...el.querySelectorAll(".gz-legend-name")].map(text), ["d", "e", "f", "g", "h", "Other"]);
+  assert.deepEqual([...el.querySelectorAll(".gz-legend-value")].map(text), ["4", "5", "6", "7", "8", "6"]);
+  assert.deepEqual([...el.querySelectorAll(".gz-strip span")].map((s) => s.getAttribute("class")), ["gz-s1", "gz-s2", "gz-s3", "gz-s4", "gz-s5", "gz-s6"]);
+  // Numbers in the values sort as numbers.
+  const sizes = ["10", "9", "100"].map((size) => ({ at: "2026-11-16T09:00", size, n: 1 }));
+  assert.deepEqual([...grouped({ ...keys, y: "n", stack: "size" }, sizes, {}).querySelectorAll(".gz-legend-name")].map(text), ["9", "10", "100"]);
+});
+
+test("a bar stacked by a field keeps the other values that measure most when it folds, not the first by name; the choices keep their places", () => {
+  const notes: [string, number][] = [["apple", 1], ["bread", 1], ["cafe", 1], ["deli", 1], ["eggs", 1], ["rent", 700], ["zoo", 90]];
+  const rows = notes.map(([note, n]) => ({ at: "2026-11-16T09:00", note, n }));
+  const keys = { group: "at", per: "week", y: "n", agg: "sum", stack: "note", schema: {} } as const;
+  assert.deepEqual(groupRows(rows, keys, ctx.now), [{ at: "2026-11-16", count: 7, n: 795, "note.apple": 1, "note.bread": 1, "note.cafe": 1, "note.rent": 700, "note.zoo": 90, "note.(other)": 2 }]);
+  // Without y, by how many rows each holds.
+  const counted = ["a", "b", "c", "d", "e", "f", "z", "z", "z"].map((note) => ({ at: "2026-11-16T09:00", note }));
+  assert.deepEqual(groupRows(counted, { ...keys, y: undefined, agg: undefined }, ctx.now), [{ at: "2026-11-16", count: 9, "note.a": 1, "note.b": 1, "note.c": 1, "note.d": 1, "note.z": 3, "note.(other)": 2 }]);
+  // The choices rows hold come first, in their order; the room left goes to the biggest of the rest.
+  const mixed = [["b", 1], ["a", 1], ["c", 1], ["d", 1], ["e", 1], ["f", 1], ["y", 50]].map(([tag, n]) => ({ at: "2026-11-16T09:00", tag, n }));
+  assert.deepEqual(groupRows(mixed, { ...keys, stack: "tag", schema: { tag: ["b", "a"] } }, ctx.now), [{ at: "2026-11-16", count: 7, n: 56, "tag.b": 1, "tag.a": 1, "tag.c": 1, "tag.d": 1, "tag.y": 50, "tag.(other)": 2 }]);
+});
+
+test("a bar stacked by a field with more choices than colours drops the choices no row holds before it folds anything into Other", () => {
+  const schema = { at: "datetime", tag: ["a", "b", "c", "d", "e", "f", "g", "h"], n: "number" };
+  const keys = { group: "at", per: "week", y: "n", agg: "sum", stack: "tag", schema } as const;
+  const two = ["a", "h", "h"].map((tag, i) => ({ at: "2026-11-16T09:00", tag, n: i + 1 }));
+  assert.deepEqual(groupRows(two, keys, ctx.now), [{ at: "2026-11-16", count: 3, n: 6, "tag.a": 1, "tag.h": 5 }]);
+  // Still more than the colours, in the choices' order: the last fold into Other.
+  const seven = ["a", "b", "c", "d", "e", "f", "h"].map((tag, i) => ({ at: "2026-11-16T09:00", tag, n: i + 1 }));
+  assert.deepEqual(groupRows(seven, keys, ctx.now), [{ at: "2026-11-16", count: 7, n: 28, "tag.a": 1, "tag.b": 2, "tag.c": 3, "tag.d": 4, "tag.e": 5, "tag.(other)": 13 }]);
+  // Six choices and rows without a value fit once the choice no row holds is dropped.
+  const six = { ...schema, tag: ["a", "b", "c", "d", "e", "f"] };
+  const rows = ["a", "b", "c", "d", "e", ""].map((tag, i) => ({ at: "2026-11-16T09:00", tag, n: i + 1 }));
+  assert.deepEqual([...grouped({ group: "at", per: "week", y: "n", agg: "sum", stack: "tag" }, rows, six).querySelectorAll(".gz-legend-name")].map(text), ["a", "b", "c", "d", "e", "None"]);
 });

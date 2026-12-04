@@ -4,8 +4,6 @@ data:
   doses:
     source: "[[Dose]]"
     where: {refill: ""}
-  dose_rows:
-    source: doses
   today:
     source: "[[Dose]]"
     lines: [logged, planned, dismissed]
@@ -53,7 +51,7 @@ tabs:
       alias: medb
     - view: number
       title: Doses today
-      source: dose_rows
+      source: doses
       where: {at: today}
       agg: count
       pin: status
@@ -88,7 +86,7 @@ tabs:
       select: day
     - view: list
       title: Doses on the day I pick
-      source: dose_rows
+      source: doses
       where: {at: $day.at}
       sort: at
       item: "{med}"
@@ -150,7 +148,7 @@ tabs:
       empty: No missed doses in the last 30 days.
     - view: table
       title: What I noted
-      source: dose_rows
+      source: doses
       compute:
         noted: len(trim(coalesce(note, ""))) > 0
       where: {noted: true, at: last 30 days}

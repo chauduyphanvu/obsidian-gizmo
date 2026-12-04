@@ -1,5 +1,5 @@
 import {
-  MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf, type ViewState,
+  MarkdownView, Notice, Platform, Plugin, TFile, WorkspaceLeaf, type ViewState,
 } from "obsidian";
 import { ActivityLog, undoEntry, type Entry, type UndoResult } from "./activity.ts";
 import { openActivity, registerActivity } from "./activity-view.ts";
@@ -13,10 +13,10 @@ import { registerEmbeds } from "./embed.ts";
 import { registerGalleryCommand } from "./gallery-command.ts";
 import { checkFlows, flowContext, type FlowWhere, type Verdict } from "./flows.ts";
 import { grantedOf, isGranted, migrateGrants, sameGrant, setGrant } from "./grants.ts";
-import { moveKeys } from "./identity.ts";
+import { RENAME_MS, moveKeys } from "./identity.ts";
 import { SettingsFile, type StoredData } from "./stored.ts";
 import {
-  adoptOldLog, obsidianHost, obsidianOtherLogs, obsidianUndoIO, obsidianWrites, pluginFile, vaultFrontmatter, vaultNotes, vaultStorePath,
+  adoptOldLog, obsidianHost, obsidianOtherLogs, obsidianUndoIO, obsidianWrites, pluginFile, sinceEnv, vaultFrontmatter, vaultNotes, vaultStorePath,
 } from "./host.ts";
 import { POLICY_PATH, isPolicyPath, policyHash, readPolicy, type AppliedPolicy, type Policy } from "./policy.ts";
 import { registerPolicyCommand } from "./policy-command.ts";
@@ -28,6 +28,8 @@ import { registerLenses } from "./lens.ts";
 import type { LensIndex } from "./lenses.ts";
 import { registerCaptureCommand } from "./capture-command.ts";
 import { openNext, registerNextCommand } from "./next-command.ts";
+import { registerAway } from "./away-command.ts";
+import { Since } from "./since.ts";
 import { registerLinkCommand } from "./link-command.ts";
 import { openMap, registerMap } from "./map-view.ts";
 import { openHome, registerHome } from "./sidebar-view.ts";
@@ -45,10 +47,14 @@ import { registerShareCommands } from "./share-command.ts";
 import { registerInviteCommands } from "./invite-command.ts";
 import { SNAPSHOT_DELAY_MS, SNAPSHOT_GAP_MS } from "./snapshots.ts";
 import { permissionsOf } from "./permissions.ts";
-import { defaultDataPath, isKind, runsAsApp } from "./store.ts";
+import { basename, defaultDataPath, isKind, runsAsApp } from "./store.ts";
 import { logFileParts, logFolder } from "./ledger.ts";
+import { readMark } from "./ledger-store.ts";
 import { registerAuthoring } from "./suggest.ts";
 import { AppView, VIEW_TYPE } from "./view.ts";
+
+/** How long a deleted app note waits for a sync's create to make it a rename before Gizmo says its data stays. */
+const DATA_STAYS_MS = 5000;
 
 export default class GizmoPlugin extends Plugin {
   /** data.json: the settings every device a sync reaches shares, saved by merging (see stored.ts). */
@@ -69,6 +75,8 @@ export default class GizmoPlugin extends Plugin {
   rowLines: RowLines | undefined;
   /** What each app's panels said each time it was opened here with different keys, for Explain. */
   definitions!: DefinitionLog;
+  /** When the person last looked at each app here, and what came since (see since.ts). */
+  since!: Since;
   private grantListeners = new Set<() => void>();
   /** Leaves the user switched to source view, and for which note. */
   private sourceLeaves = new WeakMap<WorkspaceLeaf, string>();
@@ -92,6 +100,7 @@ export default class GizmoPlugin extends Plugin {
     await adoptOldLog(this).catch(() => {});
     this.activity = new ActivityLog(pluginFile(this, deviceFile(DEVICE_FOLDERS.activity, this.device.id)), Date.now, () => obsidianOtherLogs(this));
     this.definitions = new DefinitionLog(pluginFile(this, deviceFile(DEVICE_FOLDERS.definitions, this.device.id)), Date.now);
+    this.since = new Since(sinceEnv(this), pluginFile(this, deviceFile(DEVICE_FOLDERS.seen, this.device.id)));
     // The device that runs background work keeps each data note's snapshot current, a few seconds after
     // a change and at most every five minutes; what's waiting is written before Obsidian quits.
     this.dataLayer.setSnapshots({
@@ -134,8 +143,11 @@ export default class GizmoPlugin extends Plugin {
     // A delete may be half of a rename another device made, arriving by sync: what is kept for the
     // app waits (see identity.ts), and data.json isn't written for what another device did.
     this.registerEvent(this.app.vault.on("delete", (file) => {
+      const data = this.background?.dataPathOf(file.path);
       this.dataLayer.fileDeleted(file.path);
       if (isPolicyPath(file.path)) this.grantsChanged();
+      // A sync's rename brings the note back as a create within moments: only a delete that stays alone is told.
+      if (data !== undefined) window.setTimeout(() => this.dataStays(file.path, data), DATA_STAYS_MS);
     }));
     // A rename made here: everything kept for the app follows it, data.json included.
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
@@ -144,6 +156,7 @@ export default class GizmoPlugin extends Plugin {
       if (file instanceof TFile) void this.moveDataNote(file, oldPath);
       if (moveKeys(this.store, oldPath, file.path)) void this.saveSettings();
       void this.activity.rename(oldPath, file.path);
+      this.since.marks.move(oldPath, file.path);
       this.background?.renamed(oldPath, file.path);
     }));
     registerEmbeds(this);
@@ -158,6 +171,7 @@ export default class GizmoPlugin extends Plugin {
       { name: "Activity of every app", run: () => openActivity(this) },
     ]);
     registerNextCommand(this);
+    registerAway(this);
     registerPolicyCommand(this);
     registerShareCommands(this);
     registerInviteCommands(this);
@@ -193,8 +207,10 @@ export default class GizmoPlugin extends Plugin {
   /** `data.json` changed on disk (a sync from another device): what was allowed there holds here too, and what changed here and isn't saved yet stays. */
   async onExternalSettingsChange(): Promise<void> {
     const before = this.store.policy?.hash;
+    const away = JSON.stringify(this.store.away);
     await this.settingsFile.reload();
     if (this.store.policy?.hash !== before) this.background?.policyChanged();
+    if (JSON.stringify(this.store.away) !== away) this.background?.awayChanged();
     this.grantsChanged();
   }
 
@@ -224,6 +240,33 @@ export default class GizmoPlugin extends Plugin {
     const result = await undoEntry(entry, obsidianUndoIO(this));
     await this.activity.setUndone(entry.id, result.undone);
     return result;
+  }
+
+  /**
+   * An app note another device renamed, seen here as a delete and a create (see identity.ts): this
+   * device's own files follow it; data.json isn't written for what another device did.
+   */
+  renamedElsewhere(from: string, to: string): void {
+    void this.activity.rename(from, to);
+    this.since.marks.move(from, to);
+  }
+
+  /**
+   * An app or kind note deleted with nothing coming back as its other half: its data note and log
+   * stay, and Bases and search still count their rows, so the person is told where to remove them.
+   * The map lists only what Gizmo wrote (a note with a snapshot's mark, a folder of logs), once the
+   * wait for a sync's rename is over: a delete made here can't be told from one a sync brought.
+   */
+  private dataStays(appPath: string, dataPath: string): void {
+    const vault = this.app.vault;
+    if (!this.background?.wentAlone(appPath) || (!vault.getAbstractFileByPath(dataPath) && !vault.getAbstractFileByPath(logFolder(dataPath)))) return;
+    const note = vault.getFileByPath(dataPath);
+    const listed = (note && readMark(this.app.metadataCache.getFileCache(note)?.frontmatter) !== undefined)
+      || vault.getFolderByPath(logFolder(dataPath))?.children.some((c) => c instanceof TFile && logFileParts(c.path) !== undefined);
+    const where = listed
+      ? `Within ${RENAME_MS / 60_000} minutes, the automation map lists it under Data with no app, where you can move it to the trash.`
+      : "Bases, Dataview and search still count its rows.";
+    new Notice(`${basename(appPath)} is deleted, but its data stays in ${basename(dataPath)}. ${where}`, 12_000);
   }
 
   /**

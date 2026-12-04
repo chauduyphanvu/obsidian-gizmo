@@ -1373,6 +1373,8 @@ button.gz-lens-toggle {
 /* Delete keeps Obsidian's warning colours in the sheet's button shape. */
 .gizmo .gz-sheet-actions > button.gz-row-action.mod-warning { border-color: transparent; background: var(--background-modifier-error); color: var(--text-on-accent); }
 .gizmo .gz-sheet-actions > button.gz-row-action.mod-warning:hover { background: var(--background-modifier-error-hover); }
+/* The rows behind a bar, day or slice, last: as Explain draws them, at the sheet's width. */
+.gizmo .gz-sheet-body > .gz-sheet-rows { padding: 0; max-width: none; margin: 26px 0 0; }
 /* == /sheet == */
 
 /* Edit in place: a dropdown in an edited column is as wide as its longest choice, never cut short. */
@@ -1476,6 +1478,13 @@ button.gz-lens-toggle {
 .gizmo .gz-reconcile-rows li { display: flex; align-items: flex-start; gap: var(--size-4-2); padding: var(--size-4-1) 0; border-top: 1px solid var(--background-modifier-border); }
 .gizmo .gz-reconcile-what { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; padding-top: var(--size-2-2); }
 .gizmo .gz-reconcile-rows li .gz-actions { flex: none; margin: 0 0 0 auto; }
+/* The choices a row only in the file is accepted with, under what it says: each a small menu, then where it came from. */
+.gizmo .gz-reconcile-set { display: flex; flex-wrap: wrap; gap: var(--size-4-1) var(--size-4-3); margin-top: var(--size-4-1); }
+.gizmo .gz-reconcile-choice { display: inline-flex; align-items: center; gap: var(--size-2-2); font-size: var(--font-ui-small); }
+.gizmo .gz-reconcile-choice select { height: auto; padding-top: 1px; padding-bottom: 1px; font-size: var(--font-ui-small); }
+@media (pointer: coarse) {
+  .gizmo .gz-reconcile-choice select { min-height: 44px; }
+}
 /* This app's asks, in its tab: as the rows to check, one per line with its buttons at the right. */
 .gizmo .gz-asks-rows { list-style: none; padding: 0; margin: var(--size-4-2) 0 0; }
 .gizmo .gz-asks-rows li { display: flex; align-items: flex-start; gap: var(--size-4-2); padding: var(--size-4-1) 0; border-top: 1px solid var(--background-modifier-border); }
@@ -1574,7 +1583,7 @@ button.gz-lens-toggle {
   display: grid; grid-template-columns: minmax(9ch, max-content) minmax(0, 1fr) auto; gap: var(--size-4-3); align-items: baseline;
   padding: var(--size-2-2) 0; border-top: 1px solid var(--background-modifier-border);
 }
-.gizmo.gz-explain .gz-explain-knob { grid-template-columns: minmax(0, 1fr) auto; }
+.gizmo.gz-explain .gz-explain-knob, .gizmo.gz-explain .gz-explain-row.gz-explain-each { grid-template-columns: minmax(0, 1fr) auto; }
 .gizmo.gz-explain .gz-explain-adds { font-variant-numeric: tabular-nums; text-align: right; }
 .gizmo.gz-explain .gz-explain-origin, .gizmo.gz-explain .gz-explain-same, .gizmo.gz-explain .gz-explain-more, .gizmo.gz-explain .gz-explain-none, .gizmo.gz-explain .gz-explain-keys {
   color: var(--text-muted); font-size: var(--font-ui-small);
@@ -1610,7 +1619,9 @@ button.gz-lens-toggle {
 .gizmo.gz-home .gz-asks > .gz-title { display: none; }
 .gizmo.gz-home .gz-asks-rows li { flex-wrap: wrap; }
 .gizmo.gz-home .gz-asks-what { flex: 1 1 0; }
-.gizmo.gz-home .gz-asks-rows li .gz-actions { flex-basis: 100%; margin: 0; padding-left: calc(7px + var(--size-4-2)); }
+.gizmo.gz-home .gz-asks-rows li .gz-actions { flex-basis: 100%; flex-wrap: wrap; margin: 0; padding-left: calc(7px + var(--size-4-2)); }
+/* A choice's name is in its label (Add “Küche, oben” to Chore): longer than the sidebar is wide, it wraps. */
+.gizmo.gz-home .gz-asks-rows .gz-actions > button { max-width: 100%; height: auto; min-height: var(--input-height); white-space: normal; text-align: start; }
 .gizmo.gz-home .gz-asks-rows .gz-actions { opacity: 1; }
 .gizmo .gz-asks-app { font-size: var(--font-ui-smaller); }
 .gizmo .gz-home-apps { list-style: none; padding: 0; margin: 0; }
@@ -1628,6 +1639,37 @@ button.gz-lens-toggle {
 .gizmo .gz-status.is-off { background: var(--text-faint); }
 .gizmo .gz-status.is-bad { background: var(--color-red); }
 .gizmo .gz-home-app .gz-status { margin-top: 0; }
+.gizmo .gz-home-arrived { flex: none; color: var(--text-accent); font-size: var(--font-ui-smaller); font-variant-numeric: tabular-nums; }
+.gizmo .gz-home-away { display: flex; align-items: center; justify-content: space-between; gap: var(--size-4-2); padding: var(--size-4-2) var(--size-4-3); border-radius: var(--radius-m); background: var(--background-secondary); font-size: var(--font-ui-small); }
+
+/* == since: what came since the person last looked, and its rows' dots (app-since.ts) == */
+.gizmo .gz-since:empty { display: none; }
+.gizmo .gz-since { margin-top: 6px; color: var(--text-muted); font-size: var(--font-ui-small); font-variant-numeric: tabular-nums; }
+.gizmo .gz-since::before,
+.gizmo .gz-table tr.gz-arrived > td:first-child::after,
+.gizmo .gz-list > li.gz-arrived::after {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--interactive-accent); vertical-align: middle;
+}
+.gizmo .gz-since::before { margin-right: 8px; }
+.gizmo .gz-table tr.gz-arrived > td:first-child::after, .gizmo .gz-list > li.gz-arrived::after { margin-left: 6px; }
+.gizmo .gz-rowcard.gz-arrived { position: relative; }
+.gizmo .gz-rowcard.gz-arrived::after, .gizmo .gz-board-card.gz-arrived::after {
+  content: ""; position: absolute; top: 8px; right: 8px; width: 6px; height: 6px; border-radius: 50%; background: var(--interactive-accent);
+}
+.gizmo button.gz-since-open {
+  height: auto; padding: 0; background: none; box-shadow: none; border: none; color: inherit; font: inherit; text-align: left;
+  text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer;
+}
+.gizmo button.gz-since-open:hover { color: var(--text-normal); }
+
+/* == away: the Away window (away-command.ts) == */
+.gizmo.gz-away .gz-away-now { font-weight: var(--font-semibold); }
+.gizmo.gz-away .gz-away-days { display: flex; flex-wrap: wrap; gap: var(--size-4-3); margin-bottom: var(--size-4-3); }
+.gizmo.gz-away .gz-away-day { display: flex; flex-direction: column; gap: var(--size-2-2); color: var(--text-muted); font-size: var(--font-ui-small); }
+.gizmo.gz-away .gz-away-apps { list-style: none; padding: 0; margin: 0 0 var(--size-4-3); display: flex; flex-direction: column; gap: var(--size-2-3); }
+.gizmo.gz-away .gz-away-apps label { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--size-4-2); }
+.gizmo.gz-away .gz-away-apps .gz-muted { font-size: var(--font-ui-smaller); }
+.gizmo.gz-away .gz-away-error { min-height: 1.5em; color: var(--text-error); font-size: var(--font-ui-small); }
 
 /* == permission: the card that asks for an app's OK (app-cards.ts) == */
 .gizmo .gz-permission { padding: var(--size-4-4) var(--size-4-5); }

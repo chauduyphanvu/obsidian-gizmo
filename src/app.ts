@@ -10,18 +10,21 @@ import {
   renderUsage, renderYamlError, yamlProblem, type CardApp,
 } from "./app-cards.ts";
 import { AsksCard, type AppAsks } from "./app-asks.ts";
+import { DOTTED_VIEWS, SinceLine } from "./app-since.ts";
 import { AppChecks, attentionSection } from "./app-checks.ts";
 import { explainSource, type ExplainApp } from "./app-explain.ts";
 import { AppInspector } from "./app-inspector.ts";
 import { Timers } from "./app-timers.ts";
 import { AppWrites } from "./app-writes.ts";
 import { asOfText } from "./responses.ts";
+import { appData, type Since } from "./since.ts";
+import type { Span } from "./away.ts";
 import { rowsOf, type Row } from "./data.ts";
 import { coveredBy, rhythmState, type RhythmState } from "./asks.ts";
 import { windowAt, type Rhythm } from "./expect.ts";
 import { stampParts } from "./time.ts";
 import { DataLayer, WebError, type AppFiles } from "./datalayer.ts";
-import { EXPLAINED } from "./explain.ts";
+import { EXPLAINED, explainGroup } from "./explain.ts";
 import { drawExplain, type ExplainSource } from "./explain-view.ts";
 import { panelsOf, type DefinitionLog } from "./definitions.ts";
 import { fileDep, folderDep, nameDep } from "./deps.ts";
@@ -40,14 +43,15 @@ import { compilePipeline, tracePipeline } from "./pipeline.ts";
 import { panelLine } from "./yamlpos.ts";
 import { APP_MAX, APP_PAD, HOSTED_MAX, HOSTED_PAD, MAX_COLUMNS, TRACKS, columnsFor, composedWidth, isNarrow, rowTracks, spanOn, widthFor } from "./layout.ts";
 import { compose, type Placement, type Scope } from "./compose.ts";
-import { deleteFocused, Sheet, type DrawIcon } from "./sheet.ts";
+import { deleteFocused, Sheet, xText, type DrawIcon, type Opened } from "./sheet.ts";
 import { basename, dataPathOf, devicesFolder, isComponent } from "./store.ts";
-import { mountView } from "./views/common.ts";
+import { mountView, pickOf } from "./views/common.ts";
 import { sayBelow } from "./views/addline.ts";
 import { segmented, type Segmented } from "./views/segmented.ts";
 import { sourceOf, viewDef, type PanelCtx, type PanelHandle, type SheetPick, type TimerState, type VerbState, type ViewDef } from "./views/registry.ts";
 import type { AlertFeed } from "./alert-keys.ts";
 import { checklistList } from "./panel.ts";
+import type { OpenTab } from "./tab-note.ts";
 
 const CACHE_MS = 5 * 60_000;
 /** How long a panel waits for the network before painting the disk copy. */
@@ -145,6 +149,14 @@ export interface AppEnv {
   /** Whether the person chose to leave the saved rows of a rename as they are (see renameKey); kept across restarts. */
   leftAlone?(key: string): boolean;
   leaveAlone?(key: string): void;
+  /** Asks before notes go to the trash: what goes, then Cancel and the action; true for the action. */
+  askToTrash?(heading: string, lines: string[], note: string, action: string): Promise<boolean>;
+  /** Moves a note to the trash, where the person's trash setting says. */
+  trash?(path: string): Promise<void>;
+  /** When the person last looked at each app here, and what came since (see since.ts). */
+  since?: Since;
+  /** The away days that cover an app (see away.ts), which its streaks skip. */
+  away?(appPath: string): Span[];
 }
 
 /** What an app keeps while it is open: input values, selections, the open tab and its timers. */
@@ -208,6 +220,8 @@ export interface Mounted {
    * that shows nothing can say why (see canSayWhy). None for a disk copy.
    */
   raw?: { data: unknown; now: Date };
+  /** What the view was last given to draw: its rows after every step, or a disk copy's. */
+  shown?: unknown;
 }
 
 /** Why a source failed, in plain words: what a web request met, else the failure's own message. */
@@ -263,6 +277,8 @@ export class AppController {
   private checks: AppChecks;
   /** In the app's own tab as it is now: what the person is asked of it, above its records. */
   private asksCard: AsksCard | undefined;
+  /** In the app's own tab as it is now: what came since the person last looked here. */
+  private since: SinceLine | undefined;
   private explained: ExplainApp;
   private inspector: AppInspector;
   private refreshHandle: number | undefined;
@@ -345,6 +361,13 @@ export class AppController {
         notify: (text) => this.env.notify(text),
       });
     }
+    if (env.since && this.ownTab) {
+      this.since = new SinceLine(env.since, appPath, {
+        now: () => this.env.now(),
+        redrawRows: () => this.redrawRows(),
+        explainer: (rows) => this.figureSince(rows),
+      });
+    }
     if (!hosting) this.rail = this.shell.createDiv({ cls: "gz-rail-slot" });
     const current = () => this.env;
     this.ctx = {
@@ -375,6 +398,8 @@ export class AppController {
       selected: (name) => this.selections.get(name),
       alerts: env.alerts,
       reconcile: (p) => this.checks.reconcileOf(p),
+      arrived: (row) => this.since?.has(row) ?? false,
+      away: () => current().away?.(appPath) ?? [],
     };
   }
 
@@ -403,6 +428,7 @@ export class AppController {
     if (this.resizeHandle) window.clearTimeout(this.resizeHandle);
     this.checks.stop();
     this.asksCard?.stop();
+    this.since?.stop();
     this.rhythmRun++;
     window.clearTimeout(this.rhythmTimer);
     this.shell.remove();
@@ -411,6 +437,25 @@ export class AppController {
   /** Refetches this app's web sources; the panels that use them update when the data arrives. */
   reload(): void {
     this.env.data.forgetUrls([...this.mounted.values()].map((m) => m.source).filter(isUrl));
+  }
+
+  /**
+   * What the open tab shows, to save it as a note (see tab-note.ts): its panels that are drawn, in
+   * their order on screen, those above the tabs first; of records drawn as one, each of them, not
+   * only the one picked. Undefined while the app shows no panels.
+   */
+  openTab(): OpenTab | undefined {
+    const spec = this.spec;
+    if (!spec || !this.grid) return undefined;
+    const all = [...this.mounted.values()];
+    const tabs = new Set(all.flatMap((m) => (m.tab === undefined ? [] : [m.tab])));
+    const byEl = new Map(all.map((m) => [m.el as Element, m]));
+    const panels = [...this.grid.querySelectorAll(".gz-panel")].flatMap((el) => {
+      const m = byEl.get(el);
+      const drawn = m && !m.idle && !el.classList.contains("gz-loading") && (m.tab === undefined || m.tab === this.activeTab);
+      return drawn ? [{ p: m.p, data: m.shown, el: m.el }] : [];
+    });
+    return { app: basename(this.appPath), tab: tabs.size > 1 ? this.activeTab : undefined, at: this.env.now(), past: this.env.data.at !== undefined, spec, panels };
   }
 
   // ---- Data inspector -----------------------------------------------------------------------
@@ -666,6 +711,10 @@ export class AppController {
     }
     // The rail goes in only once the app shows, not above an error or a question.
     if (railAfter && this.rail) header.insertBefore(this.rail, railAfter.nextSibling);
+    if (this.since) {
+      this.since.place(railAfter ?? header);
+      this.since.start(appData(spec, dataPath));
+    }
     for (const k of toAllow) renderKindToAllow(header, k, this.cards);
 
     // An app opened in its own tab has been seen; the background acts only for those, even when they ask for nothing.
@@ -1114,10 +1163,12 @@ export class AppController {
       if (rhythms.some((d) => changed.has(d))) void this.refreshRhythms();
       if (!kept.some((d) => changed.has(d))) return;
       void this.checks.checkHandEdit();
+      void this.checks.checkSyncCopies();
       void this.checks.checkRenames();
       void this.checks.checkReconcile();
     });
     void this.checks.checkHandEdit();
+    void this.checks.checkSyncCopies();
     void this.checks.checkRenames();
     void this.checks.checkReconcile();
     void this.checks.checkAhead();
@@ -1201,6 +1252,7 @@ export class AppController {
   /** `asOf`: the data is a disk copy fetched then, and says so. `raw`: what the source gave for it. */
   private show(m: Mounted, data: unknown, asOf?: number, raw?: Mounted["raw"]): void {
     m.raw = raw;
+    m.shown = data;
     if (m.remount) {
       m.handle.destroy?.();
       m.el.empty();
@@ -1366,24 +1418,77 @@ export class AppController {
 
   // ---- Explain ------------------------------------------------------------------------------
 
-  /** Opens the Explain window of the first figure the app shows, as `=` does; false when it shows none. */
+  /**
+   * Opens the Explain window of the bar, day or slice in focus, or of the one the side sheet shows
+   * while the focus is in the sheet; else of the first figure the app shows, as `=` does. False
+   * when there is none. A bar in focus of two or more fields has no one figure, and opens nothing.
+   */
   explainFirst(): boolean {
+    if (!this.env.explain) return false;
+    const group = this.focusedGroup();
+    if (group) {
+      if (group.one) this.explainPanel(group.id, group.row);
+      return true;
+    }
     const m = [...this.mounted.values()].find((x) => !x.idle && x.source && EXPLAINED.includes(x.p.view) && x.p.agg !== "streak");
-    if (!m || !this.env.explain) return false;
+    if (!m) return false;
     this.explainPanel(m.id);
     return true;
   }
 
-  /** Opens where a panel's figure comes from (see explainSource): in the side sheet in the app's own tab, else in a window. */
-  private explainPanel(id: string): void {
+  /** The bar, day or slice in focus, or the one the side sheet shows while the focus is in it; `one` when it has one figure. */
+  private focusedGroup(): { id: string; row: Row; one: boolean } | undefined {
+    const at = this.shell.ownerDocument.activeElement;
+    const sheet = this.sheet;
+    const pick = at && pickOf(at);
+    let found: { m: Mounted | undefined; row: Row } | undefined;
+    if (pick && !pick.record) found = { m: [...this.mounted.values()].find((x) => x.el.contains(at)), row: pick.row };
+    // A panel in the sheet that reads the pick answers for itself, as a figure there does.
+    else if (at && sheet?.opened && !sheet.opened.pick.record && sheet.el.contains(at) && !sheet.panels.contains(at)) {
+      found = { m: this.mounted.get(sheet.opened.key), row: sheet.opened.pick.row };
+    }
+    const m = found?.m;
+    if (!found || !m?.raw || m.idle) return undefined;
+    const e = explainGroup(m.p, m.raw.data, m.raw.now, found.row);
+    return e && { id: m.id, row: found.row, one: !e.fields };
+  }
+
+  /**
+   * Opens where a panel's figure comes from (see explainSource), or with `group`, the figure of the
+   * bar, day or slice that row stands for: in the side sheet in the app's own tab, else in a window;
+   * with `from`, at what moved it since then.
+   */
+  private explainPanel(id: string, group?: Row, from?: number): void {
     const m = this.mounted.get(id);
     if (!m || m.idle || !this.env.explain) return;
-    const src = explainSource(m, this.explained);
-    const kicker = m.p.title ?? "This figure";
+    const named = group && { row: group, name: xText(m.p, group, this.env.now()) ?? "" };
+    const src = { ...explainSource(m, this.explained, named), ...(from !== undefined && { from }) };
+    const kicker = m.p.title ?? (named?.name || "This figure");
     if (!this.openPage("explain", kicker, (el) => {
       el.createEl("h2", { cls: "gz-sheet-title", text: "Where this figure comes from" });
       void drawExplain(el.createDiv({ cls: "gizmo" }), src);
     })) this.env.explain(src);
+  }
+
+  /**
+   * What opens the headline figure's Explain at what moved it since a time, else the first figure's;
+   * undefined when the app shows none, or when the figure counts none of `rows`, which came since:
+   * rows it leaves out, as a file's rows still to check, can't have moved it.
+   */
+  private async figureSince(rows: ReadonlySet<string>): Promise<((from: number) => void) | undefined> {
+    const figures = [...this.mounted.values()].filter((x) => !x.idle && x.source && EXPLAINED.includes(x.p.view) && x.p.agg !== "streak");
+    const m = figures.find((x) => this.placements.get(x.id)?.slot === "headline") ?? figures[0];
+    if (!m || !this.env.explain) return undefined;
+    const e = await explainSource(m, this.explained).shown().catch(() => undefined);
+    return e?.parts.some((x) => x.id !== undefined && rows.has(x.id)) ? (from) => this.explainPanel(m.id, undefined, from) : undefined;
+  }
+
+  /** Draws the panels that show rows afresh, so the rows that came since the person last looked carry their dot. */
+  private redrawRows(): void {
+    for (const m of this.mounted.values()) {
+      if (m.idle || !m.source || !DOTTED_VIEWS.includes(m.p.view)) continue;
+      void this.loadPanel(m);
+    }
   }
 
   // ---- The side sheet -----------------------------------------------------------------------
@@ -1401,7 +1506,7 @@ export class AppController {
     const opened = { key: id, p: m.p, ctx: this.ctxFor(id) };
     if (redrawn) {
       if (sheet.from !== id) return;
-      if (pick) sheet.refresh({ ...opened, pick });
+      if (pick) sheet.refresh({ ...opened, pick, ...this.behind(m, pick) });
       else this.closeSheet();
       return;
     }
@@ -1414,9 +1519,19 @@ export class AppController {
       before.pick.clear();
       this.dropInnerPicks();
     }
-    sheet.open({ ...opened, pick });
+    sheet.open({ ...opened, pick, ...this.behind(m, pick) });
     this.shell.addClass("gz-sheet-open");
     this.seat();
+  }
+
+  /**
+   * For a bar, day or slice picked: the rows behind it, worked out from what the panel's source gave
+   * on the load it shows (none for a disk copy), and its Explain where it has one figure.
+   */
+  private behind(m: Mounted, pick: SheetPick): Pick<Opened, "behind" | "explain"> {
+    const e = !pick.record && m.raw ? explainGroup(m.p, m.raw.data, m.raw.now, pick.row) : undefined;
+    if (!e) return {};
+    return { behind: e, ...(this.env.explain && !e.fields && { explain: () => this.explainPanel(m.id, pick.row) }) };
   }
 
   /** Closes the sheet; `clear` takes its pick back (picking the element again already has). */

@@ -13,7 +13,8 @@ import { hasRule, ruleOf, settledBy } from "./match.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { compileFormula, formulaReads, rowFormula, type FormulaEnv } from "./formula.ts";
 import { readRef } from "./template.ts";
-import { checklistList, formFields } from "./panel.ts";
+import { checklistList, formFields, keptFields } from "./panel.ts";
+import { asField } from "./units.ts";
 
 /**
  * What running a panel's actions needs, and nothing more: an open app passes its env; something
@@ -342,7 +343,9 @@ export async function runActions(p: Panel, input: Row, deps: ActionDeps): Promis
   // `date` and `time` as typed in notes; `at`, what the row is stamped with, carries its offset.
   const stamp = { ...stampParts(when), at: stampOf(when) };
   const unshown = p.view === "form" ? defaultsBeyond(p, when) : {};
-  const given = p.row ? fillRow(p.row, { ...stamp, ...unshown, ...input }, { prev: undefined, vars: p.rowVars ?? {}, now: when }) : input;
+  // What a value typed in another unit was typed as goes with its field (see asField).
+  const fromForm = Object.fromEntries(keptFields(p).flatMap((f) => [f, asField(f)]).filter((f) => Object.hasOwn(input, f)).map((f) => [f, input[f]]));
+  const given = p.row ? { ...fromForm, ...fillRow(p.row, { ...stamp, ...unshown, ...input }, { prev: undefined, vars: p.rowVars ?? {}, now: when }) } : input;
   const empty = p.row && emptyFormula(p.row, given, { ...stamp, ...unshown, ...input }, p.rowVars ?? {});
   if (empty) return stopped(deps, empty, `Not saved: ${empty}`);
   // What `row` (or the form) gives wins key by key; the defaults come after it.

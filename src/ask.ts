@@ -56,7 +56,7 @@ export function askHelp(kinds: readonly AskKind[]): string[] {
     "? and a kind, then any of these:",
     "sum, avg, count, min, max or last, and a number field; or list for the rows",
     "a value to keep (food), or field=value",
-    "per day, week, month or year; or by a field",
+    "per day, week, month or year; by a field; or both, to split each bar by the field",
     "today, this week, this month, last 30 days, since sep, since 2026-09-01",
     "planned for the planned rows, all for every line",
     kinds.length ? `Kinds: ${kinds.map((k) => `${k.shortcut && k.shortcut !== k.name ? `${k.name} or ${k.shortcut}` : k.name} (${Object.keys(k.fields).join(", ")})`).join("; ")}` : NO_KINDS,
@@ -160,7 +160,8 @@ function valueIn(kind: AskKind, field: string, text: string): string[] {
  * Reads an ask line (the text after `?`) against the vault's kinds. First a kind, by its name or
  * shortcut; then, in any order: an aggregate (`sum avg count min max last`, the sum of the kind's
  * first number field when none is said, a count when it has none), a number field, `list`, a value
- * of a field to keep (`food`) or `field=value`, `per <day|week|month|year>` or `by <field>`, a window
+ * of a field to keep (`food`) or `field=value`, `per <day|week|month|year>` and `by <field>` (both
+ * split each bar of a sum or count by the field), a window
  * `dateWindow` knows or `since <date|month>`, and `planned` or `all` for those lines. Each word is
  * one thing or an error that names it; a word that could be two things says how to write each.
  */
@@ -317,8 +318,9 @@ export function parseAsk(text: string, kinds: readonly AskKind[], now: Date): As
     const extra = agg ?? (per ? "per" : by ? "by" : field);
     if (extra !== undefined) return fail(`list shows the rows themselves; leave out “${extra}”`);
   }
-  if (per && by) return fail("an ask groups per a time or by a field, not both");
   const how: AskAgg = agg ?? (numbers.length ? "sum" : "count");
+  // Each bar is split into parts that add up to it: a sum's or a count's do, an avg's or a max's don't.
+  if (per && by && how !== "sum" && how !== "count") return fail(`${how} per ${per} can't be split by ${by}; ask sum or count, or leave out by`);
   if (how === "count" && field !== undefined) return fail(`count counts the rows; leave out ${field}`);
   const of = how === "count" ? undefined : field ?? numbers[0];
   if (how !== "count" && of === undefined) return fail(`${label} has no number field to ${how}; ask count instead`);
@@ -329,7 +331,7 @@ export function parseAsk(text: string, kinds: readonly AskKind[], now: Date): As
   const kept = { ...where, ...(when && { at: when.cond }), ...(unsettled && { matched: "" }) };
   const shownLines = lines.includes("all") ? "all" : lines.length === 1 ? lines[0] : lines.length ? lines : undefined;
   const what = list ? "rows" : how === "count" ? "count" : `${how} of ${of}`;
-  const grouped = per ? ` per ${per}` : by ? ` by ${by}` : "";
+  const grouped = `${per ? ` per ${per}` : ""}${by ? ` by ${by}` : ""}`;
   const title = [
     `${what}${grouped}`,
     ...Object.entries(where).map(([f, v]) => (typeof v === "string" ? v : `${f}=${v}`)),
@@ -346,7 +348,7 @@ export function parseAsk(text: string, kinds: readonly AskKind[], now: Date): As
   if (per || by) {
     const view = per && (how === "avg" || how === "last") ? "line" : "bar";
     const totals = how === "count" ? {} : { y: of, agg: how };
-    return { ok: true, kind, panel: { view, ...base, ...lastFirst, group: per ? "at" : by, ...(per && { per }), ...totals } };
+    return { ok: true, kind, panel: { view, ...base, ...lastFirst, group: per ? "at" : by, ...(per && { per }), ...totals, ...(per && by && { stack: by }) } };
   }
   return { ok: true, kind, panel: { view: "number", ...base, ...lastFirst, ...(of !== undefined && { field: of }), agg: how } };
 }

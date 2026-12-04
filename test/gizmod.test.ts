@@ -405,7 +405,7 @@ test("a line gizmod adds to a note someone else is writing keeps their edit", as
  * Pills, allowed in Obsidian, with a daily rhythm whose deadline passed two minutes ago; gizmod last
  * decided it a day before, so it finds that window missed as it starts, and pushes it to a stub ntfy.
  */
-async function missedPills(tailscaleAddress: () => Promise<string | undefined>, before?: (home: string) => void) {
+async function missedPills(tailscaleAddress: () => Promise<string | undefined>, before?: (home: string) => void, settings: Record<string, unknown> = {}) {
   const pushes: { body: string; title?: string; actions?: string }[] = [];
   const stub = createServer((req, res) => {
     let body = "";
@@ -422,7 +422,7 @@ async function missedPills(tailscaleAddress: () => Promise<string | undefined>, 
   const pills = { app: "Pills", panels: [{ view: "button", label: "Took", save: "doses", shortcut: "took" }], expect: [{ id: "daily", every: "day", by, source: "doses", say: `nothing by ${by}` }] };
   const root = vaultDir({
     "Apps/Pills.md": { fm: pills },
-    ".obsidian/plugins/gizmo/data.json": JSON.stringify({ grants: { "Apps/Pills.md": permissionsOf(readSpec(pills, { path: "Apps/Pills.md" })!.spec!, "Apps/Pills.md") } }),
+    ".obsidian/plugins/gizmo/data.json": JSON.stringify({ grants: { "Apps/Pills.md": permissionsOf(readSpec(pills, { path: "Apps/Pills.md" })!.spec!, "Apps/Pills.md") }, ...settings }),
     ".obsidian/plugins/gizmo/triggers/gzpills1.json": JSON.stringify({ v: 2, fired: { "Apps/Pills.md\nexpect:daily": { decided: Date.now() - 23 * 3_600_000 } } }),
   });
   const home = mkdtempSync(join(tmpdir(), "gizmod-home-"));
@@ -440,7 +440,7 @@ async function missedPills(tailscaleAddress: () => Promise<string | undefined>, 
     return { status, body: JSON.parse(out) as Record<string, unknown> };
   };
   const doses = async () => (await s.env.data.ledger!.state("Apps/Pills data.md")).lists.get("doses")?.rows ?? [];
-  return { s, stub, pushes, due, by, home, post, doses, close: async () => { await s.close(); stub.close(); } };
+  return { s, stub, pushes, due, by, home, root, post, doses, close: async () => { await s.close(); stub.close(); } };
 }
 
 test("a missed rhythm is pushed with a Done button to gizmod's Tailscale address, whose token logs the dose in that window once", async () => {
@@ -568,4 +568,15 @@ test("a missed window is still pushed when the answers file can't be read or wri
   } finally {
     await unwritable.close();
   }
+});
+
+test("gizmod honours the away days set in Obsidian: a missed window of an app they cover is passed over, neither kept nor pushed", async () => {
+  const day = 86_400_000;
+  const t = await missedPills(async () => "100.64.0.7", undefined, { away: [{ from: Date.now() - 2 * day, to: Date.now() + day, apps: ["Apps/Pills.md"] }] });
+  await t.close();
+  const fired = JSON.parse(readFileSync(join(t.root, ".obsidian/plugins/gizmo/triggers/gzpills1.json"), "utf8")) as { fired: Record<string, { decided: number }> };
+  assert.equal(fired.fired["Apps/Pills.md\nexpect:daily"].decided, t.due.getTime(), "the window was decided");
+  assert.equal(t.pushes.length, 0);
+  const kept = (await t.s.env.data.ledger!.state("Apps/Pills data.md")).lists.get("expect_missed")?.rows ?? [];
+  assert.equal(kept.length, 0);
 });

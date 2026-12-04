@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readSpec } from "../src/spec.ts";
 import { permissionsOf } from "../src/permissions.ts";
+import { compilePipeline, tracePipeline } from "../src/pipeline.ts";
+import { whyWords } from "../src/views/common.ts";
 
 const URL_A = "https://api.example.com/forecast?lat=1";
 
@@ -78,4 +80,85 @@ test("unused blocks ask for nothing", () => {
   })!;
   assert.deepEqual(permissionsOf(r.spec!, "Apps/X.md"), ["net:api.example.com"]);
   assert.equal(r.spec!.panels[0].panel.source, URL_A);
+});
+
+const NOW = new Date(2026, 10, 18, 12, 0);
+
+test("a panel's where adds to its block's where, the block's first; a key both give is the panel's", () => {
+  const r = readSpec({
+    app: "x",
+    data: { doses: { source: "doses", where: { refill: "", at: "this year" } } },
+    panels: [
+      { view: "number", source: "doses", where: { at: "today" }, agg: "count" },
+      { view: "number", source: "doses", where: { med: "A" }, agg: "count" },
+    ],
+  })!;
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.spec!.panels.map((ps) => ps.panel.where), [{ refill: "", at: "today" }, { refill: "", at: "this year", med: "A" }]);
+  assert.deepEqual(Object.keys(r.spec!.panels[1].panel.where!), ["refill", "at", "med"]);
+  // Why a panel shows nothing tells every condition it kept rows by.
+  const p = r.spec!.panels[1].panel;
+  const rows = [{ refill: "", med: "B", at: "2026-11-17T08:00" }];
+  assert.deepEqual(whyWords(p, tracePipeline(p, NOW, rows), NOW).lost[0], "where {refill: , at: this year, med: A} kept 0 of 1 row");
+});
+
+test("a panel's where entry left empty removes the block's; where left empty removes the whole where", () => {
+  const r = readSpec({
+    app: "x",
+    data: { doses: { source: "doses", where: { refill: "", at: "this year" } } },
+    panels: [
+      { view: "number", source: "doses", where: { refill: null, med: "A" }, agg: "count" },
+      { view: "number", source: "doses", where: { refill: null, at: null }, agg: "count" },
+      { view: "number", source: "doses", where: null, agg: "count" },
+      { view: "number", source: "doses", where: { gone: null }, agg: "count" },
+    ],
+  })!;
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.spec!.panels.map((ps) => ps.panel.where), [{ at: "this year", med: "A" }, undefined, undefined, { refill: "", at: "this year" }]);
+  // A panel naming no block has nothing to remove: an empty entry is a where it can't read, as before.
+  const own = readSpec({ app: "x", panels: [{ view: "number", source: "doses", where: { refill: null }, agg: "count" }] })!;
+  assert.deepEqual(own.errors, ['panel 1: "where" has the wrong type (expected where)']);
+});
+
+test("a where that isn't a map is not added to: the panel's replaces the block's, as any key does", () => {
+  const r = readSpec({
+    app: "x",
+    data: { doses: { source: "doses", where: { refill: "" } } },
+    panels: [{ view: "number", source: "doses", where: "today", agg: "count" }],
+  })!;
+  assert.deepEqual(r.errors, ['panel 1: "where" has the wrong type (expected where)']);
+  const block = readSpec({
+    app: "x",
+    data: { doses: { source: "doses", where: "today" } },
+    panels: [{ view: "number", source: "doses", where: { med: "A" }, agg: "count" }],
+  })!;
+  assert.deepEqual(block.errors, ['data.doses: "where" has the wrong type (expected where)']);
+  assert.deepEqual(block.spec!.panels[0].panel.where, { med: "A" });
+});
+
+test("a panel's compute adds to its block's in the block's order: a formula the panel gives in its place, its own after", () => {
+  const r = readSpec({
+    app: "x",
+    data: { spend: { source: "spend", compute: { a: "x * 2", b: "a + 1", c: "b * 10" } } },
+    panels: [{ view: "table", source: "spend", compute: { a: "x * 3", d: "b * 2", c: null } }],
+  })!;
+  assert.deepEqual(r.errors, []);
+  const p = r.spec!.panels[0].panel;
+  assert.deepEqual(p.compute, { a: "x * 3", b: "a + 1", d: "b * 2" });
+  assert.deepEqual(compilePipeline(p, NOW)([{ x: 1 }]), [{ x: 1, a: 3, b: 4, d: 8 }]);
+});
+
+test("in a chain, the panel adds to the where of the block it names; the blocks above stay stages of their own", () => {
+  const r = readSpec({
+    app: "x",
+    data: {
+      readings: { source: "readings", where: { ok: true } },
+      weight: { source: "readings", where: { what: "weight" }, sort: "at" },
+    },
+    panels: [{ view: "number", source: "weight", where: { at: "last 30 days" }, field: "value", agg: "avg" }],
+  })!;
+  assert.deepEqual(r.errors, []);
+  const p = r.spec!.panels[0].panel;
+  assert.deepEqual(p.where, { what: "weight", at: "last 30 days" });
+  assert.deepEqual(p.upstream, [{ where: { ok: true } }]);
 });

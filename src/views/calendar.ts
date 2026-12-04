@@ -95,14 +95,14 @@ function dayName(date: string): string {
   return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }).replace(",", "");
 }
 
-/** A day's own look and what it picks: its tooltip text, its shade, today's outline, and its row for `select`. */
+/** A day's own look and what it picks: its tooltip text, its shade, today's outline, and its row for `select` or the side sheet. */
 function markDay(el: Element, p: Panel, ctx: PanelCtx, days: Days, date: string, today: string): void {
   const label = days.label(date);
   el.setAttribute("data-date", date);
   const step = days.step(date);
   if (step) el.classList.add(`gz-step-${step}`);
   if (date === today) el.classList.add("gz-today");
-  if (picks(p)) {
+  if (picks(p, ctx)) {
     selectable(el, p, ctx, days.row(date), label);
   } else {
     el.setAttribute("role", "img");

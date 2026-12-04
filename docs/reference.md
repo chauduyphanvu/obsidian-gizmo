@@ -92,7 +92,7 @@ Run **Gizmo: New app from the gallery** to copy an app, its components and its k
 | Household chores | Each chore is a row of the kind Chore, with who did it. Plan the rota as planned rows, for example `@every week from thu 20:00`, and plan each bit of upkeep with how often, such as `@every 3 months` for the furnace filter. A chore done by anyone settles its turn, and **Next** asks about a turn that nothing settled. See this week's rota, what is overdue, who did what this week and the upkeep of the next 12 months. What upkeep costs is saved in Spend, so Budget counts it. Gizmo does not plan the next time when you do one; plan it again. Each phone keeps its own log, so two people can save at the same time. |
 | Book finder | Search Open Library. Add a book to your shelf as a note, then set its status on its card. |
 | Project board | Move each project from idea to done on a board. See the dates of all projects on a timeline. |
-| Task inbox | Add a task from anywhere. Set a task to done in the table, and Gizmo changes the checkbox in the note of that task. |
+| Task inbox | Add a task from anywhere. Set a task to done in the table, and Gizmo changes the checkbox in the note of that task. **Done this week** counts the tasks with a done date (✅) in this week. |
 | Decision journal | Write a decision before you see the result. Give it a score later, and see the percentage of correct decisions. |
 | Trip planner | Prepare one trip: the days until you go, a list of items to pack, the itinerary, the weather and the money. Plan each cost of the trip as a planned row of Spend, and see what is spent, what is still to come and what the trip comes to against the `budget` property. Gizmo tells you when the trip will pass its budget, before you spend it. Type each amount abroad in yen, and Gizmo saves it in dollars. A bank charge dated in the days of the trip counts in it when its category is travel. |
 | Trades | Save each buy and sell as a row of the kind Trade, long only: a sell over the shares that you hold is shown, not accepted in silence. See what you hold at its average cost, the value of the picked position, and the gain each year that sells made at average cost. Plan buys as planned rows; **Next** asks about one whose day passed, and a buy settles it. A broker's CSV export comes in through `Inbox/Broker`. It is a record of what you did, not advice. |
@@ -163,7 +163,7 @@ The `view` key sets the view of a panel. Each panel also accepts `title`, `tab` 
 
 **Ledgers.** A table or a list groups its rows by date when they are in date order. The rows are sorted by a date field, or they show a dated `at` column. Gizmo groups by day (Today, Yesterday, a weekday or a date). It groups by week (This week, Last week, Week of…) when the dates have no time of day and span more than two weeks. A table shows a total in each group: the sum if its first number column has a money format (`$`, `€`, `£` or `¥`), and the average if not. A group whose rows have different values in a choice column that the table shows, for example a weight and a pulse in `what`, gets no average, because they are different things. A sum of money is still shown, whatever the category of each row. The total sits over the column that it adds up. A list shows the same total for the first number that its `item` shows. A list with no `item` uses its `value` field. In a table, the date column shows the time of day in a day group, and the date in a week group. In a day group, the column goes away if the dates have no time. A new row of a table or list slides in. A ledger needs 2 rows or more. A table or list with `group` or `layout: cards` is not a ledger.
 
-**Colours.** Charts draw data in ink and pencil grey. A bar chart with one series draws its bars in pencil, and the current period in ink. A bar over `goal` is amber. The goal is a dashed line, with its label at the right of the plot. A line with one series is ink, and its last value is a label at its end. Several series keep different colours. With `stack: true` and several `y` fields, a bar chart draws one bar for each x: the total. The composition of the bar that you see (the last bar, or the one under the pointer) is a strip above the chart, and a legend gives each value.
+**Colours.** Charts draw data in ink and pencil grey. A bar chart with one series draws its bars in pencil, and the current period in ink. A bar over `goal` is amber. The goal is a dashed line, with its label at the right of the plot. A line with one series is ink, and its last value is a label at its end. Several series keep different colours. With `stack`, a bar chart draws one bar for each x: the total. The composition of the bar that you see (the last bar, or the one under the pointer) is a strip above the chart, and a legend gives each value. Refer to [Stack the bars](#shape-the-data).
 
 **Calendar, board and timeline.** The year heatmap is grey. Today has an outline, and a caption under it names the day that you point at, with its count and the meaning of the shades. A board has no box around a column. A card splits its text at the first ` · `: the first part is its name, and the rest is a line under it. A timeline has a Today line in the accent colour. A bar that ended before today is pencil, and an item that starts after today is an outline.
 
@@ -191,7 +191,7 @@ Each view has a role. The role tells where its panel goes:
 
 The app is at most 848 px wide. It reads from the top down:
 
-1. The title of the note, and the text of `app`.
+1. The title of the note, and the text of `app`. Under them, a line can tell you what came since you last looked.
 2. The time rail, folded to **Now** until you open it. Refer to [Activity, history and replay](#activity-history-and-replay).
 3. The answer band. Controls from `inputs` come before it.
 4. The add line.
@@ -199,27 +199,45 @@ The app is at most 848 px wide. It reads from the top down:
 6. The flow: evidence, workspaces and records, in the order that you write them.
 7. The side sheet, at the right, when you pick something, or for **Explain** and **History**.
 
+**Since you last looked.** In the app's own tab, a line under the title tells you which rows came from a different source since you last looked at the app on this device. For example: "Since Tue 18:02: 3 from Sam, 14 from Checking 2026-11.csv, 2 from your phone". A source is a person in a shared kind, a file that you imported, or a different device (gizmod too), by its name. Gizmo reads the name of a device from its file in `devices/` in the plugin folder. `record` adds samples, and the line counts them together, for example "12 samples". The line names three sources, then adds the rows of the others, for example "and 5 more". It does not count a row that you added on this device, or a row that was deleted or undone after it came. It also does not count a row that was set aside, when it came or after it came, for example with **Not mine**. The time is a time today, a day of this week with its time, or a date.
+
+The first time that you open an app on a device, Gizmo shows no line. Gizmo records the time when you open the app, and again when its tab closes or shows a different note, the past or what if. The next line counts from that time. Thus the line and the dots tell you about the same rows while the tab stays open. Each device records its own times, for each app, in `seen/<device>.json` in the plugin folder. A renamed app keeps its time, also when you renamed it on a different device and a sync brings the rename while Obsidian is open on this device.
+
+While the tab stays open, each row that the line counts has a dot in tables, lists and boards. Select the line to open [Explain](#explain-a-figure) for the headline figure, or else for the first figure, at what moved it since then. If the app has no figure that Explain can show, the line is only text. The line is also only text if the figure counts none of the rows that came, for example rows from a file that still wait on the card of the kind.
+
 **The answer band.** The first `number` is the headline: a big figure with its unit and label. If there is no `number`, the first `progress` is the headline, or else the first answer panel. The other answer panels sit beside it as facts. A figure counts up when its value changes, unless your system is set for reduced motion. With `compare: previous`, the headline says how the value differs from the window before, for example `↑ 12% more than Oct 1–20 · $1,146.90`. If that window is shorter than 3 days, it gives the amount and not the percent. When the `alert` of an answer panel is on, a line under the panel says so, in the error colour.
 
 **The facts.** Each other `number` is one line beside the headline: its title, its figure, and its change or note.
 
 **The meter.** A `progress` with the same `source`, `where`, `field` and `agg` as a `number` is not a fact. Gizmo draws it under that number, as its meter. The meter shows how much is left. If `where` has a date window that holds now, it also shows how much is left for each of the days that remain, and a tick marks an even pace. The fill turns to the error colour only when the value is greater than `max`. A value equal to `max` is not over.
 
-**The side sheet.** Select a row, a card, a bar or a day to open it in a sheet at the right of the app. On a narrow screen, the sheet comes up from the bottom. The sheet shows the name of what you picked and its `detail` text. For a row of a table or a list, a card of a board or an item of a timeline, it also shows the fields, and the field controls of `edit`, the row actions and **Open** for a note. The panels that read the pick show in the sheet. A table, list, board or timeline row opens the sheet even without `select` or `detail`. A day, a bar, a slice or a dot opens it only with `select` or `detail`. To close the sheet, select the same thing again, select **Close**, push Escape or go to another tab. The pick is then cleared.
+**The side sheet.** Select a row, a card, a bar or a day to open it in a sheet at the right of the app. On a narrow screen, the sheet comes up from the bottom. The sheet shows the name of what you picked and its `detail` text. For a row of a table or a list, a card of a board or an item of a timeline, it also shows the fields, and the field controls of `edit`, the row actions and **Open** for a note. The panels that read the pick show in the sheet. A table, list, board or timeline row opens the sheet even without `select` or `detail`. A day, a bar or a slice of a panel with `group` opens it too, with the rows behind it. A dot, and a bar or a slice of a panel without `group`, opens it only with `select` or `detail`. To close the sheet, select the same thing again, select **Close**, push Escape or go to another tab. The pick is then cleared.
 
 For a row of a list that the app saves, the sheet also has **Delete**, and its time (**When**) is a date and time field. A row of a [kind](#kinds) is one only in the kind note, or in an app that saves to the kind: an app that only reads a kind cannot delete or move its rows, or change them by any other way. **Delete** removes the row, closes the sheet and shows "Deleted …" under the panel for 6 seconds, with **Undo**. Undo puts back the same row, so edits from other devices still find it. A change to **When** cannot be a time that has not come yet. The activity log and the time rail show the two changes, and you can undo them later. You cannot delete or move notes, tasks, web rows or rows of a base, or any row in the past.
 
+**The rows behind a bar, a day or a slice.** For a bar, a day or a slice of a panel with `group`, the sheet shows the rows that make it, after the panels that read the pick. Gizmo finds them with the steps of the panel itself, as [Explain](#explain-a-figure) does. Thus the rows cannot disagree with the bar. A sentence tells how the figure comes from the rows, for example "The sum of amount over 3 rows." It gives each field the label of the panel. For a sum, the largest row is first, and each row shows its amount. For a count, each row shows 1. Each row also shows its time and its other fields. With two or more fields in `y`, the rows are those of all the fields, and a row shows no amount. Each row shows the values of those fields as the panel shows them: with their labels, and in the format or the `unit` of the panel, for example "The average of each of High and Low, over 2 rows." and "Nov 9 · High 11 °C · Low 0 °C". **Delete** removes a row and shows "Deleted …" under the panel, with **Undo**. The sheet stays on the bar. **Delete** shows only for a row that the sheet can delete, as for a row above: not for notes, web rows, rows of a kind that the app only reads, or any row in the past. **Explain**, or `=`, shows where the figure of the bar comes from and what moved it. If Gizmo cannot find the rows for sure, it shows none.
+
 **Said in place, with Undo.** Each change that you make in the app, in its own tab, shows under the panel where you made it, with **Undo**: an edited cell, a tick, a moved card, a field that a form sets, rows that you accept, a row action. ⌘Z (Ctrl Z) undoes the latest one while you do not type in a field. A change that fails shows as a notice.
 
-**What waits for you.** Rows from a file to check, and the asks of the app from [Next](#next), are lists that you can do from the keyboard. They are one Tab stop. Up and down move. Enter does the main action (**Accept**, **Run**, **It happened**). `x` is **Not mine** or **Dismiss**. `s` skips an ask until tomorrow. In rows from a file, Space selects a row, and Shift Enter accepts the rows that you selected, or all rows if you selected none, as one change. After an action, the focus goes to the row that is now in the same place. An ask whose answer only opens this app is not in the list.
+**What waits for you.** Rows from a file to check, and the asks of the app from [Next](#next), are lists that you can do from the keyboard. They are one Tab stop. Up and down move. Enter does the main action (**Accept**, **Run**, **It happened**). `x` is **Not mine**, **Dismiss**, **Refuse** or **Leave out**. `s` skips an ask until tomorrow. In rows from a file, Space selects a row, and Shift Enter accepts the rows that you selected, or all rows if you selected none, as one change. After an action, the focus goes to the row that is now in the same place. An ask whose answer only opens this app is not in the list.
 
 **Verb buttons.** A `button` that saves rows for a rhythm of `expect` shows where the rhythm is now: **Done today**, **Due by 10:00**, or **Late: due by 10:00**. Of these buttons, only the first one that is due or late has the accent colour. A button that saves for no rhythm keeps it. Refer to [Expectations](#expectations).
 
 **Records that come one after another.** In the app's own tab, two or more `table`, `list` or `checklist` panels with a title, one after another in the flow, show as one panel. A panel that reads a value from `inputs`, for example search results, does not join them. Their titles are a switch above them. A table with more than 20 rows has a box that filters its rows by the words that you type. Escape clears it.
 
-**Keyboard and screen readers.** The items that you can pick in a panel have one Tab stop together: rows, list items, cards, days, bars, the legend of a pie and the dots of a scatter. Tab goes to the picked item, or else to the first item. The next Tab goes out of the panel. The arrow keys move between the items and do not pick: up and down in tables and lists, left and right on bars and dots, and all four in cards, a board and a calendar. Home and End go to the first and the last item. Enter or Space picks the item. On a board, Shift ← and Shift → move the card to the column beside it. In the app's own tab, Backspace or Delete on a row, card or item of a list that the app saves deletes it, as **Delete** in the sheet does. With the sheet open, up and down pick the item before or after the one that it shows. The tabs of an app are a switch: ← and → go to the tab beside, Home and End to the first and the last. A screen reader reads each chart as one sentence, for example "Weight, last 6 months: 24 entries from 82.1 kg on May 3 to 79.4 kg on Nov 20, lowest 79.1, goal 75". A hidden table after a line or bar chart gives each point. On a touch screen, checklist rows, chips, row actions, the **Move** control of a card, the buttons of the add line and the **Close** button of the sheet are at least 44 px tall.
+**Keyboard and screen readers.** The items that you can pick in a panel have one Tab stop together: rows, list items, cards, days, bars, the legend of a pie and the dots of a scatter. Tab goes to the picked item, or else to the first item. The next Tab goes out of the panel. The arrow keys move between the items and do not pick: up and down in tables and lists, left and right on bars and dots, and all four in cards, a board and a calendar. Home and End go to the first and the last item. Enter or Space picks the item. On a board, Shift ← and Shift → move the card to the column beside it. In the app's own tab, Backspace or Delete on a row, card or item of a list that the app saves deletes it, as **Delete** in the sheet does. With the sheet open, up and down pick the item before or after the one that it shows: a row, a card, a bar, a day or a slice. The tabs of an app are a switch: ← and → go to the tab beside, Home and End to the first and the last. A screen reader reads each chart as one sentence, for example "Weight, last 6 months: 24 entries from 82.1 kg on May 3 to 79.4 kg on Nov 20, lowest 79.1, goal 75". A hidden table after a line or bar chart gives each point. On a touch screen, checklist rows, chips, row actions, the **Move** control of a card, the buttons of the add line and the **Close** button of the sheet are at least 44 px tall.
 
-**Tabs and hosts.** Each tab keeps its own pane, laid out the same way. An app in an embed or a lens has the same layout, with no title, no time rail, no side sheet, no asks, no merged records and no width limit. There, the `detail` text shows under the rows, and the panels that read a pick show at the end of the app.
+**Tabs and hosts.** Each tab keeps its own pane, laid out the same way. An app in an embed or a lens has the same layout, with no title, no time rail, no line of what came since you last looked, no side sheet, no asks, no merged records and no width limit. There, the `detail` text shows under the rows, and the panels that read a pick show at the end of the app.
+
+**Save a tab as a note.** Use this to show an app to a person who does not use Obsidian, for example a doctor. Select **Save this tab as a note…** in the tab menu. Gizmo makes a new Markdown note in the folder of the app and opens it. The name of the note is `<App> — <Tab> <date>.md`, or `<App> <date>.md` if the app has no tabs to pick. The date is the day that the note shows. If a note has that name, Gizmo adds 2, 3 and so on. It does not write over a note. The note tells the time that it shows, with the same clock as the times of its rows. Then it has the panels of the tab in their order, with the panels above the tabs first:
+
+- A figure is one line: its title, its value with its unit, and the lines under it, for example its change or its meter.
+- A table, a calendar, a board or a timeline is a Markdown table, with the labels and formats of the panel. A list is a Markdown list. If the panel shows its rows under day or week headings, each row also shows its date, in the format of the panel for that field if it has one.
+- A chart is its sentence for screen readers. A line or bar chart also has its table of points.
+- A panel gives a maximum of 200 rows. After them, the note tells how many more rows there are. If a panel cannot read its data, the note tells this.
+- Buttons, forms, inputs, timers, checklists, alerts and rows from a file to check are not in the note.
+
+The note has no `app` line and no Gizmo keys. It is a record, so it does not change when your data changes. In **As of…**, the note shows the app at that past time. In **What if…**, you cannot select the item, because what-if rows are not real.
 
 **`layout: grid`.** Add `layout: grid` to keep the earlier layout. Panels sit in a grid of up to 4 columns, in the order that you write them, and `span` sets the width of each. Forms, buttons and picks are as they were, with no side sheet. Only the text `composed` or `grid` sets the layout of the app. In a note that is one panel, any other `layout` value belongs to that panel, for example `cards` for a table or `year` for a calendar.
 
@@ -236,11 +254,15 @@ The `source` key tells a panel where its rows come from.
 | `tasks`, with `from` | One row for each checkbox line in those notes. |
 | `this` | The properties of the note that shows the panel. |
 | A base, for example `Books.base` | The notes that the Obsidian base finds. |
-| A vault file: `.csv`, `.json` or `.ics` | The rows of that file. Write its path from the root of the vault, for example `Finance/bank.csv`: Gizmo does not find the file by its name, so the permission and your data policy name the file that it reads. |
+| A vault file: `.csv`, `.json`, `.ics`, `.ofx` or `.qfx` | The rows of that file. Write its path from the root of the vault, for example `Finance/bank.csv`: Gizmo does not find the file by its name, so the permission and your data policy name the file that it reads. |
 | `expect` | The results of the `expect` rules of the app. |
 | `asks` | What all apps ask of you now, as **Next** shows it. Refer to [Next](#next). |
 
 A web source can also have `headers` and a `body`. A source with a `body` sends a POST request.
+
+A row of `tasks` has `text`, `done`, `status`, `path`, `name`, `line` and `tags`. It also has the five dates of the Tasks plugin: `due` (📅), `scheduled` (⏳), `start` (🛫), `created` (➕) and `completed` (✅). Gizmo also reads the Dataview form of each date: `due::`, `scheduled::`, `start::`, `created::` and `completion::`. A date that the task does not have is empty. Use these dates as other dates, for example `where: {completed: this week}`.
+
+A table with `edit: [done]` ticks a task in its note. Gizmo changes the checkbox of the task. If the line has a date of the Tasks plugin, Gizmo also adds ` ✅` and the date of today, as the Tasks plugin does: `- [x] Fix the gate 📅 2026-12-05 ✅ 2026-11-20`. When you clear the box, Gizmo removes the ✅ date, and also a `completion::` date. On a line with no date of the Tasks plugin, Gizmo changes only the checkbox. Gizmo does not write the Dataview form. **Undo** puts back the line as it was, with its ✅ date or its `completion::` date.
 
 If a web source fails and Gizmo has no saved copy of its answer, the panel tells why in clear words: "Couldn't reach api.example.com. Check the connection.", "api.example.com answered 429: too many requests. Try again later.", "api.example.com answered 500." or "The answer from api.example.com isn't JSON." Select **Try again** to load the panel again. Select **Show in source** to go to the line of the panel. A panel with a saved copy shows that copy and its age.
 
@@ -261,7 +283,52 @@ Gizmo writes the time into the `at` field of each saved row. Dates in `where` ca
 
 Formulas use a fixed list of functions, for example `if`, `round` and `prev`. They have no variables and no loops.
 
-A field with a [unit](#units) shows in that unit without more keys. To change how Gizmo shows other values, use `unit`, `decimals`, `format`, `labels` and `values`. A format can be a pattern, for example `"$0,0.00"`, or a word: `date`, `time` or `relative`. A `number` can have `compare: previous`. A chart can have `goal`, and a bar chart can have `stack: true`.
+**A panel on a data block.** A panel that names a block in `source` gets the keys of the block. A key of the panel replaces that key of the block. An empty key, for example `sort: ~`, removes it. `where` and `compute` are different: the panel adds its entries to the entries of the block. The entries of the block come first.
+
+```yaml
+data:
+  doses:
+    source: "[[Dose]]"
+    where: {refill: ""}
+panels:
+  - view: number
+    title: Doses today
+    source: doses
+    where: {at: today}
+    agg: count
+```
+
+Here, the panel counts the doses of today that are not refills: its `where` is `{refill: "", at: today}`.
+
+- If the block and the panel give the same field, Gizmo uses the entry of the panel. In `compute`, that formula stays in the position of the block, so the formulas of the block after it read its new value.
+- An empty entry removes that entry of the block: `where: {refill: ~}`. `""` is not empty here: it keeps the rows where the field has no value.
+- `where: ~` removes all of the `where` of the block.
+- A block can name a different block in `source`. Gizmo then uses the steps of the first block before the steps of the second block. The panel adds its entries only to the block that it names.
+
+A field with a [unit](#units) shows in that unit without more keys. To change how Gizmo shows other values, use `unit`, `decimals`, `format`, `labels` and `values`. A format can be a pattern, for example `"$0,0.00"`, or a word: `date`, `time` or `relative`. A `number` can have `compare: previous`. A chart can have `goal`, and a bar chart can have `stack`.
+
+**Stack the bars.** `stack` stacks the parts of each bar. It shows the total, and the parts of that total.
+
+- `stack: true` stacks the `y` fields of a bar chart. Give `y` two or more fields, for example `y: [food, rent]`.
+- `stack` and a field, for example `stack: category`, divides each bar by the values of that field. The chart needs `group`, and one field or none in `y`. Each part is the `agg` of `y` for the rows with that value. Without `y`, each part is a count of rows.
+
+```yaml
+- view: bar
+  title: Each week by category
+  source: "[[Spend]]"
+  where: {at: last 8 weeks}
+  group: at
+  per: week
+  y: amount
+  agg: sum
+  stack: category
+  values: {category: {food: Food, home: Home}}
+```
+
+- The parts come in the order of the choices of the field, and each choice has a part. Then come the other values that the rows hold, in sort order. Rows without a value are in the part "None".
+- Each part shows the value as it is, or the text that `values` gives it.
+- A chart shows no more than six parts: one for each colour. If there are more, the chart first removes the choices that no row has. If there are still more, the sixth part is "Other", and it holds the rest. The choices that rows have keep their parts. The other values with the largest totals get the parts that are left: the `agg` of `y`, or the number of rows without `y`.
+- The height of a bar is the sum of its parts. Thus, use `agg: sum`, or no `y`. With `avg`, `min` or `max`, a bar does not show the `agg` of all its rows.
 
 `compare: previous` needs a date window in `where`, for example `{at: this month}`. Gizmo compares a window that still runs with the same part of the window before. On Nov 20, `this month` is compared with Oct 1 to 20, and not with all of October. A month steps back by calendar months. If the month before is shorter, Gizmo stops at its last day. A window that looks ahead, for example `next 7 days`, is compared whole.
 
@@ -344,7 +411,7 @@ Push `/` to move to the first add line, when no field has focus. After a save, a
 | `save: <list>` | Saves a row into a list in the data note. |
 | `save: <notes block>`, `name` | Makes a note in the folder of that block. `template` gives its first text. |
 | `save: this` | Writes the form values into the properties of the note that shows the form. |
-| `row` | Sets the values that a save writes, for example `title: "{title}"`. These values replace the values of the form: the row has only the fields that `row` names, the time, and the `default` of each field of the kind or `data` block that the form does not show. To keep a value that you type, name it: `note: "{note}"`. A value that starts with `=` is a formula. |
+| `row` | Sets the values that a save writes, for example `title: "{title}"`. A value that starts with `=` is a formula. Refer to [A row that keeps what you type](#a-row-that-keeps-what-you-type). |
 | `append`, `line` | Adds a line to the end of a note, for example `line: "- [ ] {task}"`. `append` names the note by its path from the vault's root, plain or as a link: `Journal/Inbox` and `"[[Journal/Inbox]]"` are the same note. |
 | `notify` | Shows a notice. In the composed layout, a form or a button says it under itself. |
 | `open` | Opens a note. |
@@ -364,7 +431,7 @@ row:
   amount: "=round(yen / $this.rate, 2)"
 ```
 
-- The saved row has the fields of `row` and the time. Here, Gizmo saves `local` and `amount`, and not `yen`.
+- Here, the form has the fields `item` and `yen`, and it saves to the kind Spend. `yen` is not a field of Spend, so Gizmo saves `local` and `amount`, and not `yen`.
 - A formula reads the same values as text in braces: the fields of the form, or of the row of the button, and `date`, `time` and `at`.
 - It can also read `$this.<property>` and the names in `inputs` or `params`.
 - It uses the functions of `compute`, but not `prev`.
@@ -374,6 +441,25 @@ row:
 - To save text that starts with `=`, write the text as a formula: `="=== a heading"`.
 
 A save to a kind, or to a block with `fields`, keeps a number field a number. Gizmo tells you about a `row` value that cannot be a number, for example `lunch` or `{date}`. It checks other values when it saves the row. Text that is a number, for example `12.50`, is saved as a number. Other text stops the save, and the notice says why.
+
+### A row that keeps what you type
+
+If a form saves to a kind, or to a `data` block with `fields`, the row keeps the value that you type in each field of that kind or block. `row` adds values to the row. If `row` names a field, its value replaces the value that you type.
+
+```yaml
+- view: form
+  save: "[[Trade]]"
+  fields: [symbol, shares, price]
+  row: {side: buy}
+```
+
+Here, Gizmo saves `symbol`, `shares` and `price` as you type them, `side: buy`, and the time. It also saves the `default` of each field of the kind or block that the form does not show.
+
+- A field of the form that is not a field of the kind or block, for example `yen`, is not saved. To save it, use it in `row`: `local: "{yen}"`.
+- If the form saves to a list or a folder without `fields`, the row has only the fields that `row` names, and the time. To keep a value that you type there, name it: `note: "{note}"`.
+- A form without `row` saves all its fields.
+- In a save to a folder, a field `name` that gives the name of the new note is not also saved as a property.
+- Gizmo tells you about a field of the form that it does not save and that no value of `row`, `line`, `notify`, `open`, `name` or the `fill` of `then` uses: `the form asks for "yen" and never saves or uses it`. The panel shows. A form with a `template` does not get this message, because the template can use each field.
 
 ## Inputs and names
 
@@ -536,11 +622,20 @@ import:
 - A value that starts with `=` is a formula over the columns of the file, as a value of `row` is over the fields of a row. A column with a space in its name is `field("Posted Date")` there. To give a field the same value in each row, write a formula that is only a text in quotes or a number: `what: '="systolic"'` puts `systolic` in `what` of each row, from a cuff's export that has only a column of numbers. A value without `=` is always the name of a column.
 - `folder` is optional. The device that does background work reads each file in that folder, also each new file. The kind then asks for permission to read the folder.
 - `where` is optional. It keeps only the rows of the file that match, with the conditions of a panel's `where`, on the columns of the file. Gizmo applies it before it reads the columns into fields. For example, `where: {Amount: "< 0"}` keeps the money out and leaves out a pay cheque. An amount with a currency sign, for example `-$1,012.40`, compares as its number, as a number field reads it. The notice counts the rows that `where` left out: "Imported 14 rows from Checking 2026-11.csv into Spend, skipped 2".
-- Gizmo reads `.csv`, `.json` and `.ics` files. The time of a calendar event is the clock of its own time zone, with the offset of that zone, for example `2026-11-19T15:30-08:00`. An event with a floating time, which names no zone, keeps its clock as written, and each device reads it as its own local time.
+- `id` is optional. It names the column that holds the bank's own id of each row, for example `id: FITID` in an OFX file, or `id: Transaction ID` in a CSV file. Gizmo makes the id of each row from that value, so a changed memo does not make a new row.
+- Gizmo reads `.csv`, `.json`, `.ics`, `.ofx` and `.qfx` files. The time of a calendar event is the clock of its own time zone, with the offset of that zone, for example `2026-11-19T15:30-08:00`. An event with a floating time, which names no zone, keeps its clock as written, and each device reads it as its own local time.
+- In an OFX or QFX file, each transaction (`STMTTRN`) is a row, and its tags are the columns, for example `DTPOSTED`, `TRNAMT`, `NAME`, `MEMO` and `FITID`. Gizmo reads OFX 1 (SGML) and OFX 2 (XML). An OFX date keeps its clock and its offset: `20261119120000[-5:EST]` is `2026-11-19T12:00-05:00`. An OFX date with no offset is read as the local time of the device, as an ISO time with no offset is. Gizmo reads no rows from an `.ofx` or `.qfx` file that is not OFX, or that is empty. It also reads no rows from a file that stops before `</OFX>`, because the file can be cut short, and a transaction in it can be cut too. The notice says why, for example "Spend: couldn't import Checking.ofx: it ends before </OFX>, so it may be cut short". For a file in an import folder, the notice shows one time. It shows again only when the file gives a different problem, when the file had no problem in between, or when Obsidian starts again. When a file gives no rows, the notice of **Gizmo: Import rows into a kind…** says "No rows in" the file, not "Nothing new".
+
+A way for an OFX file:
+
+```yaml
+import:
+  ofx: {folder: Inbox/Bank OFX, at: DTPOSTED, amount: "-TRNAMT", memo: NAME, id: FITID, where: {TRNAMT: "< 0"}}
+```
 
 Run **Gizmo: Import rows into a kind…** to read one file. Select the kind and the way, then the file. The files in the folder of the way come first in the list.
 
-Each row from a file goes on the attested line. All new rows from one file are one change in the activity, so one **Undo** takes them all back. Each row gets an id from the name of the way and what the row holds. If you read the same file again, or a later export that holds some of the same rows, Gizmo adds nothing for those rows. The same charge on the same day in two ways, for example two accounts, is two rows. A row that you imported and then undid stays out, and the notice says so. Gizmo never deletes a row from a file. **Not mine** sets it aside.
+Each row from a file goes on the attested line. All new rows from one file are one change in the activity, so one **Undo** takes them all back. Each row gets an id from the name of the way and what the row holds. If you read the same file again, or a later export that holds some of the same rows, Gizmo adds nothing for those rows. The same charge on the same day in two ways, for example two accounts, is two rows. A way with `id` gives each row its id from the name of the way and the value in the `id` column. Then a later export in which the bank changed the memo of a row adds nothing for that row. A row with no value in the `id` column gets its id from what it holds. If you add `id` to a way that you used before, a row that the way added before, with the id from what it holds, is not added again. But if the bank changed the memo of that row in the first export that you read with `id`, Gizmo cannot find the row that it added before, and the row comes in a second time. Select **Not mine** on the second row. A row that you imported and then deleted or undid stays out, also after you add `id` to the way, and the notice says so: "already imported, then deleted or undone, so left out". Gizmo never deletes a row from a file. **Not mine** sets it aside. A row from a file has only the fields that the way gives it. When you accept the row, it can also get a choice, for example a category. Refer to [Match and reconcile](#match-and-reconcile).
 
 ### Match and reconcile
 
@@ -572,10 +667,12 @@ The kind note shows a card when rows from a file wait for you. The card counts f
 
 - **Accept** on a row that pairs marks it with the id of your row. The total does not change, because the logged row already counts.
 - **Accept** on a row that pairs with nothing makes it a logged row. Gizmo changes the row and does not copy it, and the row keeps the id of its import in `imported`. If the row matches a planned row, that planned row is settled, as when you log the row. A row that you accepted from a file never pairs with another row from a file: two rows of one export are two charges, so only the rows that you logged by hand pair.
+- A row that pairs with nothing shows the choices that **Accept** gives it, one for each choice field of the kind that the row has no value in. If the row settles a planned row, it gets the choices of that planned row: `home · as planned`. If not, Gizmo guesses each choice as the [add line](#the-add-line) does: it takes the choice of the newest logged row that has a word of 3 letters or more in common with the text of the row, for example `fun · guessed from “STREAMFLIX”`. A row with no guess gets no choice. A choice that the file gives stays as it is.
+- To change a choice before you accept the row, select a different value in its menu. Select **None** to give the row no value there. Gizmo keeps your change while the row waits, until you close Obsidian. Every card of the kind shows it: on the kind note, in an app, and after **See it then** and **Back to now**.
 - **Not mine** sets the row aside.
-- **Accept all** accepts each row on the card.
+- **Accept all** accepts each row on the card, each with the choices that it shows.
 
-Each click is one change in the activity, which **Undo** takes back. While rows wait on the card, **Next** has one ask for the kind, which opens the kind note.
+Each click is one change in the activity, which **Undo** takes back, with the choices that **Accept** gave. The activity names the choices that **Accept** gave, for example "Accepted 14 rows from a file; category: fun (1), home (1)". While rows wait on the card, **Next** has one ask for the kind, which opens the kind note.
 
 An app that reads a kind can show the same card with `view: reconcile` and a `source` that links to the kind:
 
@@ -621,7 +718,8 @@ The kind note asks for permission before anything is sent: "Share the rows of Ch
 - Gizmo checks the relay when it does its background work, and right after you add a row. A save in your vault never waits for the relay. If the relay does not answer, Gizmo keeps the rows and tries again later, at longer and longer gaps, and tells you one time. They go when it answers.
 - A row is at most 4 KB once sealed. A longer row stays in your vault, and Gizmo tells you so.
 - Gizmo takes in at most 200 rows from one person in an hour. The rest come when that person's Gizmo sends them again.
-- A row whose time is more than a day ahead does not come in. Nor does a row whose time is not a full time stamp, or whose values do not fit the fields of the kind: a choice that is not one of the choices, a number field that holds no number, a date that is not a date. Gizmo tells you one time for each person.
+- A row whose time is more than a day ahead does not come in. Nor does a row whose time is not a full time stamp, or whose values do not fit the fields of the kind: a number field that holds no number, a date that is not a date, or a choice that is not one of the choices and that does not wait (see the next item). Gizmo tells you one time for each person.
+- A row from a person that you accepted waits if all of it fits, but a choice that your kind does not have. For example, Sam added `garage` to `area` in his Chore. **Next** asks one time for each such choice: "Sam's Chore rows use area “garage”, which your Chore doesn't have; 4 rows wait." **Add garage to Chore** (Enter) adds the choice to `fields` in your kind note, then the rows that wait come in. Gizmo changes only one line: a list of choices on one line, for example `area: [kitchen, garden]`, or a list with one choice on each line. It does not change a list in another form: add the choice yourself. The change is in the activity, and **Undo** takes the choice out again. The rows that came in stay. **Leave out** (x) refuses the rows that wait, and later rows with that choice. Gizmo does not tell you again about the later rows. **Leave out** is not in the activity, and you cannot undo it. To get later rows with that choice, add the choice to `fields` in your kind note yourself. The rows that Gizmo left out before come in only if the person's Gizmo sends them again. **Skip** (s) asks again tomorrow. Gizmo keeps at most 200 rows that wait for each kind, and drops a row that waited for 30 days. The person's Gizmo can send it again later. A choice must be a number, or text of at most 60 characters on one line. A row from a person that you did not accept yet does not wait: it does not come in, as before. Only the device that does background work keeps the rows that wait. **Next** asks about them in Obsidian on each of your devices, also when gizmod does the background work.
 - The device that does background work sends and reads for your vault. It keeps what it sent in its own file in the plugin folder, so two of your devices do not send a row twice. Obsidian keeps a secret on each device, so put the key on each device that can do background work: **Copy key** in **Invite to a kind** copies it, and **Invite to a kind** on the other device asks for it and keeps it under the same id. A device without the key tells you so and sends nothing.
 - A row's `by` is the name that you know its writer by: the name they had when you accepted them, or, for the person who invited you, the name in the invite. A row from a person whom you did not accept yet has the name that their Gizmo sends, which anyone with the key can type. If a new key comes with the name of a person you accepted, **Next** says that it is another key. Gizmo compares names as you read them, so a name with hidden characters or full-width letters is the same name.
 
@@ -740,6 +838,21 @@ expect:
 
 `source: expect` shows the results, for example a streak of days on time. A rhythm uses the time zone of the device that you used last. After a gap, Gizmo tells you about no more than the last three periods without a row. **Next** asks about a window that is open or missed. A window that holds a planned row of the rule's source is the planned row's to ask about. Refer to [Next](#next).
 
+### Away days
+
+Run **Gizmo: Away…** to tell Gizmo that you are away, for example on a trip. Give the first day and the last day. The window shows each app that has a rhythm in `expect` or a streak (`agg: streak`), with its rules. All of them are ticked. Untick an app that must still tell you when you miss it, for example medication.
+
+While you are away, for each ticked app:
+
+- A rhythm window is not met and not missed if your away days hold a part of the time from its start to its deadline. Next does not ask about it. Gizmo keeps no miss, does not tell you, sends no push to your phone, and does not run `then`.
+- A streak skips each day, week or month that your away days hold a part of. A period that the streak skips does not add to it and does not break it.
+
+You can have one range of away days at a time. New days replace the range that is now or still to come. While you are away, the sidebar shows "Away until Jan 3" with **End now**. Before the first day, it shows "Away from Dec 20 until Jan 3" with **Cancel**. **Gizmo: Away…** shows the same range, the apps that it covers and the same button. **End now** ends the range with yesterday, so today's windows ask as usual. This includes a window of today whose deadline went by while the range covered it: Gizmo keeps its miss, tells you and asks about it. A range that starts today goes away.
+
+When the range ends, a notice tells you one time how many asks Gizmo did not make, and in which apps. For example: "You're back: 9 asks in 3 apps were left out while you were away: Medication log (2), Practice (3), Weight (4)." It counts the windows in your away days that no row met. It does not count a window whose deadline was before Gizmo first checked the rhythm, for example before you made the app, because Gizmo never asks about such a window. The notice stays until you close it.
+
+Gizmo keeps the away days in `data.json`. Thus all your devices and gizmod use them. Gizmo keeps the ranges that ended, so a streak across them does not break. The state of a verb button (**Due by 10:00**) and the rows of `source: expect` do not change for away days.
+
 ## Shortcuts and links
 
 Add `shortcut: <name>` to a button, a form, a number or a progress panel. Gizmo then adds:
@@ -809,6 +922,7 @@ In **Gizmo: Do…**, a line that starts with `?` asks a question of your [kinds]
 ? spend food per week since sep
 ? spend by category last 30 days
 ? spend avg per month
+? spend per week by category
 ? spend count food this year
 ? spend list travel
 ```
@@ -823,7 +937,7 @@ The first word is the `kind` value or the `shortcut` of a kind. The other words 
 | A choice, or a value that the rows hold, for example `food` or `Tokyo` | Keeps only the rows with that value. Put a value with spaces in quotes. |
 | `field=value`, for example `trip=Tokyo` | Keeps only the rows where that field has that value. |
 | `per day`, `per week`, `per month` or `per year` | One bar for each period. With `avg` or `last`, a line. |
-| `by` and a field, for example `by category` | One bar for each value of the field. |
+| `by` and a field, for example `by category` | One bar for each value of the field. With `per`, one bar for each period, divided by the values of the field: the panel has `stack: category`. This is for `sum` and `count` only. |
 | `today`, `yesterday`, `this week`, `last 30 days`, `next 7 days`, `upcoming` or a date | The time of the rows, as in `where`. |
 | `since` and a month or a day, for example `since sep`, `since nov 5`, `since 2026-09-01` or `since last mon` | The rows from that day on. A month alone means its first day: this year, or last year for a month that has not come yet. A month and a day is the last one, today included. |
 | `planned`, `all` | `planned` reads the planned rows that nothing settled yet, in place of the logged rows: the panel has `where: {matched: ""}`. `all` reads the rows of every line. `logged planned` reads both, and a planned row that a logged row settled counts one time, as that logged row. Refer to [Lines](#lines). |
@@ -872,6 +986,7 @@ Run **Gizmo: Next** to see the things that need you, one at a time, the oldest d
 - **A planned row.** Its time passed, and no row that you logged settled it. For example, "1200 home rent, planned Tue Dec 1, 09:00: did it happen?"
 - **Rows from a file.** Rows of a kind that wait on its card. A kind has one ask for all of them.
 - **A new person in a shared kind.** Their rows came in and wait, for example "Accept rows from Sam in Chore? 2 rows wait, and later ones will count as logged". Refer to [Shared kinds](#shared-kinds).
+- **A new choice in a shared kind.** Rows from a person that you accepted use a choice that your kind does not have, for example "Sam's Chore rows use area “garage”, which your Chore doesn't have; 4 rows wait." A kind has one ask for each choice.
 
 An ask goes away by itself when its cause goes. For example, a row comes into the window, or you accept the rows on the card.
 
@@ -881,7 +996,7 @@ An ask goes away by itself when its cause goes. For example, a row comes into th
 | --- | --- |
 | Enter | Answers the ask, then shows the next one. |
 | s | Skips the ask until tomorrow, on this device. |
-| x | Dismisses the ask for good. It acknowledges a missed window, or sets a planned row aside. On a new person in a shared kind, it refuses them. |
+| x | Dismisses the ask for good. It acknowledges a missed window, or sets a planned row aside. On a new person in a shared kind, it refuses them. On a new choice, it leaves out the rows that use it, now and later. |
 | Tab | Goes to the line, where you can change it. |
 | Esc | Closes the window. |
 
@@ -893,14 +1008,15 @@ Enter answers each kind of ask in its own way:
 - **A planned row.** Gizmo makes it a logged row at its planned time. It changes the row and does not copy it.
 - **Rows from a file.** Gizmo opens the kind note, where the card is.
 - **A new person in a shared kind.** Gizmo accepts them: the rows of theirs that wait become logged rows, and the next ones come in logged.
+- **A new choice in a shared kind.** Gizmo adds the choice to the field in the kind note (**Add garage to Chore**). Then the rows that wait come in.
 
-Each answer and each dismiss is one change in the activity. The notice has **Undo**. A skip stays on this device, also after a restart, until the next day.
+Each answer and each dismiss is one change in the activity, and the notice has **Undo**, but **Leave out** for a new choice in a shared kind: its notice has no **Undo**. A skip stays on this device, also after a restart, until the next day.
 
 On desktop, the status bar shows how many asks wait, for example "3 to do". Select it to open **Next**. When nothing waits, it shows nothing.
 
 `source: asks` gives the same asks as rows, so a note such as Today can show them. Each row has `app`, `text`, `due`, `line` (if it has one) and `path`. It asks for no permission, as `view: alerts` does. A data policy treats its rows as data from the whole vault.
 
-Only apps that you opened and gave permission make asks. A paused app makes none. An alert on rows does not make an ask, for example a decision that is ready to score.
+Only apps that you opened and gave permission make asks. A paused app makes none. While you are away, an app that your away days cover asks nothing about their windows. Refer to [Away days](#away-days). An alert on rows does not make an ask, for example a decision that is ready to score.
 
 ## Apps that start apps
 
@@ -961,9 +1077,12 @@ Run **Gizmo: Open the automation map**. The map shows each app with what it read
 - make a new link key for a shortcut,
 - do a dry run, which shows what a run will change without a change to your notes,
 - apply the data policy,
-- see who writes to each shared kind, and remove a person (**Shared kinds**).
+- see who writes to each shared kind, and remove a person (**Shared kinds**),
+- find data that no app uses any more, and move it to the trash (**Data with no app**).
 
 An app that you revoked shows **Not allowed: you revoked it**, with no **Revoke** button. An app with no permission and no activity shows **Never opened**.
+
+**Data with no app.** When you delete an app note or a kind note, its data note and its event log stay. Bases, Dataview and search still count their rows. Gizmo tells you so in a notice when you delete the note in Obsidian, also when you made the note a short time before. If the map can list the data, the notice says that the map lists it within 2 minutes. The map lists each data note that a snapshot of Gizmo wrote, and each event log folder of Gizmo, if no app note, kind note, `store` or allowed `gizmo` block points to it. It does not list `<Note> data.md` while `<Note>.md` is there, because a `gizmo` block or a lens can use it. It also does not list a copy that a sync made of a data note that an app keeps, because the app shows a card for that copy (see [Devices and sync](#devices-and-sync)). Each item shows how many rows it holds and when it last changed, with **Open** and **Move to trash**. **Move to trash** asks first, then moves the data note and its log folder together. They go where your setting in **Settings → Files and links** says, so you can get them back. Gizmo moves the log folder only if it holds only files of Gizmo, and the folder above it only if it holds only the log folder. A deleted note shows only after 2 minutes, also a note that you deleted on this device, because a sync can bring a rename as a delete and then a create.
 
 **Gizmo: Which apps can change this note?** opens the map for the note that is open. **Gizmo: Save the automation map as a canvas** saves the map as an Obsidian canvas.
 
@@ -973,7 +1092,7 @@ An app that you revoked shows **Not allowed: you revoked it**, with no **Revoke*
 - Undo operates only while the vault still has what the app wrote. Gizmo moves a note that an app made to the trash only if the note is unchanged.
 - **See it then** on a change shows the app at that time.
 - The **time rail** is under the title of an app, in its own tab. It is folded to one line (**Now**, and how many changes) until you select **Now**, or push `[` or `]`. When you return to now, it folds again. Escape folds it too. Each change of the last 30 days is a tick. A change that you undid has no tick. Drag the handle, or push `[` and `]`, to show the app as it was at a change. With the rail in focus, the arrow keys do the same. Select **Back to now**, or push Escape, to return. The rail is only in the composed layout, and not in an embed or a lens. It uses **As of…** and the activity log, so the past is read only.
-- **As of…** in the tab menu (**⋯** in the tab header) shows the app at a past time. Saved lists and web answers come from history. Notes, tasks and files show as they are now, and a banner shows the names of those panels. The fields of `edit` show as text, with no row actions, and you cannot move the cards of a board. Buttons, forms and checklists are dim, and you cannot use them.
+- **As of…** in the tab menu (**⋯** in the tab header) shows the app at a past time. Saved lists and web answers come from history. Notes, tasks and files show as they are now, and a banner shows the names of those panels. The fields of `edit` show as text, with no row actions, and you cannot move the cards of a board. Buttons, forms and checklists are dim, and you cannot use them. **Save this tab as a note…** saves the app as it shows at that time.
 - **Gizmo: Backtest this app** applies the alerts and `expect` rules of the app, as they are now, to its past data.
 
 ## Explain a figure
@@ -983,11 +1102,13 @@ Each `number` and `progress` panel can tell you where its figure comes from. Sel
 - **How Gizmo works the figure out**, for example "The sum of amount over 14 rows. 1 row with no number in amount is left out."
 - **The rows behind it**, the largest first for a sum. Each row shows its value, its time and its other fields. A saved row also shows when the device wrote it, on which device, and how many times it changed since. A row from a file or from a different person says so.
 - **Rows that are the same.** Two rows with the same day, value and words are marked, for example a charge that you imported two times.
-- **Delete** on a saved row, when the app can change the rows. The notice has **Undo**.
+- **Delete** on a saved row, when the app can change the rows. It is not on a row of a different person in a shared kind, because only that person can change it. After a delete, the row says "Deleted the row." with **Undo**. After a change, **What moved it since** shows the difference again from the same time.
 
 Gizmo finds the rows with the steps of the panel itself (`where`, `compute`, `lines`, the window of `compare`). Thus the window cannot disagree with the panel. A figure from a web answer or from one note has no rows, and the window says so. A streak has no window.
 
-**What moved it since.** Select **Yesterday**, **A week ago** or **A month ago**, or give a time. Gizmo reads the figure as it was then, as **As of…** does, and shows the difference row by row:
+**A bar, a day or a slice.** In a `bar`, `calendar` or `pie` panel with `group`, each bar, day or slice has a figure too. Push `=` when it has the focus, or when the side sheet shows it, or select **Explain** in the sheet. The window then shows the figure of that bar, its rows and what moved it since, for example from $312.00 to $401.00 for the week of Nov 9. The rows are the rows that the panel put in that group: with `per`, the rows with a date in that day, week or month. With `stack` and a field, they are the rows of all the parts of the bar. A bar has no **Pull it to**. A bar with two or more fields in `y` has no one figure, so it has no window.
+
+**What moved it since.** Select **Yesterday**, **A week ago** or **A month ago**, or give a time. When you open Explain from the line of what came since you last looked, it starts with **Since you last looked**, and shows the difference from that time at once. Gizmo reads the figure as it was then, as **As of…** does, and shows the difference row by row:
 
 ```text
 $912.00 on Fri Nov 13, 19:42 → $1,212.00 now: $300.00 more
@@ -1057,6 +1178,7 @@ Gizmo operates with iCloud, Syncthing and other sync services:
 - If you change the name of a field, a choice or a list in the keys, and saved rows still use the old name, the app shows a card. For example: "34 rows of spend have note, which is no longer a field. It now has memo. Move note into memo?" Gizmo shows the card only for one old name and one new name that no row has, and not for an app with `store`. **Move** (or **Change**) changes the rows as one change in the activity log, and one **Undo** puts them all back. **Leave them** hides the card for that change.
 - Each saved time has its zone offset, for example `2026-11-19T08:14-08:00`.
 - If Obsidian closes on the device that does background work, a different device starts the work immediately.
+- If two devices write a data note at the same time, a sync service can keep a copy of it beside it, for example `Aurora watch data (conflict iPhone 20261118-120000).md`, `Aurora watch data 2.md` (iCloud), `Aurora watch data (Sam's conflicted copy 2026-11-18).md` (Dropbox) or `Aurora watch data.sync-conflict-20261118-120000-ABC1234.md` (Syncthing). Bases, Dataview and search count the rows of a copy again. The app shows a card for the copies: "11 copies of Aurora watch data that a sync made; every row in them is in the logs." **Move them to trash** asks first, then moves those copies to the trash. A copy with rows that the logs do not have gets **Import** instead. **Import** adds those rows to the log, as **Import** does for a data note that you edit by hand. Gizmo looks only at notes in the folder of the data note, whose name is made from the name of the data note, and that a snapshot of Gizmo wrote. A note with logs of its own is the data note of an app, a kind or a `store`, and is never a copy. A note with a name such as `Aurora watch data 2.md` is a copy only if it holds rows that are also in the logs of the data note. It moves a copy only if it did not change after the card showed it. Only the device that does background work writes data notes. It checks this again when it writes. A device that wakes from sleep first waits a few seconds, so that it can read which device does the work now.
 
 In **Settings → Gizmo**, give the device a name. You can also set its background work there. The settings also show the other devices. Gizmo shows a warning when two devices both do background work.
 
@@ -1085,7 +1207,7 @@ node gizmod.mjs uninstall
 | `GIZMOD_MAC_NOTICES` | Set to `0` to stop macOS notices. |
 | `GIZMO_SECRET_<ID>` | The value of `{secret:<id>}`, with dashes as underscores. For a shared kind, the key that **Copy key** in **Invite to a kind** gives. |
 
-gizmod listens on this computer and on its Tailscale address. It answers a request only at `127.0.0.1`, at that address, or at the name of this computer on your tailnet, so a web page cannot reach it under a name of its own. A request with a key that does not run the shortcut gets the same answer whatever it asked for. It reads the permissions in `data.json`, but it does not write them. For a shared kind, it sends and takes in rows, and follows the people that you accepted or removed in Obsidian. A new person's rows wait for Obsidian. Because of this, an app that you move while Obsidian is closed waits for a new **Allow**.
+gizmod listens on this computer and on its Tailscale address. It answers a request only at `127.0.0.1`, at that address, or at the name of this computer on your tailnet, so a web page cannot reach it under a name of its own. A request with a key that does not run the shortcut gets the same answer whatever it asked for. It reads the permissions in `data.json`, but it does not write them. It also reads your [away days](#away-days) there: for an app that they cover, it keeps no miss in them and sends no push. For a shared kind, it sends and takes in rows, and follows the people that you accepted or removed in Obsidian. A new person's rows wait for Obsidian. Because of this, an app that you move while Obsidian is closed waits for a new **Allow**.
 
 A push for a missed window has a **Done** button when gizmod finds its Tailscale address. The button runs the line that **Next** gives for that window, when the line needs no more values. The phone sends it to gizmod at that address, so the phone must be on your tailnet. Without Tailscale, the push has no button. The button carries a token, not a key, because the push goes through the ntfy server. The token is for the shortcut that the line reached and the values that it gave, when gizmod sent the push, and for that window. It works one time, for 24 hours, and only while that app is allowed. If a row met the window meanwhile, the button saves nothing and answers "that was done already". gizmod keeps the tokens in `GIZMOD_HOME`. If it cannot keep a token, the push goes without the button. The push says only what the data policy permits, as before.
 
@@ -1116,8 +1238,9 @@ Obsidian keeps the value in its secret storage, not in a note. The permission ca
 | Import rows into a kind… | Reads a `.csv`, `.json` or `.ics` file into a kind, with one of its `import` ways. Refer to [Import rows from a file](#import-rows-from-a-file). |
 | Embed an app's panels here | Puts a `gizmo` block at the cursor for the panels that you select. |
 | Do… | Runs a capture line. A line that starts with `?` asks your kinds a question. Refer to [The ask line](#the-ask-line). A line that no shortcut reads opens the app, or the Gizmo window, that it names. |
-| Open sidebar | Shows Gizmo in the left sidebar: **Do or find…**, what needs you (as in Next), and all apps with their state, how many asks wait, and their figure or latest change. |
+| Open sidebar | Shows Gizmo in the left sidebar: **Do or find…**, your away days with **End now**, what needs you (as in Next), and all apps with their state, how many asks wait, how many rows came since you last looked (as "3 new", samples not included, and not for an app that is open in a tab), and their figure or latest change. |
 | Next | Shows what needs you, one ask at a time. Refer to [Next](#next). |
+| Away… | Sets the days that you are away and the apps that they cover, or ends them. Refer to [Away days](#away-days). |
 | Copy capture link | Copies a link that runs a capture line. |
 | Copy link to an app shortcut | Copies the link of a shortcut, with its key. |
 | Share this app | Makes the app into Markdown that you can send. |
@@ -1144,14 +1267,17 @@ Obsidian keeps the value in its secret storage, not in a note. The permission ca
 | Rows that apps save | `<App> data.md` beside the app, as lists in its properties. Or the note in `store`. |
 | Rows of a kind | `<Kind> data.md` beside the kind note. The note holds the logged rows. The event log holds all rows. |
 | Notes that forms make | The folder of the `notes` block. |
+| A tab saved as a note | `<App> — <Tab> <date>.md` beside the app. Refer to [How an app is laid out](#how-an-app-is-laid-out). |
 | Event logs and checkpoints | `<App> data/log/` beside the data note (`<Kind> data/log/` for a kind). Each device has separate log files. |
 | Activity | The plugin folder. Each device has separate files. |
-| What each device sent of a shared kind | `share/<device>.json` in the plugin folder. |
+| What each device sent of a shared kind, rows that wait for a choice, and choices that you left out | `share/<device>.json` in the plugin folder. |
 | The key of a shared kind | Obsidian's secret storage, or `GIZMO_SECRET_<ID>` for gizmod. Never a note. |
 | The people you accepted in a shared kind | `data.json` in the plugin folder. |
 | What-if rows | A file of this device beside the event log of the rows, until **Keep** or **Discard**. Refer to [What if](#what-if). |
 | Seals of a sealed kind | `<device>.seals` beside the event logs of the kind. Each device has a separate file. |
 | The keys of each app at each time that you opened it with different keys | `definitions/<device>.json` in the plugin folder, for [Explain a figure](#explain-a-figure). |
+| When you last looked at each app on this device | `seen/<device>.json` in the plugin folder. Refer to [How an app is laid out](#how-an-app-is-laid-out). |
+| Away days | `data.json` in the plugin folder. Refer to [Away days](#away-days). |
 | Permissions, link keys and settings | `data.json` in the plugin folder. |
 
 ## What Gizmo does not do

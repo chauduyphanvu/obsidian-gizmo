@@ -49,9 +49,9 @@ export function capturedNotice(plugin: GizmoPlugin, line: string, told: string |
   else new Notice(text);
 }
 
-/** A notice saying what was just done, with Undo for what it changed in the activity log. */
+/** A notice saying what was just done, with Undo when the activity log kept what it changed. */
 export function undoNotice(plugin: GizmoPlugin, text: string, entryId: string | undefined): void {
-  if (!entryId) return;
+  if (!entryId) return void new Notice(text);
   const frag = createFragment((f) => {
     f.createSpan({ text: `${text} ` });
     const undo = f.createEl("a", { text: "Undo", href: "#" });

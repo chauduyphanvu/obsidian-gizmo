@@ -18,6 +18,7 @@ import { toTime } from "./time.ts";
 import { lineOf } from "./kind.ts";
 import { hasRule, settledBy, type MatchRule } from "./match.ts";
 import { basename, kindName } from "./store.ts";
+import { textOf } from "./text.ts";
 
 /** What a write to a note that was renamed or deleted since it was shown says. */
 const GONE = "That note is gone";
@@ -48,6 +49,24 @@ function renameDone(r: Rename, n: number): string {
   if (r.kind === "field") return `Moved ${r.from} into ${r.to} in ${rows} of ${r.list}`;
   if (r.kind === "choice") return `Changed ${r.field} ${r.from} to ${r.to} in ${rows} of ${r.list}`;
   return `Moved ${rows} from ${r.from} to ${r.to}`;
+}
+
+/**
+ * The choices accepting rows from a file gave them, as the activity log says it after what was
+ * accepted: each field with its values, with how many rows took each when there are several rows;
+ * nothing when none was given.
+ */
+function choicesSet(rows: readonly { set?: Record<string, { value: unknown }> }[]): string {
+  const by = new Map<string, Map<string, number>>();
+  for (const { set } of rows) {
+    for (const [field, { value }] of Object.entries(set ?? {})) {
+      const values = by.get(field) ?? new Map<string, number>();
+      by.set(field, values);
+      values.set(textOf(value), (values.get(textOf(value)) ?? 0) + 1);
+    }
+  }
+  const words = [...by].map(([field, values]) => `${field}: ${[...values].map(([v, n]) => (rows.length > 1 ? `${v} (${n})` : v)).join(", ")}`);
+  return words.length ? `; ${words.join("; ")}` : "";
 }
 
 /** A solved value as it is said; the note or row keeps it exactly. */
@@ -431,20 +450,24 @@ export class AppWrites {
   /**
    * Settles rows of the kind this note is that were read from a file, in one write kept as one
    * entry: one that pairs with a logged row points at it (`matched`); one that pairs with none
-   * becomes logged, its `line` taken out, never copied, and settles the planned row it matches
-   * under `rule`, as a row logged by hand does; `dismiss` sets it aside.
+   * becomes logged, its `line` taken out, never copied, with the choices in its `set`, and settles
+   * the planned row it matches under `rule`, as a row logged by hand does; `dismiss` sets it aside.
    */
-  async settleRows(list: string, rows: { row: Row; pair?: Row }[], dismiss: boolean, rule: MatchRule = {}, panel?: Panel): Promise<void> {
+  async settleRows(list: string, rows: { row: Row; pair?: Row; set?: Record<string, { value: unknown }> }[], dismiss: boolean, rule: MatchRule = {}, panel?: Panel): Promise<void> {
     if (panel && this.readOnly(panel, "changed")) return;
     try {
       const store = panel ? this.listOf(panel).store : this.store();
-      const edits: Edit[] = rows.flatMap(({ row, pair }): Edit[] => {
+      const edits: Edit[] = rows.flatMap(({ row, pair, set }): Edit[] => {
         const ref = { id: rowIdOf(row), shown: row };
         if (dismiss) return [{ op: "set", list, ref, field: "line", value: "dismissed" }];
         const id = pair && rowIdOf(pair);
         if (id !== undefined) return [{ op: "set", list, ref, field: "matched", value: id }];
         // Logged now, it keeps the id its import gave it, so it never pairs with a row of a file.
-        return [{ op: "set", list, ref, field: "line", value: undefined }, { op: "set", list, ref, field: "imported", value: rowIdOf(row) }];
+        return [
+          { op: "set", list, ref, field: "line", value: undefined },
+          { op: "set", list, ref, field: "imported", value: rowIdOf(row) },
+          ...Object.entries(set ?? {}).map(([field, { value }]): Edit => ({ op: "set", list, ref, field, value })),
+        ];
       });
       if (!dismiss && hasRule(rule)) {
         const all = await store.rows(list);
@@ -470,7 +493,7 @@ export class AppWrites {
         return { kind: "row-edited", path: store.dataPath, list, row: done[i].row, field: set.field, from: set.ref.shown[set.field], to: set.value, ...(done[i].event && { event: done[i].event }) };
       });
       const n = rows.length;
-      const what = `${dismiss ? "Set aside" : "Accepted"} ${n === 1 ? "a row" : `${n} rows`} from a file`;
+      const what = `${dismiss ? "Set aside" : "Accepted"} ${n === 1 ? "a row" : `${n} rows`} from a file${dismiss ? "" : choicesSet(rows)}`;
       void this.logSaying(panel, what, changes, what);
     } catch (e) {
       this.env.notify(`Couldn't save: ${(e as Error).message}`);

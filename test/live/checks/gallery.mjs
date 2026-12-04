@@ -468,10 +468,10 @@ export default async function gallery(t) {
       await na.sleep(900);
       panel("Charges from the bank, not checked yet")?.scrollIntoView({ block: "center" });
       const rows = await kindRows("Spend", "spend");
-      const of = (note, n) => rows.filter((x) => x.note === note && String(x.at).startsWith(ago(n))).map((x) => (x.line ?? "logged") + " " + x.amount + (x.matched ? " settled" : "")).sort();
+      const of = (note, n) => rows.filter((x) => x.note === note && String(x.at).startsWith(ago(n))).map((x) => (x.line ?? "logged") + " " + x.amount + (x.matched ? " settled" : "") + (x.imported ? " " + x.category : "")).sort();
       const [entry] = await na.plugin().activity.list("Apps/Budget.md");
       return {
-        water: of("METRO WATER", 2), streamflix: of("STREAMFLIX", 6), entry: entry && [entry.what, entry.changes.length],
+        water: of("METRO WATER", 2), streamflix: of("STREAMFLIX", 6), entry: entry && [entry.what, entry.changes.length, entry.changes.filter((c) => c.field === "category").length],
         lands: big("The month lands at"), spent: big("Spent so far"), coming: big("Still to come"), waiting: big("Charges from the bank, not checked yet"),
         streamflixAsks: asks().filter((a) => a.text.includes("STREAMFLIX")).length, errors: na.errors(),
       };`);
@@ -479,9 +479,12 @@ export default async function gallery(t) {
     expect(before.errors === 0 && before.imported.some((n) => /^Imported 14 rows from Checking \d{4}-\d{2}\.csv into Spend, skipped 2$/.test(n)), before);
     // Rows other checks logged today sit in the file's days too, so only what the file holds is counted here.
     expect(before.title === "14 rows from a file to check" && before.counts[0] === "10 pair with rows you logged" && before.counts[1] === "4 only in the file" && before.streamflix.length === 1, before);
-    expect(JSON.stringify(after.water) === JSON.stringify(["logged 38.2", "planned 38.2 settled"]) && JSON.stringify(after.streamflix) === JSON.stringify(["logged 17.99", "planned 15.49 settled"]) && after.streamflixAsks === 0, after);
-    // Each of the 4 rows only in the file is taken as logged and keeps which import row it was: two changes each.
-    expect(JSON.stringify(after.entry) === JSON.stringify(["Accepted 14 rows from a file", 20]) && after.waiting?.startsWith("No charge from the bank waits") && after.errors === 0, after);
+    // The water's charge and STREAMFLIX's take their bill's category.
+    expect(JSON.stringify(after.water) === JSON.stringify(["logged 38.2 home", "planned 38.2 settled"]) && JSON.stringify(after.streamflix) === JSON.stringify(["logged 17.99 fun", "planned 15.49 settled"]) && after.streamflixAsks === 0, after);
+    // Each of the 4 rows only in the file is taken as logged and keeps which import row it was: two changes each, and one for each category it was given.
+    // Rows other checks logged can lend a category to the other two, so only the two bills' are named here.
+    const [what, changes, categories] = after.entry ?? [];
+    expect(what?.startsWith("Accepted 14 rows from a file; category: ") && /\bfun \(\d\)/.test(what) && /\bhome \(\d\)/.test(what) && categories >= 2 && changes === 20 + categories && after.waiting?.startsWith("No charge from the bank waits") && after.errors === 0, after);
     // Four charges nobody logged (6.75, 17.99, 18.00 and the water's 38.20) now count; the water bill and STREAMFLIX no longer wait.
     if (WHOLE) expect(Math.abs(money(after.spent) - money(before.spent) - 80.94) < 0.005 && Math.abs(money(before.coming) - money(after.coming) - 53.69) < 0.005 && Math.abs(money(after.lands) - money(before.lands) - 27.25) < 0.005, { before, after });
     return `${before.imported[0]}; ${before.counts.join(", ")}; STREAMFLIX ${after.streamflix.join(" + ")}; lands ${before.lands} → ${after.lands}, spent ${before.spent} → ${after.spent}${WHOLE ? "" : " (totals not checked before the 13th)"}`;

@@ -27,7 +27,7 @@ function editProblems(p: Panel): string[] {
 }
 
 /** The columns a table shows: as typed, a group's key and count, or its rows' first fields and every edited one. */
-function columnsOf(p: Panel, rows: Row[]): string[] {
+export function columnsOf(p: Panel, rows: Row[]): string[] {
   if (p.columns) return p.columns;
   if (p.group) return [p.group, "count"];
   const first = Object.keys(rows[0]).filter((k) => !HIDDEN_COLUMNS.has(k)).slice(0, 6);
@@ -513,9 +513,11 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
     groups?.enter(i);
     const drawn = (cards ? card : tableRow)(parent, env, r, i);
     if (news.fresh.has(news.keys[i])) news.mark(drawn.el);
+    if (ctx.arrived?.(r)) drawn.el.addClass("gz-arrived");
     const repick = selectable(drawn.el, p, ctx, r, undefined, true);
     updates.push((row) => {
       drawn.show(row);
+      drawn.el.classList.toggle("gz-arrived", ctx.arrived?.(row) ?? false);
       repick(row);
     });
   });
@@ -690,7 +692,7 @@ export const list: ViewDef = {
         shownRows(el, rows, (r) => {
           groups?.enter(i);
           const text = listItem(p, r, ctx.now);
-          const li = ul.createEl("li");
+          const li = ul.createEl("li", { cls: ctx.arrived?.(r) ? "gz-arrived" : undefined });
           if (news.fresh.has(news.keys[i++])) news.mark(li);
           const note = rowNote(p, r);
           if (note) noteLink(li, text, note, ctx);

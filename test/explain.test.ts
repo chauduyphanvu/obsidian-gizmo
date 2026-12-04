@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { AppController } from "../src/app.ts";
 import { DefinitionLog } from "../src/definitions.ts";
-import { explain, rowWords, waterfall } from "../src/explain.ts";
+import { explain, explainGroup, rowWords, waterfall } from "../src/explain.ts";
+import { compilePipeline } from "../src/pipeline.ts";
 import { drawExplain, howWords, type ExplainSource } from "../src/explain-view.ts";
 import { ROW_ID } from "../src/ledger-store.ts";
 import { knobsOf, readTarget, solve, type Knob } from "../src/pull.ts";
@@ -44,26 +45,26 @@ test("explain: a sum names the rows the panel's own steps kept, each with what i
   assert.equal(e.additive, true);
   assert.deepEqual(e.parts.map((x) => [x.id, x.adds]), [["r1", 700], ["r2", 62.1], ["r3", 12]]);
   assert.equal(e.left, 1);
-  assert.equal(howWords(e), "The sum of amount over 3 rows. 1 row with no number in amount is left out.");
+  assert.equal(howWords(e, panel(MONTH)), "The sum of amount over 3 rows. 1 row with no number in amount is left out.");
 });
 
 test("explain: a count adds 1 a row; an average and a last aren't sums of their rows", () => {
   const count = explain(panel({ view: "number", source: "spend", where: { category: "food" } }), SPEND, NOW)!;
   assert.equal(count.value, 3);
   assert.deepEqual(count.parts.map((x) => x.adds), [1, 1, 1]);
-  assert.equal(howWords(count), "The count of 3 rows.");
+  assert.equal(howWords(count, {}), "The count of 3 rows.");
   const avg = explain(panel({ view: "number", source: "spend", field: "amount", agg: "avg", where: { category: "food" } }), SPEND, NOW)!;
   assert.equal(avg.additive, false);
   assert.equal(avg.parts.length, 2);
-  assert.equal(howWords(avg), "The average of amount over 2 rows. 1 row with no number in amount is left out.");
+  assert.equal(howWords(avg, {}), "The average of amount over 2 rows. 1 row with no number in amount is left out.");
   const last = explain(panel({ view: "number", source: "spend", field: "note" }), SPEND, NOW)!;
   assert.deepEqual(last.parts.map((x) => x.id), ["r5"]);
-  assert.equal(howWords(last), "The note of the last row.");
+  assert.equal(howWords(last, {}), "The note of the last row.");
 });
 
 test("explain: a share says which rows match; a streak and a table have no one figure", () => {
   const share = explain(panel({ view: "number", source: "spend", agg: "share", of: { category: "food" } }), SPEND, NOW)!;
-  assert.equal(howWords(share), "3 of 5 rows match.");
+  assert.equal(howWords(share, {}), "3 of 5 rows match.");
   assert.equal(explain(panel({ view: "number", source: "spend", group: "at", per: "day", agg: "streak" }), SPEND, NOW), undefined);
   assert.equal(explain(panel({ view: "table", source: "spend" }), SPEND, NOW), undefined);
 });
@@ -214,6 +215,29 @@ test("the window: two rows the same on one day are marked, and Delete takes one 
   assert.equal(text(el.querySelector(".gz-explain-said span")), "Put back");
 });
 
+test("the window offers Delete only on a row it may change; a Delete refused keeps what moved the figure since", async () => {
+  const el = document.createElement("div");
+  const tried: string[] = [];
+  await drawExplain(el, sourceOf(panel(MONTH), SPEND, {
+    from: NOW.getTime() - 7 * DAY,
+    remove: async (part) => {
+      tried.push(String(part.row.note));
+      return { text: "The row wasn't deleted." };
+    },
+    mayRemove: (part) => part.row.note !== "groceries",
+  }));
+  await settle();
+  const rows = [...el.querySelectorAll(".gz-explain-row")];
+  assert.deepEqual(rows.map((r) => !!r.querySelector("button")), [true, false, true], "no Delete on the groceries row");
+  const then = () => text(el.querySelector(".gz-explain-waterfall .gz-explain-then"));
+  assert.match(then(), /→ \$774\.10 now/);
+  (rows[0].querySelector("button") as HTMLElement).click();
+  await settle();
+  assert.deepEqual(tried, ["rent"]);
+  assert.equal(text(el.querySelector(".gz-explain-said span")), "The row wasn't deleted.");
+  assert.match(then(), /→ \$774\.10 now/, "the comparison stays");
+});
+
 test("the window: a time to compare with gives what moved the figure since", async () => {
   const el = document.createElement("div");
   await drawExplain(el, sourceOf(panel(MONTH), SPEND));
@@ -335,6 +359,8 @@ test("in an app: Delete from the window takes the row out of the kind; pulling s
   e = (await src.shown())!;
   assert.equal(e.value, 100);
   const lunch = e.parts.find((x) => x.adds === 12)!;
+  assert.equal(src.mayRemove!(lunch), true);
+  assert.equal(src.mayRemove!({ ...lunch, row: { ...lunch.row, by: "Zoë", writer: "k1" } }), false, "a member's row of a shared kind is theirs to change");
   assert.equal((await src.remove!(lunch)).text, "Deleted the row.");
   await settle();
   assert.equal((await src.shown())!.value, 88);
@@ -447,4 +473,146 @@ test("the window: a panel's one format is for its figure; a row's other fields s
   await drawExplain(el, sourceOf(p, saved([{ at: "2026-11-10T18:00", worked: 8, client: "Acme" }])));
   assert.equal(text(el.querySelector(".gz-explain-head .gz-big")), "$680.00");
   assert.match(text(el.querySelector(".gz-explain-row .gz-explain-what")), /8 h · Acme/);
+});
+
+// ---- the rows behind a bar, a day or a slice -------------------------------------------------------
+
+/** The group rows a panel draws, by key, with the rows behind each as explainGroup tells them. */
+function groupsOf(p: Panel, raw: unknown) {
+  const drawn = compilePipeline(p, NOW)(raw) as Record<string, unknown>[];
+  return drawn.map((row) => ({ row, e: explainGroup(p, raw, NOW, row) }));
+}
+
+/** Every group's figure, worked out again from the rows behind it, is the one the panel drew; its rows are all it counted. */
+function agrees(p: Panel, raw: unknown, field: string | undefined): void {
+  for (const { row, e } of groupsOf(p, raw)) {
+    assert.ok(e, `group ${JSON.stringify(row)} has its rows`);
+    assert.equal(e.value, row[field ?? "count"], `the figure of ${JSON.stringify(row)}`);
+    assert.equal(e.parts.length + e.left, row.count, `the rows of ${JSON.stringify(row)}`);
+  }
+}
+
+const ids = (e: { parts: { id?: string }[] } | undefined) => e?.parts.map((x) => x.id);
+const groupAt = (p: Panel, raw: unknown, field: string, key: unknown) => groupsOf(p, raw).find(({ row }) => row[field] === key)!;
+
+test("explainGroup: a week's bar is the rows whose date falls in that week, each with what it adds; those with no number are counted aside", () => {
+  const p = panel({ view: "bar", source: "spend", group: "at", per: "week", y: "amount", agg: "sum", where: { at: "this month" } });
+  agrees(p, SPEND, "amount");
+  const { e } = groupAt(p, SPEND, "at", "2026-11-16");
+  assert.equal(e!.value, 74.1);
+  assert.deepEqual(e!.parts.map((x) => [x.id, x.adds]), [["r2", 62.1], ["r3", 12]]);
+  assert.equal(e!.left, 1, "the row of Nov 20 has no amount");
+  assert.equal(howWords(e!, p), "The sum of amount over 2 rows. 1 row with no number in amount is left out.");
+  assert.deepEqual(ids(groupAt(p, SPEND, "at", "2026-11-02").e), ["r1"]);
+  assert.deepEqual(ids(groupAt(p, SPEND, "at", "2026-11-09").e), [], "a week filled in empty has no rows");
+  assert.equal(groupAt(p, SPEND, "at", "2026-11-09").e!.value, 0);
+});
+
+test("explainGroup: a calendar's day is the rows of that day, as the view groups per day whatever was typed", () => {
+  const p = panel({ view: "calendar", source: "spend", group: "at" });
+  agrees(p, SPEND, undefined);
+  const { e } = groupAt(p, SPEND, "at", "2026-11-19");
+  assert.deepEqual(e!.parts.map((x) => [x.id, x.adds]), [["r2", 1], ["r3", 1]]);
+  assert.equal(howWords(e!, p), "The count of 2 rows.");
+  assert.deepEqual(ids(explainGroup(p, SPEND, NOW, { at: "2026-11-18", count: 0 })), [], "a day with nothing has no rows");
+});
+
+test("explainGroup: a slice is the rows of its category; a row in several categories is behind each", () => {
+  const p = panel({ view: "pie", source: "spend", group: "category", y: "amount", agg: "sum" });
+  agrees(p, SPEND, "amount");
+  const food = groupAt(p, SPEND, "category", "food").e!;
+  assert.deepEqual(ids(food), ["r2", "r3"]);
+  assert.equal(food.left, 1);
+  const tagged = saved([{ tags: ["a", "b"], n: 1 }, { tags: ["b"], n: 2 }, { n: 4 }]);
+  const tags = panel({ view: "pie", source: "x", group: "tags", y: "n", agg: "sum" });
+  agrees(tags, tagged, "n");
+  assert.deepEqual(ids(groupAt(tags, tagged, "tags", "b").e), ["r1", "r2"]);
+  assert.deepEqual(ids(groupAt(tags, tagged, "tags", "(none)").e), ["r3"]);
+});
+
+test("explainGroup: with a y list, the rows of that x are behind every series, and there is no one figure", () => {
+  const months = saved([
+    { at: "2026-10-03", food: 120, rent: 800 },
+    { at: "2026-11-02", food: 90, rent: 800 },
+    { at: "2026-11-15", food: 40 },
+  ]);
+  const p = panel({ view: "bar", source: "budget", group: "at", per: "month", y: ["food", "rent"], agg: "sum", stack: true });
+  const e = groupAt(p, months, "at", "2026-11-01").e!;
+  assert.deepEqual(ids(e), ["r2", "r3"]);
+  assert.deepEqual(e.fields, ["food", "rent"]);
+  assert.equal(e.value, undefined);
+  assert.equal(e.parts.some((x) => x.adds !== undefined), false);
+  assert.equal(howWords(e, p), "The sum of each of food and rent, over 2 rows.");
+});
+
+test("explainGroup: a bar stacked by a field is the rows of the whole bar, whichever part each is in", () => {
+  const p = panel({ view: "bar", source: "spend", group: "at", per: "week", y: "amount", agg: "sum", stack: "category", where: { at: "this month" } });
+  agrees(p, SPEND, "amount");
+  const { row, e } = groupAt(p, SPEND, "at", "2026-11-02");
+  assert.deepEqual(ids(e), ["r1"]);
+  assert.equal(row["category.home"], 700);
+  const mixed = [...SPEND, Object.defineProperty({ at: "2026-11-04T08:00", amount: 30, category: "food", note: "market" }, ROW_ID, { value: "r6" })];
+  const both = groupAt(p, mixed, "at", "2026-11-02");
+  assert.deepEqual(ids(both.e), ["r1", "r6"]);
+  assert.equal(both.e!.value, (both.row["category.home"] as number) + (both.row["category.food"] as number), "the parts add up to the rows' total");
+});
+
+test("explainGroup: a group keyed by a computed column reads the column as the panel's steps made it", () => {
+  const p = panel({ view: "bar", source: "spend", compute: { big: "amount > 100" }, group: "big", y: "amount", agg: "sum" });
+  agrees(p, SPEND, "amount");
+  assert.deepEqual(ids(groupAt(p, SPEND, "big", true).e), ["r1", "r4"]);
+  assert.deepEqual(ids(groupAt(p, SPEND, "big", false).e), ["r2", "r3"]);
+});
+
+test("explainGroup: a limit after the group keeps whole groups, so a bar shown keeps all its rows", () => {
+  const p = panel({ view: "bar", source: "spend", group: "category", sort: "-count", limit: 2 });
+  const shown = groupsOf(p, SPEND);
+  assert.equal(shown.length, 2);
+  agrees(p, SPEND, undefined);
+  assert.deepEqual(ids(groupAt(p, SPEND, "category", "food").e), ["r2", "r3", "r5"]);
+});
+
+test("explainGroup: no rows where they can't be told for sure: rows that came grouped, a block that grouped them, a streak, rows that aren't records", () => {
+  const weekly = [{ week: "2026-11-09", total: 312 }, { week: "2026-11-16", total: 401 }];
+  const fromWeb = panel({ view: "bar", source: "https://api.example.com/weekly", x: "week", y: "total" });
+  assert.equal(explainGroup(fromWeb, weekly, NOW, weekly[0]), undefined);
+  const columns = { week: ["2026-11-09", "2026-11-16"], total: [312, 401] };
+  assert.equal(explainGroup(fromWeb, columns, NOW, { week: "2026-11-09", total: 312 }), undefined);
+  const onBlock = panel({ view: "bar", source: "weekly", x: "at", y: "amount" }, { upstream: [{ group: "at", per: "week", y: "amount", agg: "sum" }] });
+  assert.equal(explainGroup(onBlock, SPEND, NOW, { at: "2026-11-16", amount: 74.1 }), undefined);
+  const streak = panel({ view: "number", source: "spend", group: "at", per: "day", agg: "streak" });
+  assert.equal(explainGroup(streak, SPEND, NOW, { at: "2026-11-19" }), undefined);
+  const pairs = panel({ view: "bar", source: "https://api.example.com/pairs", group: "0" });
+  assert.equal(explainGroup(pairs, [["a", 1], ["a", 2], ["b", 3]], NOW, { 0: "a", count: 2 }), undefined);
+});
+
+test("explainGroup and waterfall: what moved one bar between two times, row by row", () => {
+  const p = panel({ view: "bar", source: "spend", group: "at", per: "week", y: "amount", agg: "sum", format: "$0,0.00" });
+  const week = { at: "2026-11-16" };
+  const before = explainGroup(p, SPEND.slice(0, 2), NOW, week)!;
+  const later = [...SPEND, Object.defineProperty({ at: "2026-11-18T08:00", amount: 300, note: "train" }, ROW_ID, { value: "r9" })];
+  const w = waterfall(before, explainGroup(p, later, NOW, week)!);
+  assert.equal(w.before, 62.1);
+  assert.equal(w.after, 374.1);
+  assert.deepEqual(w.moves.map((m) => [m.kind, m.id, m.delta]), [["added", "r9", 300], ["added", "r3", 12]]);
+  assert.equal(w.same, 1);
+});
+
+test("the window opened from the since line shows at once what moved the figure since the person last looked", async () => {
+  const from = new Date(2026, 10, 13, 19, 42).getTime();
+  const asked: number[] = [];
+  const el = document.createElement("div");
+  const p = panel(MONTH);
+  await drawExplain(el, sourceOf(p, SPEND, {
+    from,
+    since: async (t) => {
+      asked.push(t);
+      return waterfall(explain(p, SPEND.slice(0, 1), NOW)!, explain(p, SPEND, NOW)!);
+    },
+  }));
+  await settle();
+  assert.deepEqual(asked, [from]);
+  assert.equal(text(el.querySelector(".gz-explain-bar button")), "Since you last looked");
+  assert.equal((el.querySelector(".gz-explain-bar input") as HTMLInputElement).value, "2026-11-13T19:42");
+  assert.match(text(el.querySelector(".gz-explain-then")), /^\$700\.00 on Fri Nov 13, 19:42 → \$774\.10 now/);
 });

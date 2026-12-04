@@ -156,6 +156,41 @@ export function renderHandEdit(header: HTMLElement, note: string, changes: strin
   return card;
 }
 
+/** A copy a sync made of the data note, and how many of its rows the logs never had. */
+export interface SyncCopy {
+  path: string;
+  unlogged: number;
+}
+
+/**
+ * Copies of the data note a sync made beside it, which Bases, Dataview and search count again: those
+ * whose every row is in the logs, with a way to move them to the trash (`trash`, absent where none
+ * may be), and each copy holding rows the logs lack, with Import.
+ */
+export function renderSyncCopies(header: HTMLElement, note: string, copies: SyncCopy[], act: { trash?: () => Promise<void>; import: (path: string) => Promise<void> }): HTMLElement {
+  const card = header.createDiv({ cls: "gz-card gz-hand-edit gz-sync-copies" });
+  const button = (row: HTMLElement, text: string, cta: boolean, run: () => Promise<void>) => {
+    const b = row.createEl("button", { text, ...(cta && { cls: "mod-cta" }) });
+    b.addEventListener("click", handler(async () => {
+      for (const x of card.querySelectorAll("button")) x.disabled = true;
+      await run();
+      for (const x of card.querySelectorAll("button")) x.disabled = false;
+    }));
+  };
+  const clean = copies.filter((c) => !c.unlogged);
+  if (clean.length) {
+    const one = clean.length === 1;
+    card.createDiv({ text: `${clean.length} ${one ? "copy" : "copies"} of ${note} that a sync made; every row in ${one ? "it" : "them"} is in the logs.` });
+    const trash = act.trash;
+    if (trash) button(card.createDiv({ cls: "gz-actions" }), one ? "Move it to trash" : "Move them to trash", false, trash);
+  }
+  for (const c of copies.filter((x) => x.unlogged)) {
+    card.createDiv({ text: `${basename(c.path)}, a copy that a sync made, holds ${c.unlogged} ${c.unlogged === 1 ? "row" : "rows"} that the logs don't have.` });
+    button(card.createDiv({ cls: "gz-actions" }), "Import", true, () => act.import(c.path));
+  }
+  return card;
+}
+
 /**
  * What a hand edit changed, list by list, in words. A list of text is ticked and unticked only when
  * it is one of `checklists`, the lists a checklist panel of the app reads; any other has its items

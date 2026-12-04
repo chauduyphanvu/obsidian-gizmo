@@ -12,14 +12,10 @@ data:
       target: 'if(what == "weight", $this.weight_target, if(what == "systolic", $this.systolic_target, if(what == "diastolic", $this.diastolic_target, if(what == "pulse", $this.pulse_target, $this.sleep_target))))'
       off: 'if(what == "sleep", value < target, value > target)'
       rank: 'if(what == "weight", 1, if(what == "systolic", 2, if(what == "diastolic", 3, if(what == "pulse", 4, 5))))'
-  reading_rows:
-    source: readings
   weight:
     source: readings
     where: {what: weight}
     sort: at
-  weight_rows:
-    source: weight
   pulse:
     source: readings
     where: {what: pulse}
@@ -27,8 +23,6 @@ data:
   sleep:
     source: readings
     where: {what: sleep}
-  sleep_rows:
-    source: sleep
   in_order:
     source: readings
     sort: at
@@ -79,8 +73,6 @@ data:
       avg_sys: if(n_sys > 0, round(t_sys / n_sys), "")
       avg_dia: if(n_dia > 0, round(t_dia / n_dia), "")
     where: {bp: true}
-  pressure_rows:
-    source: pressure
 tabs:
   Now:
     - view: number
@@ -94,7 +86,7 @@ tabs:
       alert: "> $this.weight_target"
     - view: text
       title: Blood pressure
-      source: pressure_rows
+      source: pressure
       sort: -n
       limit: 1
       text: "{last_sys}/{last_dia}"
@@ -111,7 +103,7 @@ tabs:
       alert: "> $this.pulse_target"
     - view: number
       title: Sleep
-      source: sleep_rows
+      source: sleep
       where: {at: last 7 days}
       field: value
       agg: avg
@@ -125,7 +117,7 @@ tabs:
       save: "[[Measurement]]"
       fields: [value, note]
       labels: {value: kg}
-      row: {what: weight, value: "{value}", note: "{note}"}
+      row: {what: weight}
       label: Log
       alias: weight
     - view: form
@@ -147,7 +139,7 @@ tabs:
       empty: Nothing measured yet. Weigh in above, or export your phone's health data into Inbox/Health.
     - view: line
       title: Weight, last 90 days
-      source: weight_rows
+      source: weight
       where: {at: last 90 days}
       x: at
       y: value
@@ -155,7 +147,7 @@ tabs:
       goal: $this.weight_target
     - view: table
       title: Blood pressure, each sitting
-      source: pressure_rows
+      source: pressure
       group: sitting
       agg: avg
       columns: [sitting, sys, dia, pul]
@@ -166,7 +158,7 @@ tabs:
       empty: No blood pressure yet. Type a reading's two numbers, e.g. systolic 128, then diastolic 82.
     - view: table
       title: Recent
-      source: reading_rows
+      source: readings
       sort: -at
       limit: 12
       columns: [at, what, value, note]
@@ -176,7 +168,7 @@ tabs:
   For the appointment:
     - view: number
       title: Weight, last 30 days
-      source: weight_rows
+      source: weight
       where: {at: last 30 days}
       field: value
       agg: avg
@@ -186,7 +178,7 @@ tabs:
       label: on average
     - view: text
       title: Blood pressure, last 30 days
-      source: pressure_rows
+      source: pressure
       sort: -n
       limit: 1
       text: "{avg_sys}/{avg_dia}"
@@ -208,7 +200,7 @@ tabs:
       empty: Nothing measured in the last 90 days.
     - view: table
       title: Off target, last 90 days
-      source: reading_rows
+      source: readings
       where: {at: last 90 days, off: true}
       sort: -at
       columns: [at, what, value, target]
@@ -217,7 +209,7 @@ tabs:
       empty: No reading off its target in the last 90 days.
     - view: table
       title: Blood pressure, each sitting, last 30 days
-      source: pressure_rows
+      source: pressure
       where: {at: last 30 days}
       group: sitting
       agg: avg
@@ -228,7 +220,7 @@ tabs:
       empty: No blood pressure in the last 30 days.
     - view: table
       title: What I noted
-      source: reading_rows
+      source: readings
       compute:
         noted: len(trim(coalesce(note, ""))) > 0
       where: {noted: true, at: last 90 days}

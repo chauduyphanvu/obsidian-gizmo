@@ -458,6 +458,23 @@ export class Ledger {
   }
 
   /**
+   * The events of a data note's logs written after a time (ms), every device's, oldest first. Only
+   * the log files of that time's month and later are read: a device writes each event to the file
+   * of the month it writes it in, so older files hold nothing later.
+   */
+  async eventsAfter(dataPath: string, t: number): Promise<LedgerEvent[]> {
+    const n = this.log(dataPath);
+    const month = new Date(t).toISOString().slice(0, 7);
+    const present = this.io.filesIn(logFolder(dataPath)).filter((p) => (logFileParts(p)?.month ?? "") >= month);
+    for (const p of present) {
+      if (n.files.has(p) && !n.dirty.has(p)) continue;
+      n.skipped.delete(p);
+      await this.read(n, p);
+    }
+    return present.flatMap((p) => n.files.get(p)?.events ?? []).filter((e) => wallOf(e) > t).sort(compareEvents);
+  }
+
+  /**
    * `appFm` and `devices` are the app note and old device notes; a reader that leaves them out (the
    * activity list, a store that doesn't know the device notes) gets the last ones given, so readers
    * don't fold the note again for each other.
@@ -769,6 +786,62 @@ export class Ledger {
   }
 
   /**
+   * The rows a copy of a data note holds that its logs never had, as the adds that would take them
+   * in: a row whose id, as the copy's snapshot wrote it, no event of the logs added and no base held.
+   * A row the logs added and then changed or deleted is in them. Each add keeps the row's id, so the
+   * add of it, if it comes later from the device that wrote it, makes no second row. A list edited
+   * by hand in the copy no longer has an id for each row: its rows are told by what they hold, against
+   * the rows its ids had when its snapshot was written, and a row none of them had takes an id from
+   * what it holds. `logged` is how many of its rows the logs have.
+   */
+  async unlogged(dataPath: string, copyPath: string, appFm: Record<string, unknown> = {}): Promise<{ ops: Op[]; logged: number }> {
+    const n = await this.refresh(dataPath, true);
+    const key = (list: string, id: string) => `${list}\n${id}`;
+    const known = new Set(this.events(n).flatMap((e) => (e.op === "add" ? [key(e.l, e.row)] : [])));
+    const base = withApp(readMark(this.io.frontmatter(dataPath)) ? await this.base(dataPath) : this.listsIn(dataPath).lists, appFm);
+    for (const [list, l] of Object.entries(base.lists)) for (const id of l.ids) known.add(key(list, id));
+    const fm = this.io.frontmatter(copyPath);
+    const written = isPlainObject(fm?.[IDS_KEY]) ? fm[IDS_KEY] : {};
+    const copy = listsOf(fm, written);
+    const mark = readMark(fm);
+    let then: ReturnType<typeof fold> | undefined;
+    const lists = Object.entries(copy.lists);
+    const ops = lists.flatMap(([list, l]) => {
+      const ids = written[list];
+      const edited = Array.isArray(ids) && ids.length !== l.rows.length;
+      let left: string[] = [];
+      if (edited) {
+        then ??= fold([...n.files].flatMap(([path, f]) => f.events.slice(0, mark?.files[nameOf(path)] ?? 0)), base, n.caps);
+        const had = then.lists.get(list) ?? { rows: [], ids: [] };
+        const wrote = new Set(ids.map(String));
+        left = had.ids.flatMap((id, i) => (wrote.has(id) ? [stableJson(had.rows[i])] : []));
+      }
+      return l.rows.flatMap((v, i): Op[] => {
+        const at = left.indexOf(stableJson(v));
+        if (at >= 0) {
+          left[at] = "\u0000";
+          return [];
+        }
+        return known.has(key(list, l.ids[i])) ? [] : [{ op: "add", l: list, row: l.ids[i], v }];
+      });
+    });
+    return { ops, logged: lists.reduce((sum, [, l]) => sum + l.rows.length, 0) - ops.length };
+  }
+
+  /**
+   * The notes among `paths` that a sync made as copies of a data note (see syncCopies), each with
+   * how many of its rows the logs never had. Only a note that carries a snapshot, with no logs of its
+   * own, is one; named as iCloud names a copy, which another note may be named too, it must also
+   * hold rows that the data note's logs have.
+   */
+  async copiesOf(dataPath: string, paths: readonly string[], appFm: Record<string, unknown> = {}): Promise<{ path: string; unlogged: number }[]> {
+    // A note with logs of its own is the data note of an app, a kind or a store, whatever its name.
+    const marked = syncCopies(dataPath, paths).filter((p) => readMark(this.io.frontmatter(p)) !== undefined && !this.io.filesIn(logFolder(p)).length);
+    const copies = await Promise.all(marked.map(async (path) => ({ path, ...(await this.unlogged(dataPath, path, appFm)) })));
+    return copies.filter((c) => c.logged > 0 || !numberedCopy(dataPath, c.path)).map((c) => ({ path: c.path, unlogged: c.ops.length }));
+  }
+
+  /**
    * What a hand edit changed against the folded lists, as events that would make the log say the
    * same: rows added or removed (an edited row is both), items ticked or unticked. A kind's rows
    * keep their ids (others point at them): an edited row is its fields set.
@@ -869,7 +942,32 @@ function keptIds(list: string, rows: Row[], had: { rows: Row[]; ids: string[] },
   return ops;
 }
 
-function readMark(fm: Record<string, unknown> | undefined): SnapshotMark | undefined {
+/** iCloud's ` 2` after a copy's name. */
+const NUMBERED = " (?:[2-9]|[1-9]\\d)";
+
+/** A data note's name as a pattern: its own brackets and dots are only text. */
+const namePattern = (dataPath: string) => dataPath.slice(dataPath.lastIndexOf("/") + 1).replace(/\.md$/i, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The notes among `paths` that a sync made as copies of a data note, when two devices wrote it at
+ * once: beside it, named from its own name as one of the sync services names a copy. `<name>
+ * (conflict <device> <YYYYMMDD-HHMMSS>).md`, iCloud's `<name> 2.md`, Dropbox's `<name> (… conflicted
+ * copy …).md` and Syncthing's `<name>.sync-conflict-<date>-<time>-<id>.md`. Only the name is
+ * checked; whether a copy holds a snapshot is for the caller to see.
+ */
+export function syncCopies(dataPath: string, paths: readonly string[]): string[] {
+  const cut = dataPath.lastIndexOf("/") + 1;
+  const copy = new RegExp(`^${namePattern(dataPath)}(?: \\(conflict [^()]+ \\d{8}-\\d{6}\\)|${NUMBERED}| \\([^()]*conflicted copy[^()]*\\)|\\.sync-conflict-\\d{8}-\\d{6}-[A-Za-z0-9]+)\\.md$`);
+  return paths.filter((p) => p.lastIndexOf("/") + 1 === cut && p.slice(0, cut) === dataPath.slice(0, cut) && copy.test(p.slice(cut))).sort();
+}
+
+/** Whether a sync copy is named as iCloud names one, `<name> 2.md`: a name that another note may have as its own. */
+export function numberedCopy(dataPath: string, copyPath: string): boolean {
+  return new RegExp(`^${namePattern(dataPath)}${NUMBERED}\\.md$`).test(copyPath.slice(copyPath.lastIndexOf("/") + 1));
+}
+
+/** The snapshot mark a data note carries; undefined for a note no snapshot wrote. */
+export function readMark(fm: Record<string, unknown> | undefined): SnapshotMark | undefined {
   const m = fm?.[SNAPSHOT_KEY];
   if (!isPlainObject(m) || !isPlainObject(m.files) || typeof m.at !== "string") return undefined;
   return { files: Object.fromEntries(Object.entries(m.files).map(([k, v]) => [k, Number(v) || 0])), at: m.at };

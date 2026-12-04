@@ -3,16 +3,12 @@ app: Share the chores and keep up the house, with what is due this week, what is
 data:
   chores:
     source: "[[Chore]]"
-  chore_rows:
-    source: chores
   week:
     source: "[[Chore]]"
     lines: [logged, planned]
     where: {at: this week}
     compute:
       status: 'if(line == "planned", if(at < now(), "overdue", "to do"), "done")'
-  week_rows:
-    source: week
   overdue:
     source: "[[Chore]]"
     lines: planned
@@ -34,20 +30,18 @@ data:
     compute:
       upkeep: 'startswith(note, "Upkeep: ")'
     where: {upkeep: true}
-  upkeep_cost_rows:
-    source: upkeep_cost
 tabs:
   This week:
     - view: number
       title: Done this week
-      source: chore_rows
+      source: chores
       where: {at: this week}
       agg: count
       compare: previous
       label: chores done
     - view: number
       title: Still to do this week
-      source: week_rows
+      source: week
       where: {status: to do}
       agg: count
       label: on the rota
@@ -86,7 +80,7 @@ tabs:
       empty: Nothing overdue.
     - view: bar
       title: Who did what this week
-      source: chore_rows
+      source: chores
       where: {at: this week}
       group: who
       agg: count
@@ -116,7 +110,7 @@ tabs:
       empty: Nothing planned
     - view: number
       title: Upkeep paid this year
-      source: upkeep_cost_rows
+      source: upkeep_cost
       where: {at: this year}
       field: amount
       agg: sum
@@ -127,7 +121,7 @@ tabs:
       save: "[[Chore]]"
       fields: [task, who]
       labels: {task: Upkeep}
-      row: {task: "{task}", who: "{who}", area: upkeep}
+      row: {area: upkeep}
       label: Plan upkeep
       alias: upkeep
     - view: form
@@ -136,7 +130,7 @@ tabs:
       fields:
         amount: {type: number, label: Paid, format: "$0,0.00"}
         what: text
-      row: {amount: "{amount}", note: "Upkeep: {what}", category: home}
+      row: {note: "Upkeep: {what}", category: home}
       label: Add
       alias: upkeep-paid
     - view: table

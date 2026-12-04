@@ -24,8 +24,6 @@ data:
       start: date(at)
       started: at < now()
     sort: due
-  renewal_rows:
-    source: renewals
 tabs:
   Next 30 days:
     - view: number
@@ -36,7 +34,7 @@ tabs:
       label: planned and not paid yet
     - view: number
       title: Renewals to start
-      source: renewal_rows
+      source: renewals
       where: {started: true}
       label: whose day to start has come
     - view: form

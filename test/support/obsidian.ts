@@ -27,6 +27,7 @@ export class View extends Component {
     super();
     this.leaf = leaf;
   }
+  onPaneMenu(_menu: unknown, _source: string): void {}
 }
 export class ItemView extends View {}
 export class FileView extends ItemView {}
@@ -39,8 +40,13 @@ export class EditorSuggest {}
 export class Setting {}
 export class Scope {}
 export class Notice {
+  /** Every notice shown, for a test to read. */
+  static shown: string[] = [];
   message: string;
-  constructor(message: string) { this.message = message; }
+  constructor(message: string) {
+    this.message = message;
+    Notice.shown.push(message);
+  }
 }
 
 export class TAbstractFile {

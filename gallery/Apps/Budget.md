@@ -63,22 +63,15 @@ panels:
   - view: bar
     title: Each week by category
     source: spend
-    compute:
-      food: if(category == 'food', amount, 0)
-      home: if(category == 'home', amount, 0)
-      transport: if(category == 'transport', amount, 0)
-      fun: if(category == 'fun', amount, 0)
-      travel: if(category == 'travel', amount, 0)
-      other: if(coalesce(category, 'other') == 'other', amount, 0)
     where: {at: last 8 weeks}
     group: at
     per: week
-    y: [food, home, transport, fun, travel, other]
+    y: amount
     agg: sum
-    stack: true
+    stack: category
     goal: 625
     format: "$0,0"
-    labels: {food: Food, home: Home, transport: Transport, fun: Fun, travel: Travel, other: Other or none}
+    values: {category: {food: Food, home: Home, transport: Transport, fun: Fun, travel: Travel, other: Other}}
   - view: table
     title: Recent
     source: spend

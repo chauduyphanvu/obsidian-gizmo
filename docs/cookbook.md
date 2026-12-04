@@ -492,12 +492,14 @@ panels:
 
 **What you see.** The card shows that the app asks to read the notes in Tasks, to change the tasks in them and to add lines to `Tasks/Home.md`. Select **Allow**. The table shows the two open tasks. Gizmo reads `due` from `📅 2026-12-05` or `due:: 2026-12-05` in the task.
 
-Select the **done** box of a task. Gizmo marks the task as done in the note. Type `Order firewood`. Push Enter. Gizmo adds `- [ ] Order firewood` at the end of `Tasks/Home`.
+Select the **done** box of a task. Gizmo marks the task as done in the note. The gate task has a date of the Tasks plugin, so Gizmo also adds the date of today, as the Tasks plugin does: `- [x] Fix the gate 📅 2026-12-05 ✅ 2026-11-20`. Type `Order firewood`. Push Enter. Gizmo adds `- [ ] Order firewood` at the end of `Tasks/Home`.
 
 **Variations and pitfalls.**
 
 - `append` gives the path of the note, from the root of the vault.
 - A checkbox line in a code block is not a task.
+- Each task also has `completed` (✅), `scheduled` (⏳), `start` (🛫) and `created` (➕), or their Dataview form, for example `completion:: 2026-11-20`. To count the tasks that you did this week, add `{view: number, title: Done this week, source: todo, where: {done: true, completed: this week}}`.
+- Gizmo adds the ✅ date only on a line with a date of the Tasks plugin. On a different line, such as `Call the plumber`, it changes only the checkbox. When you clear the box, Gizmo removes the ✅ date.
 
 Reference: [Sources](reference.md#sources), [Actions](reference.md#actions).
 
@@ -794,7 +796,7 @@ panels:
   - For dates: `date`, `year`, `month`, `day`, `weekday`, `hour`, `days`, `today` and `now`.
   - For rows: `prev` and `field`.
 - Formulas have no variables and no loops.
-- To save the result of a formula, put the formula in `row` with `=` at the start. `row` sets each value that the form saves. Write each field in `row`, as here: `row: {litres: "{litres}", paid: "{paid}", per_litre: "=round(paid / litres, 3)"}`.
+- To save the result of a formula, put the formula in `row` with `=` at the start. For a list without `fields`, as here, `row` sets each value that the form saves. Write each field in `row`: `row: {litres: "{litres}", paid: "{paid}", per_litre: "=round(paid / litres, 3)"}`. A form that saves to a kind, or to a `data` block with `fields`, keeps each value that you type in a field of the kind or block. There, `row` needs only the formula: `row: {per_litre: "=round(paid / litres, 3)"}`.
 
 Reference: [Shape the data](reference.md#shape-the-data), [Actions](reference.md#actions).
 
@@ -1307,6 +1309,7 @@ Date,Description,Amount
 - If Gizmo reads the same file again, or a later file with some of the same rows, it adds nothing for those rows.
 - An app can show the same card. Add the panel `{view: reconcile, title: Charges to check, source: "[[Card]]"}`.
 - **Gizmo: Import rows into a kind…** reads one file from any folder.
+- Add a choice field to the kind after `amount`, for example `category: [food, transport, fun]`. A row that is only in the file then shows the category that it gets when you accept it. Gizmo takes the category of the newest row that you logged with a word in common. For example, after `card 12 food lunch at the cafe`, the row `CORNER CAFE` shows `food · guessed from “CAFE”`. If the guess is wrong, select a different category in the menu before you select **Accept**.
 - The kind reads no file until you allow the kind.
 - `match` can have more than one rule. Refer to the Spend kind of the gallery.
 

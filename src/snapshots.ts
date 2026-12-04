@@ -7,6 +7,12 @@ import { isKind } from "./store.ts";
 export const SNAPSHOT_DELAY_MS = 5000;
 /** The least time between two snapshots of a note with recorded lists, in Obsidian and gizmod. */
 export const SNAPSHOT_GAP_MS = 5 * 60_000;
+/**
+ * A snapshot's timer that fires this long after its time slept with its device, as a phone's does in
+ * the background; meanwhile another device may have taken over background work, which this one
+ * hears at its next beat.
+ */
+const LATE_MS = 60_000;
 
 /** Who writes the ledger's snapshots into data notes: only the device that runs background work. */
 export interface Snapshots {
@@ -68,8 +74,10 @@ export class SnapshotWriter {
 
   /**
    * Writes a data note's snapshot a little after its ledger last changed, when this device is the one
-   * that does. A note with recorded lists is written at most once a gap, so samples coming in wait for
-   * the gap's end; any other note, a few seconds after what a person saved.
+   * that does, then and when the time comes: two devices writing one note at once is what makes a
+   * sync keep a copy of it. A note with recorded lists is written at most once a gap, so samples
+   * coming in wait for the gap's end; any other note, a few seconds after what a person saved. A
+   * timer that slept with its device waits a little more, for the device to hear the others again.
    */
   soon(dataPath: string): void {
     const s = this.snapshots;
@@ -84,7 +92,8 @@ export class SnapshotWriter {
     waiting?.cancel();
     const cancel = s.later(() => {
       this.snapshotTimers.delete(dataPath);
-      void this.writeSnapshot(dataPath, s, ledger);
+      if (this.host.now() - due > LATE_MS) this.soon(dataPath);
+      else if (s.isRunner()) void this.writeSnapshot(dataPath, s, ledger);
     }, due - now);
     this.snapshotTimers.set(dataPath, { cancel, due });
   }
@@ -108,7 +117,7 @@ export class SnapshotWriter {
     this.snapshotTimers.clear();
   }
 
-  /** Writes now the snapshots waiting to be written. */
+  /** Writes now the snapshots waiting to be written, while this device still runs background work. */
   async flush(): Promise<void> {
     const s = this.snapshots;
     const ledger = this.ledger;
@@ -117,7 +126,7 @@ export class SnapshotWriter {
     for (const dataPath of waiting) {
       this.snapshotTimers.get(dataPath)!.cancel();
       this.snapshotTimers.delete(dataPath);
-      await this.writeSnapshot(dataPath, s, ledger);
+      if (s.isRunner()) await this.writeSnapshot(dataPath, s, ledger);
     }
   }
 }

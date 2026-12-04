@@ -391,11 +391,12 @@ test("Tasks: what's open across project notes, ticked off in the note itself", a
   box.dispatchEvent(new window.Event("change", { bubbles: true }));
   await settle();
   assert.deepEqual(notices, []);
+  // Its line has a date of the Tasks plugin, so it also gets today's done date, as the Tasks plugin writes one.
   assert.equal(f.files.get("Tasks/Tax return.md")!.body,
-    "Everything for this year's return, in order.\n\n1. [x] Find last year's return\n2. [x] Download bank statements 📅 2026-11-19\n3. [ ] File the return 📅 2027-01-31\n");
+    "Everything for this year's return, in order.\n\n1. [x] Find last year's return\n2. [x] Download bank statements 📅 2026-11-19 ✅ 2026-11-18\n3. [ ] File the return 📅 2027-01-31\n");
   assert.equal(openRows().length, 7);
   assert.equal(text(soon.querySelector(".gz-big")), "3");
-  assert.equal(text(done.querySelectorAll("li")[2]), "Download bank statements 📅 2026-11-19 · Tax return");
+  assert.equal(text(done.querySelectorAll("li")[2]), "Download bank statements 📅 2026-11-19 ✅ 2026-11-18 · Tax return");
 });
 
 test("Shelf: the books Books.base picks, by status, set in place", async () => {

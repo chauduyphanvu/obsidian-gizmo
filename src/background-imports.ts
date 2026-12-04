@@ -15,6 +15,8 @@ export class Imports {
   private granted: (entry: AppEntry) => boolean;
   private say: (message: string) => void;
   private queue: Promise<unknown> = Promise.resolve();
+  /** What each folder's file that couldn't be read last said, so a folder read again doesn't tell it again. */
+  private failed = new Map<string, string>();
 
   constructor(env: BackgroundEnv, host: { granted: (entry: AppEntry) => boolean; say: (message: string) => void }) {
     this.env = env;
@@ -37,8 +39,14 @@ export class Imports {
         if (map.folder === undefined) continue;
         for (const path of (this.env.data.host.filesIn?.(map.folder) ?? []).filter(importable).sort()) {
           const r = await this.read(entry, map, path, "import").catch((e: Error) => ({ error: e.message }));
-          if ("error" in r) this.say(`${entry.name}: couldn't import ${basename(path)}: ${r.error}`);
-          else if (r.added) this.say(importedText(r, entry.name, basename(path)));
+          const key = `${entry.path}\n${map.name}\n${path}`;
+          if ("error" in r) {
+            if (this.failed.get(key) !== r.error) this.say(`${entry.name}: couldn't import ${basename(path)}: ${r.error}`);
+            this.failed.set(key, r.error);
+            continue;
+          }
+          this.failed.delete(key);
+          if (r.added) this.say(importedText(r, entry.name, basename(path)));
         }
       }
     });

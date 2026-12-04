@@ -225,10 +225,11 @@ test("planned on the ask line is planned and not yet settled; logged and planned
   assert.deepEqual(values, [74.99, 45, 74.99]);
 });
 
-test("list is the rows themselves, and grouping is per a time or by a field", () => {
+test("list is the rows themselves, and only a sum or a count per a time is split by a field", () => {
   assert.equal(refused("spend list sum").error, "list shows the rows themselves; leave out “sum”");
   assert.equal(refused("spend list per week").error, "list shows the rows themselves; leave out “per”");
-  assert.equal(refused("spend per week by category").error, "an ask groups per a time or by a field, not both");
+  assert.equal(refused("spend avg per week by category").error, "avg per week can't be split by category; ask sum or count, or leave out by");
+  assert.equal(refused("spend max per month by category").error, "max per month can't be split by category; ask sum or count, or leave out by");
 });
 
 test("a bare ? shows the grammar and the kinds; with no kinds, it says how to make one", () => {
@@ -282,4 +283,18 @@ test("the ask line is a Do… line that starts with ?; a kind's shortcut without
   assert.equal(askLine("  ?"), "");
   assert.equal(askLine("spend 14.5 food lunch"), undefined);
   assert.equal(askLine("what if spend 5"), undefined);
+});
+
+test("per a time and by a field splits each bar of the sum or the count by the field, as stack: <field> does", () => {
+  assert.deepEqual(answer("spend per week by category"), {
+    view: "bar", title: "Spend: sum of amount per week by category", source: "[[Spend]]", group: "at", per: "week", y: "amount", agg: "sum", stack: "category",
+  });
+  assert.deepEqual(answer("spend count by category per month this year"), {
+    view: "bar", title: "Spend: count per month by category, this year", source: "[[Spend]]", where: { at: "this year" }, group: "at", per: "month", stack: "category",
+  });
+  for (const line of ["spend per week by category", "spend count by category per month this year"]) {
+    const c = compileAsk(SPEND, answer(line), { notes, now: NOW });
+    assert.deepEqual(c.errors, [], line);
+    assert.deepEqual(c.wanted, ["kind:Kinds/Spend.md"], line);
+  }
 });

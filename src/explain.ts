@@ -1,16 +1,19 @@
 /**
- * Where a figure comes from: the rows behind the one value a number or progress panel shows, each
- * with what it adds, and, between two times, which rows came, went or changed and by how much.
- * Worked out by running the panel's own steps again, so it can never say something the panel doesn't.
+ * Where a figure comes from: the rows behind the one value a number or progress panel shows, or
+ * behind one bar, day or slice of a grouped panel, each with what it adds, and, between two times,
+ * which rows came, went or changed and by how much. Worked out by running the panel's own steps
+ * again, so it can never say something the panel doesn't.
  */
 import { splitByWindow } from "./compare.ts";
-import { compileWhere, getPath, toNumber, valueOf, type Agg, type Row } from "./data.ts";
+import { aggregate, compileWhere, getPath, toNumber, valueOf, type Agg, type Row } from "./data.ts";
+import { groupKeysOf, totalFields } from "./group.ts";
 import { stableJson } from "./hash.ts";
 import { ROW_FIELDS } from "./kind.ts";
 import { rowIdOf } from "./ledger-store.ts";
-import { compilePipeline } from "./pipeline.ts";
+import { compilePipeline, tracePipeline } from "./pipeline.ts";
 import type { Panel } from "./spec.ts";
 import { isPlainObject } from "./keys.ts";
+import { stampParts } from "./time.ts";
 
 /** One row behind a figure. */
 export interface Part {
@@ -38,6 +41,8 @@ export interface Explanation {
   additive: boolean;
   /** Why there are no rows to show: the figure is read from a web answer or a note, not worked out from rows. */
   direct?: string;
+  /** A group that totals several fields (a chart's y list), each its own figure: there is no one value, and the rows are those of all of them. */
+  fields?: string[];
 }
 
 /** The views whose one figure can be explained. */
@@ -69,23 +74,64 @@ export function explain(p: Panel, raw: unknown, now: Date): Explanation | undefi
   if (!Array.isArray(data)) {
     return { value, agg, field: p.field, parts: [], left: 0, additive: false, direct: "This value is read as it is from what the source gave; no rows add up to it." };
   }
-  const rows = data.filter(isPlainObject);
+  return { value, agg, field: p.field, ...partsOf(data.filter(isPlainObject), agg, p.field, p.of && compileWhere(p.of, now)) };
+}
+
+/** The field a grouped panel totals for each group, when it totals one: its one y. None for a count, or for several. */
+export function groupField(p: Pick<Panel, "group" | "y" | "columns">): string | undefined {
+  const fields = totalFields(p);
+  return fields.length === 1 ? fields[0] : undefined;
+}
+
+/**
+ * The rows behind one group a grouped panel shows (a bar, a day, a slice), given as the row the
+ * panel drew for it: those that went into the group step of the panel's own stage with that row's
+ * key (for `per`, the period their date falls in), in the order they went in, and the group's
+ * figure worked out from them again: the total of its one y, else its count. With several y there
+ * is no one figure. Undefined where the panel's own stage groups nothing (its rows came grouped from
+ * the source or a block, or it counts a streak) or a row that went in isn't a record: no rows can
+ * then be told for sure.
+ */
+export function explainGroup(p: Panel, raw: unknown, now: Date, group: Row): Explanation | undefined {
+  const own = p.upstream?.length ?? 0;
+  const step = tracePipeline(p, now, raw).steps.find((s) => s.stage === own && s.step === "group");
+  if (!step || !Array.isArray(step.before)) return undefined;
+  const keys = step.keys;
+  const want = getPath(group, keys.group);
+  // A group's row names its period by the period's first day.
+  const named = (key: unknown) => (keys.per ? stampParts(new Date(key as number)).date : key);
+  const rows = step.before.filter((row) => groupKeysOf(row, keys).some((key) => named(key) === want));
+  if (!rows.every(isPlainObject)) return undefined;
+  const fields = totalFields(keys);
+  const agg: Agg = fields.length ? keys.agg ?? "count" : "count";
+  if (fields.length > 1) {
+    const ids = keysOf(rows);
+    return { value: undefined, agg, fields, parts: rows.map((row, i) => ({ key: ids[i], id: rowIdOf(row), row, value: undefined })), left: 0, additive: false };
+  }
+  const field = fields[0];
+  const of = keys.of && compileWhere(keys.of, now);
+  // As groupRows totals a group: an empty one has a count of 0 and sums to 0, and has no other value.
+  const value = rows.length ? aggregate(rows, field, agg, of) ?? null : field === undefined || agg === "sum" ? 0 : null;
+  return { value, agg, field, ...partsOf(rows, agg, field, of) };
+}
+
+/** The rows a figure worked out by `agg` of `field` is read from, each with what it adds where the figure is their sum. */
+function partsOf(rows: Row[], agg: Agg, field: string | undefined, of: ((row: unknown) => boolean) | undefined): Pick<Explanation, "parts" | "left" | "additive"> {
   const keys = keysOf(rows);
-  const all = rows.map((row, i): Part => ({ key: keys[i], id: rowIdOf(row), row, value: getPath(row, p.field) }));
-  const of = p.of && compileWhere(p.of, now);
+  const all = rows.map((row, i): Part => ({ key: keys[i], id: rowIdOf(row), row, value: getPath(row, field) }));
   switch (agg) {
     case "count":
-      return { value, agg, field: p.field, parts: all.map((x) => ({ ...x, adds: 1 })), left: 0, additive: true };
+      return { parts: all.map((x) => ({ ...x, adds: 1 })), left: 0, additive: true };
     case "share":
-      return { value, agg, field: p.field, parts: all.map((x) => ({ ...x, value: of?.(x.row) ?? false })), left: 0, additive: false };
+      return { parts: all.map((x) => ({ ...x, value: of?.(x.row) ?? false })), left: 0, additive: false };
     case "first":
-      return { value, agg, field: p.field, parts: all.slice(0, 1), left: 0, additive: false };
+      return { parts: all.slice(0, 1), left: 0, additive: false };
     case "last":
-      return { value, agg, field: p.field, parts: all.slice(-1), left: 0, additive: false };
+      return { parts: all.slice(-1), left: 0, additive: false };
     default: {
       const counted = all.filter((x) => toNumber(x.value) !== undefined);
       const additive = agg === "sum";
-      return { value, agg, field: p.field, parts: counted.map((x) => ({ ...x, ...(additive && { adds: toNumber(x.value)! }) })), left: all.length - counted.length, additive };
+      return { parts: counted.map((x) => ({ ...x, ...(additive && { adds: toNumber(x.value)! }) })), left: all.length - counted.length, additive };
     }
   }
 }

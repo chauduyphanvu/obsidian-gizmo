@@ -207,7 +207,7 @@ function drawNumber(el: HTMLElement, p: Panel, ctx: PanelCtx, slot: AnswerSlot, 
   const now = ctx.now;
   answerTitle(el, p, slot);
   const { current, previous } = splitByWindow(p, data, now);
-  const { value, text, unit } = panelValue(p, current, now);
+  const { value, text, unit } = panelValue(p, current, now, ctx.away?.());
   const fact = slot === "fact";
   // An empty window's note takes the place of the change.
   const note = emptyNote(p, current, now);
@@ -255,7 +255,7 @@ function drawStatus(el: HTMLElement, text: string): void {
  */
 function drawProgress(el: HTMLElement, p: Panel, ctx: PanelCtx, slot: AnswerSlot, data: unknown, count: CountUp): void {
   const now = ctx.now, t = now.getTime();
-  const { value, text, unit } = panelValue(p, data, now);
+  const { value, text, unit } = panelValue(p, data, now, ctx.away?.());
   const n = value as number;
   const max = p.max ?? 100;
   const of = `${display(p, p.field, max, now)}${unit ? ` ${unit}` : ""}`;
@@ -377,7 +377,7 @@ export const number: ViewDef = {
     heading(el, p);
     // With compare, the data holds the window before too; the value is the current window's.
     const { current, previous } = splitByWindow(p, data, ctx.now);
-    const { value, text, unit } = panelValue(p, current, ctx.now);
+    const { value, text, unit } = panelValue(p, current, ctx.now, ctx.away?.());
     const row = el.createDiv({ cls: "gz-big" });
     row.createSpan({ text });
     if (unit) row.createSpan({ cls: "gz-unit", text: unit });
@@ -437,7 +437,7 @@ export const progress: ViewDef = {
   ],
   mount: (el, p, ctx) => answerView(el, ctx, (data) => {
     heading(el, p);
-    const { value, text, unit } = panelValue(p, data, ctx.now);
+    const { value, text, unit } = panelValue(p, data, ctx.now, ctx.away?.());
     const max = p.max ?? 100;
     const big = el.createDiv({ cls: "gz-big" });
     big.createSpan({ text });

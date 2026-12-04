@@ -404,3 +404,50 @@ test("with a device's what-if branch beside the logs, every device still reads w
   }
   assert.ok(branched >= 20, `a branch held events at the end of ${branched} runs`);
 });
+
+test("a waiting snapshot is written only if this device still runs background work when its time comes; one whose timer slept with the device waits to hear the others first", async () => {
+  const { SnapshotWriter } = await import("../src/snapshots.ts");
+  let clock = 0;
+  let runner = true;
+  const timers: { fn: () => void; at: number }[] = [];
+  const wrote: number[] = [];
+  const at = (fn: () => void, ms: number) => {
+    const t = { fn, at: clock + ms };
+    timers.push(t);
+    return () => void timers.splice(timers.indexOf(t), 1);
+  };
+  /** The device's clock reaches `to`, and the timers due by then fire, however late. */
+  const wake = (to: number) => {
+    clock = to;
+    for (const t of timers.filter((x) => x.at <= to)) {
+      timers.splice(timers.indexOf(t), 1);
+      t.fn();
+    }
+  };
+  const ledger = { recorded: () => false, snapshot: async () => { wrote.push(clock); } } as unknown as Ledger;
+  const w = new SnapshotWriter({ now: () => clock, frontmatter: () => undefined }, ledger, () => []);
+  w.set({ isRunner: () => runner, delayMs: 5000, gapMs: 300_000, later: at, writeNote: async () => {} });
+
+  w.soon(DATA);
+  wake(5000);
+  assert.deepEqual(wrote, [5000], "the runner writes it");
+  w.soon(DATA);
+  // At its next beat it hears a desktop that woke and now runs background work, which writes the note itself.
+  runner = false;
+  wake(10_000);
+  assert.deepEqual(wrote, [5000], "not this device any more");
+  // A phone put away with a snapshot waiting opens hours later still thinking it runs background work.
+  runner = true;
+  w.soon(DATA);
+  wake(15_000 + 3 * 3_600_000);
+  assert.deepEqual(wrote, [5000], "a timer that slept doesn't write at once");
+  runner = false;
+  wake(clock + 5000);
+  assert.deepEqual(wrote, [5000], "its first beat on waking said another device runs background work");
+  runner = true;
+  w.soon(DATA);
+  runner = false;
+  await w.flush();
+  assert.deepEqual(wrote, [5000], "nor on quitting");
+  assert.equal(timers.length, 0);
+});

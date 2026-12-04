@@ -2,6 +2,7 @@ import { document } from "./support/dom.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checkPanel, type Panel } from "../src/spec.ts";
+import { compilePipeline } from "../src/pipeline.ts";
 import { bar, line } from "../src/views/chart.ts";
 import { pie } from "../src/views/pie.ts";
 import { scatter } from "../src/views/scatter.ts";
@@ -144,4 +145,28 @@ test("a scatter is a group of its labelled dots, one Tab stop, named by how many
   assert.equal(table(el), undefined, "the dots are read one by one");
   const many = Array.from({ length: 2500 }, (_, i) => ({ w: i, mpg: i % 50 }));
   assert.match(name(draw(scatter, { x: "w", y: "mpg" }, many))!, /^mpg by w: 2,500 points, 2,000 drawn, w from 0 to 1,999, mpg from 0 to 49$/);
+});
+
+test("a bar stacked by a field is told as a stack of a y list is: its totals, the parts of the latest, and a column for each part", () => {
+  const spent = [
+    { at: "2026-11-09T09:00", category: "food", amount: 30 },
+    { at: "2026-11-10T09:00", category: "home", amount: 100 },
+    { at: "2026-11-11T09:00", amount: 5 },
+    { at: "2026-11-16T10:00", category: "food", amount: 60 },
+    { at: "2026-11-17T09:00", category: "home", amount: 150 },
+  ];
+  const { panel, errors } = checkPanel({
+    view: "bar", source: "s", title: "Spend", group: "at", per: "week", y: "amount", agg: "sum", stack: "category", format: "$0,0", goal: 200,
+    values: { category: { food: "Food", home: "Home" } },
+  }, true);
+  assert.deepEqual(errors, []);
+  const p = { ...panel, schema: { category: ["food", "home"], amount: "number" } } as Panel;
+  const el = document.createElement("div");
+  bar.mount(el, p, { now: NOW, width: () => 600 } as unknown as PanelCtx, "k").update(compilePipeline(p, NOW)(spent));
+  assert.equal(name(el), "Spend: 2 weeks from $135 in the week of Nov 9 to $210 in the week of Nov 16, goal $200; latest Food $60, Home $150, None $0");
+  assert.deepEqual(table(el)!.rows, [
+    ["at", "Food", "Home", "None", "Total"],
+    ["Week of Nov 9", "$30", "$100", "$5", "$135"],
+    ["Week of Nov 16", "$60", "$150", "$0", "$210"],
+  ]);
 });

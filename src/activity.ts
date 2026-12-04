@@ -22,7 +22,9 @@ export type Change =
   /** `created` when the note didn't exist and the line made it. */
   | { kind: "line-added"; path: string; line: string; created: boolean }
   | { kind: "note-created"; path: string; hash: string }
-  | { kind: "task"; path: string; line: number; text: string; done: boolean };
+  | { kind: "task"; path: string; line: number; text: string; done: boolean }
+  /** A choice added to a field in a kind note's `fields`, by changing the one line `edit` says. */
+  | { kind: "choice-added"; path: string; field: string; value: string | number; edit: LineEdit };
 
 /** Who made an app act: the person in the app, a shortcut's command, a link, another app's trigger, or a folder a kind imports from. */
 export type Actor = "you" | "shortcut" | "link" | "import" | "share" | `trigger:${string}`;
@@ -228,6 +230,24 @@ function listIn(fm: Record<string, unknown>, list: string): unknown[] | undefine
   return Array.isArray(fm[list]) ? fm[list] as unknown[] : undefined;
 }
 
+/** One line of a note an edit changed (0-based): `from` is undefined for a line it put in. */
+export interface LineEdit {
+  line: number;
+  from?: string;
+  to: string;
+}
+
+/** A note's text with an edit taken back while its line still says what the edit wrote; undefined when it doesn't. */
+function withoutEdit(text: string, edit: LineEdit): string | undefined {
+  const lines = text.split("\n");
+  const found = lines.flatMap((l, i) => (l === edit.to ? [i] : []));
+  const i = found.includes(edit.line) ? edit.line : found.length === 1 ? found[0] : -1;
+  if (i < 0) return undefined;
+  if (edit.from === undefined) lines.splice(i, 1);
+  else lines[i] = edit.from;
+  return lines.join("\n");
+}
+
 /** A note's text without the line the app added (the last such line); undefined when it's gone. */
 export function withoutLine(text: string, line: string): string | undefined {
   const lines = text.split("\n");
@@ -385,6 +405,21 @@ const CHANGES: { [K in Change["kind"]]: ChangeKind<Extract<Change, { kind: K }>>
         const trashed = await io.trashIf(c.path, (text) => textHash(text) === c.hash);
         if (trashed === "trashed") return undefined;
         return trashed === "gone" ? `${note} is gone already` : `${note} has been changed since; delete it yourself if you mean to`;
+      },
+    },
+  },
+  "choice-added": {
+    done: (c, note) => `Added ${String(c.value)} to the choices of ${c.field} in ${note}`,
+    ahead: (c, note) => `Add ${String(c.value)} to the choices of ${c.field} in ${note}`,
+    undo: {
+      async inVault(c, io, note) {
+        let refusal: Refusal;
+        const written = await io.processText(c.path, (text) => {
+          const next = withoutEdit(text, c.edit);
+          if (next === undefined) refusal = `the line of ${c.field} in ${note} has changed since`;
+          return next ?? text;
+        });
+        return written ? refusal : `${note} is gone`;
       },
     },
   },

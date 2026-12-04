@@ -2,7 +2,7 @@ import { Notice, Platform } from "obsidian";
 import { actionDepsOf } from "./actions.ts";
 import { Background, TICK_MS, type StatusItem } from "./background.ts";
 import { DEVICE_FOLDERS, Heartbeat, PRIORITY, UNSEEN_MS, deviceFile, otherShareStates, otherTriggers, whereYouAre } from "./device.ts";
-import { obsidianAppEnv, pluginFile, pluginFiles, vaultFrontmatter, vaultNotes } from "./host.ts";
+import { obsidianAppEnv, obsidianWrites, pluginFile, pluginFiles, vaultFrontmatter, vaultNotes } from "./host.ts";
 import { openMap } from "./map-view.ts";
 import { dropKeys } from "./identity.ts";
 import type GizmoPlugin from "./main.ts";
@@ -15,6 +15,7 @@ import { openInvite } from "./invite-command.ts";
 import { openNext } from "./next-command.ts";
 import { isApp, isKind, notePath, storeTarget } from "./store.ts";
 import { localZone } from "./time.ts";
+import { awayRanges } from "./away.ts";
 
 /**
  * Obsidian glue for the background service: it starts once the layout is ready, hears about app
@@ -58,7 +59,7 @@ export function registerBackground(plugin: GizmoPlugin): Background {
     now: () => new Date(),
     // What alerts already ran for is this device's own: only the device running them writes it.
     triggers: pluginFile(plugin, deviceFile(DEVICE_FOLDERS.triggers, plugin.device.id)),
-    renamed: (from, to) => void plugin.activity.rename(from, to),
+    renamed: (from, to) => plugin.renamedElsewhere(from, to),
     dropped: (path) => { if (dropKeys(plugin.store, path)) void plugin.saveSettings(); },
     otherTriggers: () => otherTriggers(pluginFiles(plugin), plugin.device.id),
     shareState: pluginFile(plugin, deviceFile(DEVICE_FOLDERS.share, plugin.device.id)),
@@ -70,6 +71,7 @@ export function registerBackground(plugin: GizmoPlugin): Background {
       else delete all[`${kindPath}\n${writer}`];
       void plugin.saveSettings();
     },
+    processText: (path, fn) => obsidianWrites(app).processText(path, fn),
     linkKey: (path, shortcut, create) => plugin.linkKey(path, shortcut, create),
     captureKey: (key) => captureNamesOf(plugin.store, key),
     destinations: (path, shortcut) => destinationsOf(plugin.store, path, shortcut),
@@ -84,6 +86,7 @@ export function registerBackground(plugin: GizmoPlugin): Background {
     // gizmod on this computer tells of alerts itself; Obsidian beside it would tell twice.
     quietAlerts: () => plugin.beat?.gizmodHere() ?? false,
     zone: () => plugin.beat?.whereYouAre(),
+    away: () => awayRanges(plugin.store.away),
     sink: {
       notify: (message) => { new Notice(message); },
       // Commands come and go with the apps that declare them; a hotkey stays bound to the id.

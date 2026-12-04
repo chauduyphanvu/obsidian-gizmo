@@ -6,6 +6,7 @@
  * aside, the file's rows accepted, and it is gone.
  */
 import { EXPECT_MISSED } from "./background-rhythms.ts";
+import type { HeldChoice } from "./background-share.ts";
 import { MONTHS, dayText, logTime, parseLine, whenText, type CaptureIndex } from "./capture.ts";
 import { matches, type Row } from "./data.ts";
 import { metIn, plannedIn, windowAt, windowDay, type Rhythm, type Window } from "./expect.ts";
@@ -16,6 +17,7 @@ import type { Panel, PanelSpec } from "./spec.ts";
 import { calendarOf, stampOf, stampParts, toTime } from "./time.ts";
 import { textOf } from "./text.ts";
 import { typedFields } from "./panel.ts";
+import { awayWindow, type Span } from "./away.ts";
 
 /** One thing that needs the person. */
 export interface Ask {
@@ -32,13 +34,21 @@ export interface Ask {
   dismiss?: RowChange;
   /** For a writer of a shared kind waiting to be accepted: dismissing refuses it. */
   refuse?: WriterDecision;
+  /** For rows of a shared kind that use a choice it lacks: dismissing leaves them out. */
+  leave?: Choice;
 }
 
 /**
  * How an ask is answered: a capture line to run (`cursor` is where typing goes, `ready` when it runs
  * as it stands), its note to open, or one change to a row.
  */
-export type AskAnswer = { line: string; cursor: number; ready: boolean } | { open: true } | { change: RowChange } | { writer: WriterDecision };
+export type AskAnswer = { line: string; cursor: number; ready: boolean } | { open: true } | { change: RowChange } | { writer: WriterDecision } | { choice: Choice };
+
+/** A choice of one of a kind's fields: added to the kind's `fields`, or the rows that use it left out. */
+export interface Choice {
+  field: string;
+  value: string | number;
+}
 
 /** Taking a writer's rows into a shared kind from now on (accept), or never again (refuse), with the rows it sent so far. */
 export interface WriterDecision {
@@ -214,20 +224,22 @@ export const MISSES_ASKED = 3;
 /**
  * A rhythm's asks: its window open now while nothing meets it, and each of its newest misses (kept in
  * `expect_missed`) that no row in its window met since and nobody acknowledged; none for a window a
- * planned row stands in for, whose own ask is the one asked (see plannedIn). `rows` are the rows it
- * counts and `planned` its kind's planned rows; `start` the capture line that saves one, if any.
+ * planned row stands in for, whose own ask is the one asked (see plannedIn), nor for one the `away`
+ * days cover. `rows` are the rows it counts and `planned` its kind's planned rows; `start` the
+ * capture line that saves one, if any.
  */
 export function rhythmAsks(o: {
   path: string; app: string; rule: Rhythm; rows: readonly unknown[]; planned?: readonly unknown[]; missed: readonly Row[];
-  start: RhythmLine | undefined; index: CaptureIndex; now: Date; zone?: string;
+  start: RhythmLine | undefined; index: CaptureIndex; now: Date; zone?: string; away?: readonly Span[];
 }): Ask[] {
   const { rule, now } = o;
   const doing = o.start?.label ?? rule.id;
   const id = (day: string) => `rhythm\n${o.path}\n${rule.id}\n${day}`;
   const out: Ask[] = [];
   const planned = o.planned ?? [];
+  const away = o.away ?? [];
   const open = windowAt(now.getTime(), rule, o.zone);
-  if (now.getTime() < open.deadline && !metIn(o.rows, rule, open, now) && !plannedIn(planned, rule, open, now)) {
+  if (now.getTime() < open.deadline && !metIn(o.rows, rule, open, now) && !plannedIn(planned, rule, open, now) && !awayWindow(away, open)) {
     const day = windowDay(open, o.zone);
     out.push({ id: id(day), path: o.path, app: o.app, text: `${doing}? by ${rule.byText}`, due: open.deadline, answer: rhythmAnswer(o.start, undefined, o.index, now) });
   }
@@ -235,7 +247,7 @@ export function rhythmAsks(o: {
   for (const day of days.slice(0, MISSES_ASKED)) {
     const row = o.missed.find((r) => r.rule === rule.id && r.window === day)!;
     const w = windowOn(day, rule, o.zone);
-    if (row.acknowledged === true || !w || metIn(o.rows, rule, w, now) || plannedIn(planned, rule, w, now)) continue;
+    if (row.acknowledged === true || !w || metIn(o.rows, rule, w, now) || plannedIn(planned, rule, w, now) || awayWindow(away, w)) continue;
     const said = rule.say ?? `${doing} wasn't done by ${rule.byText}`;
     out.push({
       id: id(day), path: o.path, app: o.app, text: `${said} (${windowText(day, rule, now)})`, due: w.deadline,
@@ -318,6 +330,23 @@ export function waitingWriterAsks(o: { path: string; app: string; rows: readonly
   }));
 }
 
+/** Names joined as a sentence says them: "Sam", "Sam and Ann", "Sam, Ann and Bo". */
+const together = (names: readonly string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+
+/**
+ * Rows of a shared kind from other vaults, held because they use a choice the kind here lacks: one
+ * ask for each choice, which adds it to the kind's fields (the rows then come in) or leaves those
+ * rows out.
+ */
+export function heldChoiceAsks(o: { path: string; app: string; held: readonly HeldChoice[] }): Ask[] {
+  return o.held.map((c): Ask => ({
+    id: `choice\n${o.path}\n${c.field}\n${String(c.value)}`, path: o.path, app: o.app, due: c.since,
+    text: `${together(c.names.map((n) => `${n}'s`))} ${o.app} rows use ${c.field} “${String(c.value)}”, which your ${o.app} doesn't have; ${c.rows} ${c.rows === 1 ? "row waits" : "rows wait"}.`,
+    answer: { choice: { field: c.field, value: c.value } },
+    leave: { field: c.field, value: c.value },
+  }));
+}
+
 /** Oldest first; asks due at once in a fixed order, so every device lists them alike. */
 export function inOrder(asks: readonly Ask[]): Ask[] {
   return [...asks].sort((a, b) => a.due - b.due || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -332,6 +361,7 @@ export function askRows(asks: readonly Ask[]): Row[] {
 export function answerLabel(ask: Ask): string {
   if ("line" in ask.answer) return "Run";
   if ("writer" in ask.answer) return "Accept";
+  if ("choice" in ask.answer) return `Add ${String(ask.answer.choice.value)} to ${ask.app}`;
   return "open" in ask.answer ? `Open ${ask.app}` : "It happened";
 }
 
@@ -343,7 +373,7 @@ export function keyAction(e: { key: string; mod: boolean; typing: boolean }, ask
   if (e.typing || e.mod) return undefined;
   if (e.key === "Enter") return "answer";
   if (e.key === "s") return "skip";
-  return e.key === "x" && (ask.dismiss || ask.refuse) ? "dismiss" : undefined;
+  return e.key === "x" && (ask.dismiss || ask.refuse || ask.leave) ? "dismiss" : undefined;
 }
 
 /** Skipped until the start of the day after `now`, on this device's clock. */

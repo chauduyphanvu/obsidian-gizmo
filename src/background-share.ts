@@ -19,7 +19,7 @@ import { rowIdOf } from "./ledger-store.ts";
 import {
   MAX_MESSAGE, kindKeys, messageBytes, open, readIdentity, seal, signerOf, type Holding, type KindKeys, type Opened, type Payload, type Signer,
 } from "./share-crypto.ts";
-import { ingest, remoteRowId, type WriterState } from "./share-ingest.ts";
+import { ingest, plainName, remoteRow, remoteRowId, type Lack, type WriterState } from "./share-ingest.ts";
 import { rowId } from "./ledger.ts";
 import { ntfyRelay, type Relay } from "./share-relay.ts";
 import type { KindSpec } from "./spec.ts";
@@ -46,6 +46,32 @@ export const MAX_PEERS = 32;
 export const CATCH_UP_EVERY_MS = 15 * 60_000;
 /** What a guest page sent, kept to send again, at most this many of its newest messages a page. */
 export const MAX_GUEST_KEPT = 200;
+/** Adds held for a choice the kind lacks, at most this many a kind: the longest held go first. */
+export const MAX_HELD = 200;
+/** An add held this long (30 days) with nothing decided is dropped; its writer's catch-up may send it again. */
+export const HELD_MS = 30 * 24 * 3_600_000;
+/** Choices left out, at most this many a kind: the oldest go first. */
+const MAX_LEFT = 200;
+
+/** An add held because its row uses a choice this vault's kind lacks: as it opened, what it lacks, and when it was first held. */
+interface HeldAdd {
+  m: Opened;
+  lacks: Lack[];
+  at: number;
+}
+
+/** One choice a shared kind's held rows use, which this vault's kind lacks: who uses it, how many rows wait, and since when. */
+export interface HeldChoice {
+  field: string;
+  value: string | number;
+  names: string[];
+  rows: number;
+  since: number;
+}
+
+const leftKey = (l: Lack) => `${l.field}\n${String(l.value)}`;
+const heldKey = (m: Opened) => `${m.writer}\n${m.payload.t === "have" ? "" : m.payload.id}`;
+const versionOf = (m: Opened) => (m.payload.t === "have" ? 0 : m.payload.q ?? 0);
 
 /** One device's record of one shared kind, kept in its own file. */
 interface KindState {
@@ -76,15 +102,55 @@ interface KindState {
   next: number;
   /** Messages read that didn't open: changed, cut short, sealed with another key. */
   ignored: number;
+  /**
+   * Adds from accepted writers held because their rows use a choice this vault's kind lacks, by
+   * writer and the writer's id for the row: taken in once the kind has the choice, and dropped when
+   * the writer takes the row back or changes it, after HELD_MS, or past MAX_HELD.
+   */
+  held: Record<string, HeldAdd>;
+  /** Choices the person left out, as `<field>\n<value>`: rows that use one are refused. */
+  left: string[];
 }
 
-const fresh = (): KindState => ({ sent: {}, v: {}, h: {}, seen: {}, guests: {}, peers: {}, resend: {}, hour: {}, fails: 0, next: 0, ignored: 0 });
+const fresh = (): KindState => ({ sent: {}, v: {}, h: {}, seen: {}, guests: {}, peers: {}, resend: {}, hour: {}, fails: 0, next: 0, ignored: 0, held: {}, left: [] });
+
+/** The kinds a device's share file keeps, as it wrote them; none when it can't be read. */
+function kindsIn(text: string | undefined): Record<string, KindState> {
+  try {
+    const parsed = text ? JSON.parse(text) as { v?: unknown; kinds?: unknown } : undefined;
+    return parsed?.v === 1 && parsed.kinds && typeof parsed.kinds === "object" ? parsed.kinds as Record<string, KindState> : {};
+  } catch {
+    return {};
+  }
+}
+
+/** What another device kept of a kind, taken into this device's record of it: of each row, the newer of the two. */
+function takeIn(mine: KindState, theirs: Partial<KindState>): void {
+  for (const [id, s] of Object.entries(theirs.sent ?? {})) {
+    const v = theirs.v?.[id] ?? 0;
+    if (mine.sent[id] !== undefined && v <= (mine.v[id] ?? 0)) continue;
+    mine.sent[id] = s;
+    if (v) mine.v[id] = v;
+    if (theirs.h?.[id] !== undefined) mine.h[id] = theirs.h[id];
+  }
+  for (const [id, v] of Object.entries(theirs.seen ?? {})) if (Math.abs(v) > Math.abs(mine.seen[id] ?? 0)) mine.seen[id] = v;
+  for (const [guest, kept] of Object.entries(theirs.guests ?? {})) mine.guests[guest] = { ...kept, ...mine.guests[guest] };
+  // Rows another device held, and choices left out there, are held and left out here too.
+  for (const [key, h] of Object.entries(theirs.held ?? {})) mine.held[key] ??= h;
+  mine.left = leftWith(mine.left, theirs.left ?? []);
+}
+
+/** Choices left out, with more of them: each once, the oldest going first past MAX_LEFT. */
+const leftWith = (left: readonly string[], more: readonly string[]) => [...new Set([...left, ...more])].slice(-MAX_LEFT);
 
 /** A set of row ids (each with its version) as one short text, the same whatever their order. */
 const digest = (ids: readonly string[]) => rowId([...ids].sort().join(","));
 
 /** A row held, as a member's summary names it: its id and the version of the add its fields are from. */
 const held = (id: string, version: number | undefined) => `${id}:${version ?? 0}`;
+
+/** A held add's row, read by the kind as it is now. */
+const remoteRowOf = (h: HeldAdd, kind: KindSpec) => (h?.m?.payload?.t === "add" ? remoteRow(h.m.payload.r, kind.fields, new Date(h.at)) : { error: "" });
 
 /** A row as it travels: its own fields, never the ones Gizmo keeps. */
 function travelling(row: Row): Record<string, unknown> {
@@ -106,6 +172,8 @@ interface CatchUp {
 export interface SharesHost {
   granted(entry: AppEntry): boolean;
   say(message: string): void;
+  /** The rows a kind holds for a choice it lacks changed: what Next asks about them may have. */
+  heldChanged?(entry: AppEntry): void;
 }
 
 export class Shares {
@@ -186,9 +254,12 @@ export class Shares {
     const st = (states.kinds[entry.path] ??= fresh());
     const now = this.env.now().getTime();
     if (st.next > now) return;
+    // Choices left out on a device whose Next asked about rows held here (see heldView): refused here too from now on.
+    for (const other of await this.others()) st.left = leftWith(st.left, other[entry.path]?.left ?? []);
     const relay = ntfyRelay(share.relay, (url, headers, init) => this.env.data.host.fetch(url, headers, init));
     try {
-      if (read) await this.pull(entry, kind, keys, signer, st, relay);
+      // Held rows that fit the kind now (a choice was added) are taken in without reading the relay.
+      if (read || Object.values(st.held).some((h) => "row" in remoteRowOf(h, kind))) await this.pull(entry, kind, keys, signer, st, relay, read);
       await this.push(entry, kind, keys, signer, st, relay);
       if (st.fails >= 3) this.host.say(`${entry.name}: ${share.host} answers again; what waited here is going out`);
       st.fails = 0;
@@ -212,9 +283,9 @@ export class Shares {
     return k;
   }
 
-  /** Reads what the relay holds after the cursor: counts from members, rows to take in. */
-  private async pull(entry: AppEntry, kind: KindSpec, keys: KindKeys, signer: Signer, st: KindState, relay: Relay): Promise<void> {
-    const got = await relay.poll(keys.topic, st.cursor);
+  /** Reads what the relay holds after the cursor, unless `read` is false: counts from members, rows to take in, and the rows held before. */
+  private async pull(entry: AppEntry, kind: KindSpec, keys: KindKeys, signer: Signer, st: KindState, relay: Relay, read = true): Promise<void> {
+    const got = read ? await relay.poll(keys.topic, st.cursor) : [];
     const now = this.env.now();
     const writers = this.writers(entry.path);
     const accepted = (w: string) => writers[w]?.state === "accepted";
@@ -247,14 +318,39 @@ export class Shares {
     const capped = new Set<string>();
     // Anyone with the key can make new signing keys: writers not accepted share one hour's allowance too.
     const may = (w: string) => (accepted(w) || this.mayTake(st, "*", now.getTime())) && this.mayTake(st, w, now.getTime());
-    const take = () => ingest(storeOf(deps), kind, opened, {
-      self: signer.writer, now, writers: (w) => writers[w]?.state, name: (w) => writers[w]?.name, versions: st.seen,
-      may: (w) => may(w) || void capped.add(w) || false,
-    });
+    const before = this.stillHeld(st, opened, now.getTime());
+    let heldNow: Record<string, HeldAdd> = {};
+    // Only an accepted writer's rows wait for a choice: anyone with the key could make the person asked about a stranger's.
+    // A row with a choice the person left out stays out with nothing said: they chose so already.
+    const hold = (m: Opened, lacks: Lack[]) => {
+      if (!accepted(m.writer)) return false;
+      if (lacks.some((l) => st.left.includes(leftKey(l)))) return true;
+      const key = heldKey(m);
+      const had = heldNow[key] ?? before[key];
+      if (!had || versionOf(had.m) <= versionOf(m)) heldNow[key] = { m, lacks, at: had?.at ?? now.getTime() };
+      return true;
+    };
+    // Held adds go first, so a newer message of the same row read now counts over one held.
+    const take = () => {
+      heldNow = {};
+      return ingest(storeOf(deps), kind, [...Object.values(before).map((h) => h.m), ...opened], {
+        self: signer.writer, now, writers: (w) => writers[w]?.state, name: (w) => writers[w]?.name, versions: st.seen,
+        may: (w) => may(w) || void capped.add(w) || false, hold,
+      });
+    };
     // Rows that changed under the write are read again at once; if that happens twice, the cursor
     // stays where it was and the relay gives the same messages on the next run.
     const first = await take();
     const r = first.retry ? await take() : first;
+    // A held add that fits now but that its writer's hourly cap stopped stays held: it comes in on a later run.
+    const taken = new Set(r.done.flatMap((d) => (d.edit.op === "add" ? [d.edit.id] : [])));
+    const stopped = Object.entries(before).filter(([key, h]) => !heldNow[key] && capped.has(h.m.writer) && "row" in remoteRowOf(h, kind)
+      && !taken.has(remoteRowId(h.m.writer, h.m.payload.t === "add" ? h.m.payload.id : "")));
+    // Nothing written, nothing taken in: what was held stays held.
+    const kept = Object.entries(r.retry ? { ...before, ...heldNow } : { ...Object.fromEntries(stopped), ...heldNow }).sort(([, a], [, b]) => b.at - a.at);
+    const was = Object.keys(st.held).sort().join("\n");
+    st.held = Object.fromEntries(kept.slice(0, MAX_HELD));
+    if (Object.keys(st.held).sort().join("\n") !== was) this.host.heldChanged?.(entry);
     for (const w of capped) {
       const name = opened.find((o) => o.writer === w)?.name ?? "a writer";
       const who = st.hour[w]?.[1] === MAX_PER_HOUR ? name : "people you haven't accepted";
@@ -279,6 +375,67 @@ export class Shares {
     const told = r.refused.filter((_, i) => !this.warned.has(`${entry.path}\n${r.refusedFrom[i]}`));
     for (const w of r.refusedFrom) this.warned.add(`${entry.path}\n${w}`);
     if (told.length) this.host.say(`${entry.name}: left out ${told[0]}${told.length > 1 ? `, and ${told.length - 1} more` : ""}`);
+  }
+
+  /**
+   * The adds held for a kind, to give again: not those whose writer took the row back or changed it
+   * since (read now, or kept in `seen`), nor those held longer than HELD_MS.
+   */
+  private stillHeld(st: KindState, opened: readonly Opened[], now: number): Record<string, HeldAdd> {
+    const newest = new Map<string, number>();
+    for (const o of opened) if (o.payload.t !== "have") newest.set(heldKey(o), Math.max(newest.get(heldKey(o)) ?? -1, versionOf(o)));
+    const out: Record<string, HeldAdd> = {};
+    for (const [key, h] of Object.entries(st.held)) {
+      if (h?.m?.payload?.t !== "add" || !Array.isArray(h.lacks) || now - h.at > HELD_MS) continue;
+      const seen = st.seen[remoteRowId(h.m.writer, h.m.payload.id)];
+      if ((seen !== undefined && Math.abs(seen) >= versionOf(h.m)) || (newest.get(key) ?? -1) > versionOf(h.m)) continue;
+      out[key] = h;
+    }
+    return out;
+  }
+
+  /**
+   * The choices a shared kind's held rows use that the kind still lacks, one for each, with the
+   * names of their writers as this vault knows them: on every device, from the rows the device that
+   * runs background work holds (see heldView).
+   */
+  async heldChoices(entry: AppEntry): Promise<HeldChoice[]> {
+    const kind = entry.spec.kind;
+    if (!kind?.share) return [];
+    const st = await this.heldView(entry.path);
+    if (!st) return [];
+    const writers = this.writers(entry.path);
+    const by = new Map<string, HeldChoice>();
+    for (const h of Object.values(st.held)) {
+      if (writers[h.m.writer]?.state !== "accepted") continue;
+      for (const l of h.lacks) {
+        const type = kind.fields[l.field];
+        // A choice the kind has now, or a field that isn't a choice any more, asks nothing: the row is taken in next.
+        if (!Array.isArray(type) || type.some((c) => String(c) === String(l.value)) || st.left.includes(leftKey(l))) continue;
+        const c = by.get(leftKey(l)) ?? { field: l.field, value: l.value, names: [], rows: 0, since: h.at };
+        const name = writers[h.m.writer]?.name ?? plainName(h.m.name);
+        if (!c.names.includes(name)) c.names.push(name);
+        c.rows++;
+        c.since = Math.min(c.since, h.at);
+        by.set(leftKey(l), c);
+      }
+    }
+    return [...by.values()];
+  }
+
+  /**
+   * Leaves out a shared kind's rows that use a choice it lacks, those held and those to come: how
+   * many held rows that refused. Kept in this device's file, where the runner reads it (see once).
+   */
+  async leaveOut(entry: AppEntry, field: string, value: string | number): Promise<number> {
+    const key = leftKey({ field, value });
+    const uses = (h: HeldAdd) => h.lacks.some((l) => leftKey(l) === key);
+    const n = Object.values((await this.heldView(entry.path))?.held ?? {}).filter(uses).length;
+    const st = ((await this.load()).kinds[entry.path] ??= fresh());
+    st.left = [...st.left.filter((k) => k !== key), key].slice(-MAX_LEFT);
+    st.held = Object.fromEntries(Object.entries(st.held).filter(([, h]) => !uses(h)));
+    this.save();
+    return n;
   }
 
   /** Whether one more row from a writer fits in its hour, counting it when it does. */
@@ -426,37 +583,37 @@ export class Shares {
 
   private load(): Promise<{ kinds: Record<string, KindState> }> {
     this.state ??= (async () => {
-      const read = async (text: string | undefined) => {
-        try {
-          const parsed = text ? JSON.parse(text) as { v?: unknown; kinds?: unknown } : undefined;
-          return parsed?.v === 1 && parsed.kinds && typeof parsed.kinds === "object" ? parsed.kinds as Record<string, KindState> : {};
-        } catch {
-          return {};
-        }
-      };
       await this.saving;
       const text = await this.env.shareState?.read().catch(() => undefined);
       this.saved = text ?? "";
-      const kinds = await read(text);
+      const kinds = kindsIn(text);
       for (const k of Object.values(kinds)) Object.assign(k, { ...fresh(), ...k });
       // A device taking over from another: what that one sent isn't sent again, and the newer of the two goes on.
-      for (const other of (await this.env.otherShareStates?.().catch(() => [])) ?? []) {
-        for (const [path, theirs] of Object.entries(await read(other))) {
-          const mine = (kinds[path] ??= fresh());
-          for (const [id, s] of Object.entries(theirs.sent ?? {})) {
-            const v = theirs.v?.[id] ?? 0;
-            if (mine.sent[id] !== undefined && v <= (mine.v[id] ?? 0)) continue;
-            mine.sent[id] = s;
-            if (v) mine.v[id] = v;
-            if (theirs.h?.[id] !== undefined) mine.h[id] = theirs.h[id];
-          }
-          for (const [id, v] of Object.entries(theirs.seen ?? {})) if (Math.abs(v) > Math.abs(mine.seen[id] ?? 0)) mine.seen[id] = v;
-          for (const [guest, kept] of Object.entries(theirs.guests ?? {})) mine.guests[guest] = { ...kept, ...mine.guests[guest] };
-        }
+      for (const other of await this.others()) {
+        for (const [path, theirs] of Object.entries(other)) takeIn((kinds[path] ??= fresh()), theirs);
       }
       return { kinds };
     })();
     return this.state;
+  }
+
+  /** What the other devices' files keep of each shared kind, as they are now. */
+  private async others(): Promise<Record<string, Partial<KindState>>[]> {
+    return ((await this.env.otherShareStates?.().catch(() => [])) ?? []).map(kindsIn);
+  }
+
+  /**
+   * A kind's record with the rows it holds for a choice it lacks: this device's own where it runs
+   * background work; elsewhere, where Next asks too, its own with the runner's (and any other
+   * device's) read afresh, as the runner holds them now.
+   */
+  private async heldView(path: string): Promise<KindState | undefined> {
+    const mine = (await this.load()).kinds[path];
+    if (this.env.runsBackground()) return mine;
+    const st: KindState = structuredClone(mine ?? fresh());
+    for (const other of await this.others()) if (other[path]) takeIn(st, other[path]);
+    st.held = this.stillHeld(st, [], this.env.now().getTime());
+    return st;
   }
 
   private save(): void {

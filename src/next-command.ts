@@ -86,9 +86,12 @@ class NextModal extends Modal {
     };
     button("Skip", "skip");
     if (ask.refuse) button("Refuse", "dismiss");
+    else if (ask.leave) button("Leave out", "dismiss");
     else if (ask.dismiss) button("Dismiss", "dismiss");
     button(answerLabel(ask), "answer", true);
-    const keys = [ask.refuse ? "Enter accepts" : "Enter answers", "s skips until tomorrow", ...(ask.refuse ? ["x refuses"] : ask.dismiss ? ["x dismisses"] : []), "Esc closes"];
+    const enter = ask.refuse ? "Enter accepts" : ask.leave ? "Enter adds it" : "Enter answers";
+    const x = ask.refuse ? ["x refuses"] : ask.leave ? ["x leaves them out"] : ask.dismiss ? ["x dismisses"] : [];
+    const keys = [enter, "s skips until tomorrow", ...x, "Esc closes"];
     this.body.createDiv({ cls: "gz-muted gz-next-keys", text: [...keys.slice(0, -1), ...(this.box ? ["Tab edits the line"] : []), keys.at(-1)].join(" · ") });
     this.aim();
   }
@@ -127,7 +130,7 @@ class NextModal extends Modal {
     this.acting = true;
     try {
       if (what === "skip") await bg.skipAsk(ask.id);
-      else if (what === "dismiss" || "change" in ask.answer || "writer" in ask.answer) {
+      else if (what === "dismiss" || "change" in ask.answer || "writer" in ask.answer || "choice" in ask.answer) {
         const r = await bg.settleAsk(ask, what);
         if (!r.ok) return void new Notice(r.error ?? "Nothing changed");
         const text = `${ask.app}: ${r.what ?? "done"}.`;

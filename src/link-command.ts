@@ -120,3 +120,9 @@ export function askWhereTo(app: App, heading: string, lines: string[], choices: 
   const styled = choices.map((label, i) => ({ label, cls: i === choices.length - 1 ? "mod-cta" : undefined }));
   return new Promise((resolve) => new LinkAskModal(app, heading, lines, note, styled, resolve).open());
 }
+
+/** Asks before Gizmo moves notes to the trash, as the person asked: what goes, then Cancel (focused) and the action. True for the action. */
+export function askToTrash(app: App, heading: string, lines: string[], note: string, action: string): Promise<boolean> {
+  const choices = [{ label: "Cancel" }, { label: action, cls: "mod-warning" }];
+  return new Promise((resolve) => new LinkAskModal(app, heading, lines, note, choices, (c) => resolve(c === 1)).open());
+}

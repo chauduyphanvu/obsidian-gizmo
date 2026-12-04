@@ -28,11 +28,12 @@ export default async function tasks(t) {
       const openAfter = el.querySelectorAll(".gz-view-table tbody tr").length;
       // The Done list has no checkboxes: the line is put back through the vault, and the row returns to Open.
       const doneRow = await na.read("Tasks/Tax return.md");
-      await app.vault.modify(app.vault.getFileByPath("Tasks/Tax return.md"), doneRow.replace("2. [x] Download", "2. [ ] Download"));
+      await app.vault.modify(app.vault.getFileByPath("Tasks/Tax return.md"), doneRow.replace("2. [x] Download", "2. [ ] Download").replace(/ ✅ \\d{4}-\\d{2}-\\d{2}/, ""));
       await na.until(() => row(), 3000);
       const restored = (await na.read("Tasks/Tax return.md")) === original;
       return { original, ticked, done, openAfter, restored };`);
-    const want = r.original.replace("2. [ ] Download bank statements 📅 2026-11-19", "2. [x] Download bank statements 📅 2026-11-19");
+    // The line has a date of the Tasks plugin, so it also gets today's done date, as the Tasks plugin writes one.
+    const want = r.original.replace("2. [ ] Download bank statements 📅 2026-11-19", "2. [x] Download bank statements 📅 2026-11-19 ✅ " + new Date().toLocaleDateString("sv"));
     expect(r.ticked === want, { got: r.ticked, want });
     expect(/Download bank statements[^|]* · Tax return/.test(r.done) && r.openAfter === 7 && r.restored, r);
     return "line 2 ticked, every other byte the same; Open 7, in Done";

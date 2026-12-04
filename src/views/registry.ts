@@ -2,11 +2,12 @@ import type { Placement } from "../compose.ts";
 import type { Row } from "../data.ts";
 import type { Trace } from "../pipeline.ts";
 import type { Reconcile } from "../match.ts";
-import type { CardFields, ReconcileActs } from "./reconcile-card.ts";
+import type { CardFields, KeptIn, ReconcileActs } from "./reconcile-card.ts";
 import type { Panel } from "../spec.ts";
 import { board } from "./board.ts";
 import { calendar } from "./calendar.ts";
 import type { AlertFeed } from "../alert-keys.ts";
+import type { Span } from "../away.ts";
 import { alerts } from "./alerts.ts";
 import { bar, line } from "./chart.ts";
 import { button, checklist, form } from "./inputs.ts";
@@ -123,10 +124,10 @@ export interface PanelCtx {
   /**
    * For `view: reconcile`: the rows the panel's kind read from a file that wait to be checked (no
    * card when none waits, and then what says a file waits unread while the kind isn't allowed), the
-   * kind's fields, and what Accept and Not mine do there. Undefined
-   * where nothing may be changed: the past, a what-if, a try.
+   * kind's fields, where its rows are kept, and what Accept and Not mine do there. Undefined where
+   * nothing may be changed: the past, a what-if, a try.
    */
-  reconcile?(p: Panel): Promise<({ card?: Reconcile; fields: CardFields; waiting?: string } & ReconcileActs) | undefined>;
+  reconcile?(p: Panel): Promise<({ card?: Reconcile; fields: CardFields; waiting?: string; keptIn: KeptIn } & ReconcileActs) | undefined>;
   /**
    * In the app's own tab, where the rhythm a verb button answers stands, given now and again as its
    * rows change (undefined when the app keeps none); returns what stops it.
@@ -136,6 +137,10 @@ export interface PanelCtx {
   explain?(): void;
   /** In a try before Allow, where nothing drawn may reach out of Obsidian. */
   preview?: boolean;
+  /** In an app's own tab, whether a row came since the person last looked (see since.ts): such a row carries a dot. */
+  arrived?(row: Row): boolean;
+  /** The away days that cover the app (see away.ts): a streak skips them. */
+  away?(): readonly Span[];
   /**
    * In an app's own tab, what a panel that shows nothing can find out about why (see whyEmpty).
    * Absent elsewhere (an embed, a lens, a try), where neither the note's source nor Inspect data
@@ -195,6 +200,8 @@ export interface ViewDef {
   implicitSource?(p: Panel): string | undefined;
   /** Problems beyond key types and applicability, as plain sentences. */
   validate?(p: Panel): string[];
+  /** Problems told as validate's are that still let the panel show. */
+  warn?(p: Panel): string[];
   examples: { panel: Record<string, unknown>; errors?: string[] }[];
   mount(el: HTMLElement, p: Panel, ctx: PanelCtx, key: string): PanelHandle;
 }

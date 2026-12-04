@@ -1,6 +1,7 @@
 import { shortcutId } from "./links.ts";
 import type { WriterRecord } from "./background-share.ts";
 import type { AppliedPolicy } from "./policy.ts";
+import type { Away } from "./away.ts";
 
 /** Gizmo's settings as kept in the plugin's data.json, shared by every device a sync reaches. */
 export interface StoredData {
@@ -20,6 +21,8 @@ export interface StoredData {
   leftAlone?: Record<string, true>;
   /** `<kind path>\n<writer>` → what this vault decided about that writer of a shared kind. */
   writers?: Record<string, WriterRecord>;
+  /** The away days set (see away.ts): the one now or still to come, and those past. */
+  away?: Away[];
 }
 
 /** The settings kept as maps of entries, merged entry by entry; anything else is merged as one value. */

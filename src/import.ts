@@ -7,31 +7,35 @@ import { isPlainObject } from "./keys.ts";
 import { rowId } from "./ledger.ts";
 import { basename } from "./store.ts";
 import { parseICS } from "./sources/ics.ts";
+import { textOf } from "./text.ts";
 import { stampFrom } from "./time.ts";
 
 /**
  * One way to read a file of rows into a kind, named under its `import:`: for each field, the
  * column it comes from (`negate` for a leading `-`, which turns a number's sign), the folder
- * whose new files are read this way, if one is given, and which of the file's rows it reads, by
- * their columns, as `where` reads a panel's rows.
+ * whose new files are read this way, if one is given, which of the file's rows it reads, by their
+ * columns, as `where` reads a panel's rows, and the column that holds the file's own id for each
+ * row (`id`), if one is given.
  */
 export interface ImportMap {
   name: string;
   folder?: string;
   where?: Record<string, string | number | boolean>;
+  id?: string;
   /** A value that starts with `=` is a formula over the file's columns (`formula`), as `row:` takes one over a row's fields. */
   columns: Record<string, { column: string; negate: boolean; formula?: string }>;
 }
 
 /** The files an import reads, by their extension, as the file source reads them. */
-const IMPORT_TYPES: Record<string, string> = { csv: "text/csv", json: "application/json", ics: "text/calendar" };
+const IMPORT_TYPES: Record<string, string> = { csv: "text/csv", json: "application/json", ics: "text/calendar", ofx: "application/x-ofx", qfx: "application/x-ofx" };
 
-export const importable = (path: string) => /\.(csv|json|ics)$/i.test(path);
+export const importable = (path: string) => /\.(csv|json|ics|ofx|qfx)$/i.test(path);
 
 /**
  * A kind's `import:` against its fields: each name a map of field → column (`at` among them, for
- * when each row happened), an optional `folder`, and an optional `where` on the file's columns. A
- * `-` before a column is for number fields.
+ * when each row happened), an optional `folder`, an optional `where` on the file's columns, and an
+ * optional `id`, the column of the file's own id for each row. A `-` before a column is for number
+ * fields.
  */
 export function readImports(value: unknown, fields: Record<string, string | string[]>): { maps: ImportMap[]; errors: string[] } {
   const maps: ImportMap[] = [];
@@ -51,6 +55,12 @@ export function readImports(value: unknown, fields: Record<string, string | stri
         const folder = typeof v === "string" ? v.trim().replace(/^\/+|\/+$/g, "") : "";
         if (folder) map.folder = folder;
         else problems.push(`${at}: folder must name a folder of the vault, e.g. folder: Inbox/Bank`);
+        continue;
+      }
+      if (field === "id") {
+        const column = typeof v === "string" || typeof v === "number" ? String(v).trim() : "";
+        if (column) map.id = column;
+        else problems.push(`${at}: id must name the column of the file that holds the id of each row, e.g. id: FITID`);
         continue;
       }
       if (field === "where") {
@@ -144,13 +154,16 @@ function cellOf(raw: unknown, type: string | string[], negate: boolean, column: 
  * The rows a file's records make under a map, each on the attested line, with an id made from the
  * kind, the map (two accounts can hold the same charge on one day), what the row holds and which
  * copy of it this is in the file: the same file read again, or a later export that overlaps it,
- * gives the same ids, so it adds nothing. A record the map's `where` leaves out is counted in
- * `left`; one that can't be read is skipped, and why is told.
+ * gives the same ids, so it adds nothing. With the map's `id`, a record with a value in that
+ * column takes its id from the kind, the map and that value instead, so a later export that
+ * changed the row's other columns (a memo the bank revised) adds nothing either; `was` is then the
+ * id of what it holds, which the way gave it before it had `id`. A record the map's `where` leaves
+ * out is counted in `left`; one that can't be read is skipped, and why is told.
  */
 export function importRows(
   kind: string, map: ImportMap, fields: Record<string, string | string[]>, records: readonly unknown[], now = new Date(),
-): { rows: { id: string; row: Row }[]; skipped: string[]; left: number } {
-  const rows: { id: string; row: Row }[] = [];
+): { rows: { id: string; row: Row; was?: string }[]; skipped: string[]; left: number } {
+  const rows: { id: string; row: Row; was?: string }[] = [];
   const skipped: string[] = [];
   const copies = new Map<string, number>();
   const keep = map.where ? compileWhere(map.where, now) : () => true;
@@ -172,12 +185,14 @@ export function importRows(
     const content = stableJson(row);
     const n = copies.get(content) ?? 0;
     copies.set(content, n + 1);
-    rows.push({ id: rowId(`attest\n${kind}\n${map.name}\n${content}\n${n}`), row: { ...row, line: "attested" } });
+    const held = rowId(`attest\n${kind}\n${map.name}\n${content}\n${n}`);
+    const own = map.id === undefined ? "" : textOf(record[map.id] ?? "").trim();
+    rows.push(own ? { id: rowId(`attest\n${kind}\n${map.name}\nid\n${own}`), row: { ...row, line: "attested" }, was: held } : { id: held, row: { ...row, line: "attested" } });
   });
   return { rows, skipped, left };
 }
 
-/** The records in a file's text, by its extension: a table's rows, a JSON list, a calendar's events (their times the same text on every device). */
+/** The records in a file's text, by its extension: a table's rows, a JSON list, a calendar's events (their times the same text on every device), a bank's OFX transactions. */
 function recordsOf(path: string, text: string, now: Date): unknown[] {
   const ext = /\.([a-z]+)$/i.exec(path)?.[1].toLowerCase() ?? "";
   if (ext === "ics") return parseICS(text, now, true);
@@ -191,7 +206,7 @@ export interface Imported {
   added: number;
   /** Rows an earlier import of the same file already added. */
   there: number;
-  /** Rows imported before and then undone, which stay out. */
+  /** Rows imported before and then deleted or undone, which stay out. */
   gone: number;
   /** Rows the map's `where` left out. */
   left: number;
@@ -200,13 +215,31 @@ export interface Imported {
   entry?: string;
 }
 
+/** What the activity log calls an import of `n` rows from a file. */
+const importWhat = (n: number, file: string) => `Imported ${n} ${n === 1 ? "row" : "rows"} from ${file}`;
+
+/** The file an import's activity entry names; undefined for any other entry. */
+export function importedFile(what: string): string | undefined {
+  return /^Imported \d+ rows? from (.+)$/.exec(what)?.[1];
+}
+
 /**
  * Reads a file into a kind's rows under one of its maps: every new row in one write, kept in the
  * activity log as one entry, which one Undo takes back.
  */
-/** The ids a file's rows get under a map, as reading it would add them: a file read before gives ids the kind has. */
-export function fileRowIds(kind: { name: string; fields: Record<string, string | string[]> }, map: ImportMap, file: { path: string; text: string }, now: Date): string[] {
-  return importRows(kind.name, map, kind.fields, recordsOf(file.path, file.text, now), now).rows.map((r) => r.id);
+/**
+ * The ids a file's rows get under a map, as reading it would add them, with the id of what each
+ * holds when the map's `id` gives it another: a file read before gives ids the kind has.
+ */
+export function fileRowIds(kind: { name: string; fields: Record<string, string | string[]> }, map: ImportMap, file: { path: string; text: string }, now: Date): { id: string; was?: string }[] {
+  let records: unknown[];
+  try {
+    records = recordsOf(file.path, file.text, now);
+  } catch {
+    // A file that can't be read adds nothing; reading it in says why.
+    return [];
+  }
+  return importRows(kind.name, map, kind.fields, records, now).rows.map(({ id, was }) => (was ? { id, was } : { id }));
 }
 
 export async function runImport(
@@ -215,12 +248,13 @@ export async function runImport(
 ): Promise<Imported> {
   const { rows, skipped, left } = importRows(kind.name, map, kind.fields, recordsOf(file.path, file.text, deps.now()), deps.now());
   if (!rows.length) return { added: 0, there: 0, gone: 0, left, skipped };
-  const edits: Edit[] = rows.map(({ id, row }) => ({ op: "add", list: kind.name, row, id }));
+  // A way given its `id` after it was used: a row an earlier import added under the id of what it holds is that row, there or gone.
+  const edits: Edit[] = rows.map(({ id, row, was }) => ({ op: "add", list: kind.name, row, id, ...(was && { was }) }));
   const done = await deps.store.batch(edits);
   if ("refused" in done) throw new Error("its rows changed meanwhile");
   const changes: Change[] = done.flatMap((d) => (d.already ? [] : [{ kind: "row-added" as const, path: deps.store.dataPath, list: kind.name, row: d.row, ...(d.event && { event: d.event }) }]));
   const n = changes.length;
-  const entry = n ? await deps.log?.(`Imported ${n} ${n === 1 ? "row" : "rows"} from ${basename(file.path)}`, changes) : undefined;
+  const entry = n ? await deps.log?.(importWhat(n, basename(file.path)), changes) : undefined;
   return {
     added: n,
     there: done.filter((d) => d.already === "there").length,
@@ -234,11 +268,12 @@ export async function runImport(
 /** What an import did, as a notice says it. */
 export function importedText(r: Imported, kind: string, file: string): string {
   const rows = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`;
-  const first = r.added ? `Imported ${rows(r.added)} from ${file} into ${kind}` : `Nothing new in ${file} for ${kind}`;
+  const none = !r.added && !r.there && !r.gone && !r.left && !r.skipped.length;
+  const first = r.added ? `Imported ${rows(r.added)} from ${file} into ${kind}` : none ? `No rows in ${file} for ${kind}` : `Nothing new in ${file} for ${kind}`;
   const parts = [
     r.left ? `${first}, skipped ${r.left}` : first,
     ...(r.there ? [`${rows(r.there)} already imported`] : []),
-    ...(r.gone ? [`${rows(r.gone)} already imported, then undone, so left out`] : []),
+    ...(r.gone ? [`${rows(r.gone)} already imported, then deleted or undone, so left out`] : []),
     ...(r.skipped.length ? [`${rows(r.skipped.length)} skipped (${r.skipped[0]}${r.skipped.length > 1 ? ", …" : ""})`] : []),
   ];
   return parts.join("; ");

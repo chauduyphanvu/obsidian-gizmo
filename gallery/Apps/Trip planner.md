@@ -22,8 +22,6 @@ data:
       to_come: if(planned, amount, 0)
       status: if(planned, "planned", "spent")
     where: {mine: true}
-  cost_rows:
-    source: costs
   away:
     source: "[[Spend]]"
     compute:
@@ -60,7 +58,6 @@ tabs:
         amount: {type: number, label: Dollars, format: "$0,0.00"}
         item: text
       row:
-        amount: "{amount}"
         note: "{item}"
         category: travel
         trip: $this.city
@@ -73,7 +70,7 @@ tabs:
       alias: pack
     - view: table
       title: The trip's money
-      source: cost_rows
+      source: costs
       sort: at
       columns: [at, note, amount, status]
       labels: {at: When, note: Item, amount: Dollars, status: ""}

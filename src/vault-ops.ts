@@ -1,5 +1,7 @@
 import { noteText, withLine } from "./actions.ts";
+import { logFileParts, logFolder } from "./ledger.ts";
 import { isPolicyPath } from "./policy.ts";
+import { isSealsFile } from "./seal.ts";
 import { vaultPath } from "./store.ts";
 import { tickLine } from "./sources/tasks.ts";
 
@@ -137,4 +139,43 @@ export function vaultWrites(files: VaultFiles, yaml: (fm: Record<string, unknown
     appendFile: (given, text) => queued(given, (path) => (files.exists(path) ? files.append(path, text) : files.create(path, text))),
     writeFile: (given, text) => queued(given, (path) => (files.exists(path) ? files.write(path, text) : files.create(path, text))),
   };
+}
+
+/** The files a ledger keeps in a data note's log folder: logs (a sync's copy too), its base, checkpoints, seals and what-if branches. */
+export function isLedgerFile(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return !!logFileParts(path) || name === "base.json" || /^checkpoint-.+\.json$/.test(name) || isSealsFile(name) || name.endsWith(".branch");
+}
+
+/** What moving data left behind to the trash needs of the vault. */
+export interface LeftDataFiles {
+  /** Whether a note is there and carries Gizmo's snapshot mark now. */
+  marked(path: string): boolean;
+  /** The files and folders directly in a folder; undefined when there is no folder there. */
+  children(folder: string): { path: string; folder: boolean }[] | undefined;
+  /** Moves a file or a folder to the trash, where the person's trash setting says. */
+  trash(path: string): Promise<void>;
+}
+
+/**
+ * Moves what Gizmo left for a data note to the trash, together: the note while it carries the
+ * snapshot mark, and its log folder while it holds only the ledger's files, with the folder above it
+ * when that holds nothing else. What it moved, by path; a note or folder that holds anything Gizmo
+ * didn't make stays where it is.
+ */
+export async function trashDataLeft(files: LeftDataFiles, dataPath: string): Promise<string[]> {
+  const moved: string[] = [];
+  if (files.marked(dataPath)) {
+    await files.trash(dataPath);
+    moved.push(dataPath);
+  }
+  const log = logFolder(dataPath);
+  const inLog = files.children(log);
+  if (!inLog || !inLog.every((c) => !c.folder && isLedgerFile(c.path))) return moved;
+  const above = log.slice(0, log.lastIndexOf("/"));
+  const inAbove = files.children(above) ?? [];
+  const folder = inAbove.length === 1 && inAbove[0].path === log ? above : log;
+  await files.trash(folder);
+  moved.push(folder);
+  return moved;
 }

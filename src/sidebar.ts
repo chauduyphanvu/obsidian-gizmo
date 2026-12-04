@@ -12,6 +12,8 @@ export interface SidebarApp {
   last?: { at: number; what: string };
   /** The app's headline as its own tab last showed it, in place of its latest change. */
   headline?: string;
+  /** How many rows came since the person last looked at it here (see Since.count); absent when none. */
+  arrived?: number;
 }
 
 export interface SidebarModel {
@@ -28,8 +30,12 @@ const STATE_TEXT: Record<AppState, string> = {
   blocked: "blocked",
 };
 
-/** The sidebar from the vault's map (see buildMap), Next's asks and the headlines open apps told: apps in name order, each with the asks that name it. */
-export function sidebarModel(map: VaultMap, asks: readonly Ask[], headlines: ReadonlyMap<string, string> = new Map()): SidebarModel {
+/**
+ * The sidebar from the vault's map (see buildMap), Next's asks, the headlines open apps told and the
+ * rows that came into each since the person last looked: apps in name order, each with the asks
+ * that name it.
+ */
+export function sidebarModel(map: VaultMap, asks: readonly Ask[], headlines: ReadonlyMap<string, string> = new Map(), arrived: ReadonlyMap<string, number> = new Map()): SidebarModel {
   const waiting = new Map<string, number>();
   for (const a of asks) waiting.set(a.path, (waiting.get(a.path) ?? 0) + 1);
   return {
@@ -41,6 +47,7 @@ export function sidebarModel(map: VaultMap, asks: readonly Ask[], headlines: Rea
       asks: waiting.get(a.path) ?? 0,
       ...(a.last && { last: { at: a.last.at, what: a.last.what } }),
       ...(headlines.has(a.path) && a.state === "allowed" && { headline: headlines.get(a.path) }),
+      ...(arrived.get(a.path) && a.state === "allowed" && { arrived: arrived.get(a.path) }),
     })),
     asks: [...asks],
   };

@@ -8,13 +8,13 @@ import { toNumber, type Row } from "./data.ts";
 import type { KeysChange } from "./definitions.ts";
 import type { Explanation, Move, Part, Waterfall } from "./explain.ts";
 import { rowWords } from "./explain.ts";
-import { display } from "./format.ts";
+import { display, formatFor, labelOf } from "./format.ts";
 import type { RowOrigin } from "./ledger-store.ts";
 import { readTarget, type Knob, type Solved } from "./pull.ts";
 import type { Panel } from "./spec.ts";
 import { minuteIn, toTime, wallTime } from "./time.ts";
 import { dayName } from "./views/common.ts";
-import { plural } from "./text.ts";
+import { listed, plural } from "./text.ts";
 
 /** What the window needs of the app that shows the figure. */
 export interface ExplainSource {
@@ -24,6 +24,8 @@ export interface ExplainSource {
   now: Date;
   /** The app is shown as it was at this time. */
   past?: boolean;
+  /** When the person last looked (ms): the window opens at what moved the figure since then. */
+  from?: number;
   /** The figure as shown, with its rows; undefined when the panel has no figure to explain. */
   shown(): Promise<Explanation | undefined>;
   /** The figure as it was at a past time (ms), with its rows then; rejects when that can't be read. */
@@ -38,6 +40,8 @@ export interface ExplainSource {
   deviceName?(id: string): string | undefined;
   /** Deletes a saved row behind the figure, kept in the activity. Absent where nothing may be changed. */
   remove?(part: Part): Promise<Done>;
+  /** Whether `remove` may take out this row: not another member's row of a shared kind, which only they can change. */
+  mayRemove?(part: Part): boolean;
   /** Pull the answer: what the figure could be pulled by, what each would have to be, and keeping one. Absent where nothing may be changed. */
   pull?: {
     knobs(): Promise<Knob[]>;
@@ -56,13 +60,16 @@ export interface Done {
 /** Rows drawn before "… N more". */
 const ROW_CAP = 100;
 const DAY = 86_400_000;
+/** An agg as a word in "The sum of each of food and rent". */
+const AGG_WORDS: Partial<Record<Explanation["agg"], string>> = { avg: "average", min: "least", max: "most" };
 
 
-/** How the figure comes from its rows, in a sentence. */
-export function howWords(e: Explanation): string {
+/** How the figure comes from its rows, in a sentence, each field by the name the panel gives it. */
+export function howWords(e: Explanation, p: Pick<Panel, "labels">): string {
   if (e.direct) return e.direct;
   const n = e.parts.length;
-  const field = e.field ?? "value";
+  if (e.fields) return `The ${AGG_WORDS[e.agg] ?? e.agg} of each of ${listed(e.fields.map((f) => labelOf(p, f)))}, over ${plural(n, "row")}.`;
+  const field = e.field === undefined ? "value" : labelOf(p, e.field);
   const left = e.left ? ` ${plural(e.left, "row")} with no number in ${field} ${e.left === 1 ? "is" : "are"} left out.` : "";
   switch (e.agg) {
     case "count": return `The count of ${plural(n, "row")}.`;
@@ -91,7 +98,7 @@ function rowTime(row: Row): string {
 }
 
 /** Where a saved row came from, in a few words. */
-function originWords(src: ExplainSource, part: { id?: string; row: Row }, origins: Map<string, RowOrigin>): string {
+function originWords(part: { id?: string; row: Row }, origins: Map<string, RowOrigin>, deviceName?: (id: string) => string | undefined): string {
   const row = part.row;
   const words: string[] = [];
   if (typeof row.imported === "string" || row.line === "attested") words.push("from a file");
@@ -99,18 +106,24 @@ function originWords(src: ExplainSource, part: { id?: string; row: Row }, origin
   if (row.line === "planned") words.push("planned");
   const o = part.id === undefined ? undefined : origins.get(part.id);
   if (o) {
-    const device = src.deviceName?.(o.device.split(".")[0]);
+    const device = deviceName?.(o.device.split(".")[0]);
     words.push(`written ${timeWords(o.at)}${device ? ` on ${device}` : ""}`);
     if (o.sets) words.push(`changed ${o.sets === 1 ? "once" : `${o.sets} times`} since`);
   }
   return words.join(" · ");
 }
 
-/** The window. Each fill of it that a newer one overtook draws nothing. */
-export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> {
-  const p = src.panel;
-  const show = (v: unknown) => display(p, p.field, v, src.now);
-  const signed = (n: number) => `${n < 0 ? "−" : "+"}${show(Math.abs(n))}`;
+/**
+ * How a figure's panel shows things: a value of its field, the panel as it shows a row's other
+ * fields, and a row in a few words, where `fields` (a bar's several) are named and shown as the
+ * panel shows its figures: in its format, else with its decimals and unit.
+ */
+function looksOf(p: Panel, now: Date) {
+  const amount = (field: string | undefined, v: unknown) => {
+    const text = display(p, field, v, now);
+    return formatFor(p, field) === undefined && p.unit && toNumber(v) !== undefined ? `${text} ${p.unit}` : text;
+  };
+  const show = (v: unknown) => amount(p.field, v);
   // One format for the whole panel is for its figure: a row's other fields, and a property, show in their own.
   const own = typeof p.format !== "string" ? p : {
     ...p,
@@ -119,7 +132,59 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
       ...(p.field !== undefined && { [p.field]: p.format }),
     },
   };
-  const words = (row: Row) => rowWords(row, (f, v) => display(own, f, v, src.now, "text"), Object.keys(p.schema ?? {}), p.field);
+  const words = (row: Row, fields?: readonly string[]) => rowWords(row, (f, v) => (fields?.includes(f) ? `${labelOf(p, f)} ${amount(f, v)}` : display(own, f, v, now, "text")), Object.keys(p.schema ?? {}), p.field);
+  return { show, own, words };
+}
+
+/** What draws the rows behind a figure needs besides them: where each saved row came from, and Delete. */
+export interface PartsLook {
+  origins?: Map<string, RowOrigin>;
+  deviceName?: (id: string) => string | undefined;
+  /** What Delete on a row does, for a row the app may delete; undefined gives it none. */
+  remove?: (part: Part) => (() => Promise<unknown>) | undefined;
+}
+
+/**
+ * The rows behind a figure, under a title, the largest first for a sum: what each adds (or its own
+ * value), its time and its other fields, and where it came from. Two rows with the same day, value
+ * and words are marked: a charge imported twice, a double tap.
+ */
+export function drawParts(list: HTMLElement, p: Panel, now: Date, e: Explanation, look: PartsLook = {}): void {
+  const { show, words } = looksOf(p, now);
+  list.empty();
+  if (!e.parts.length) return;
+  list.createDiv({ cls: "gz-explain-title", text: "The rows behind it" });
+  const twins = new Map<string, number>();
+  const named = (row: Row) => words(row, e.fields);
+  const twinKey = (x: Part) => `${String(x.row.at).slice(0, 10)}|${JSON.stringify(x.value)}|${named(x.row)}`;
+  for (const x of e.parts) twins.set(twinKey(x), (twins.get(twinKey(x)) ?? 0) + 1);
+  const ordered = e.additive ? [...e.parts].sort((a, b) => Math.abs(b.adds ?? 0) - Math.abs(a.adds ?? 0)) : e.parts;
+  for (const x of ordered.slice(0, ROW_CAP)) {
+    const twin = (twins.get(twinKey(x)) ?? 0) > 1;
+    const line = list.createDiv({ cls: `gz-explain-row${twin ? " gz-explain-twin" : ""}${e.fields ? " gz-explain-each" : ""}` });
+    // With several fields, each its own figure, a row adds to each: its words say by how much.
+    if (!e.fields) line.createSpan({ cls: "gz-explain-adds", text: e.agg === "count" ? "1" : e.agg === "share" ? (x.value === true ? "✓" : "·") : show(x.value) });
+    const what = line.createSpan({ cls: "gz-explain-what" });
+    what.createSpan({ text: [rowTime(x.row), named(x.row)].filter(Boolean).join(" · ") || "a row" });
+    const origin = [twin ? "the same as another row here" : "", originWords(x, look.origins ?? new Map<string, RowOrigin>(), look.deviceName)].filter(Boolean).join(" · ");
+    if (origin) what.createDiv({ cls: "gz-explain-origin", text: origin });
+    const remove = look.remove?.(x);
+    if (remove) {
+      const b = line.createEl("button", { cls: "gz-small", text: "Delete", attr: { type: "button", "aria-label": `Delete the row ${named(x.row)}` } });
+      b.addEventListener("click", () => {
+        b.disabled = true;
+        void remove().finally(() => { b.disabled = false; });
+      });
+    }
+  }
+  if (ordered.length > ROW_CAP) list.createDiv({ cls: "gz-explain-more", text: `… ${ordered.length - ROW_CAP} more` });
+}
+
+/** The window. Each fill of it that a newer one overtook draws nothing. */
+export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> {
+  const p = src.panel;
+  const { show, own, words } = looksOf(p, src.now);
+  const signed = (n: number) => `${n < 0 ? "−" : "+"}${show(Math.abs(n))}`;
   const when = rowTime;
   el.empty();
   el.addClass("gz-explain");
@@ -144,33 +209,11 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
     return fill();
   };
 
-  const drawRows = (e: Explanation, origins: Map<string, RowOrigin>) => {
-    list.empty();
-    if (!e.parts.length) return;
-    list.createDiv({ cls: "gz-explain-title", text: "The rows behind it" });
-    // The same day, value and words twice is worth a look: a charge imported twice, a double tap.
-    const twins = new Map<string, number>();
-    const twinKey = (x: Part) => `${String(x.row.at).slice(0, 10)}|${JSON.stringify(x.value)}|${words(x.row)}`;
-    for (const x of e.parts) twins.set(twinKey(x), (twins.get(twinKey(x)) ?? 0) + 1);
-    const ordered = e.additive ? [...e.parts].sort((a, b) => Math.abs(b.adds ?? 0) - Math.abs(a.adds ?? 0)) : e.parts;
-    for (const x of ordered.slice(0, ROW_CAP)) {
-      const twin = (twins.get(twinKey(x)) ?? 0) > 1;
-      const line = list.createDiv({ cls: `gz-explain-row${twin ? " gz-explain-twin" : ""}` });
-      line.createSpan({ cls: "gz-explain-adds", text: e.agg === "count" ? "1" : e.agg === "share" ? (x.value === true ? "✓" : "·") : show(x.value) });
-      const what = line.createSpan({ cls: "gz-explain-what" });
-      what.createSpan({ text: [when(x.row), words(x.row)].filter(Boolean).join(" · ") || "a row" });
-      const origin = [twin ? "the same as another row here" : "", originWords(src, x, origins)].filter(Boolean).join(" · ");
-      if (origin) what.createDiv({ cls: "gz-explain-origin", text: origin });
-      if (src.remove && x.id !== undefined) {
-        const b = line.createEl("button", { cls: "gz-small", text: "Delete", attr: { type: "button", "aria-label": `Delete the row ${words(x.row)}` } });
-        b.addEventListener("click", () => {
-          b.disabled = true;
-          void src.remove!(x).then(tell);
-        });
-      }
-    }
-    if (ordered.length > ROW_CAP) list.createDiv({ cls: "gz-explain-more", text: `… ${ordered.length - ROW_CAP} more` });
-  };
+  const drawRows = (e: Explanation, origins: Map<string, RowOrigin>) => drawParts(list, p, src.now, e, {
+    origins,
+    deviceName: (id) => src.deviceName?.(id),
+    remove: (x) => (src.remove && x.id !== undefined && src.mayRemove?.(x) !== false ? () => src.remove!(x).then(tell) : undefined),
+  });
 
   const moveWords = (m: Move, agg: Waterfall["agg"]): string => {
     const row = [when(m.row), words(m.row)].filter(Boolean).join(" · ");
@@ -203,23 +246,29 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
     if (w.same) box.createDiv({ cls: "gz-explain-same", text: `${plural(w.same, "row")} ${w.same === 1 ? "is" : "are"} the same.` });
   };
 
+  /** The time last compared with, compared again whenever the figure is read again. */
+  let compared: number | undefined;
   const drawSinceBar = () => {
     since.empty();
     since.createDiv({ cls: "gz-explain-title", text: "What moved it since" });
     const bar = since.createDiv({ cls: "gz-explain-bar" });
     const out = since.createDiv({ cls: "gz-explain-waterfall", attr: { role: "status" } });
     const pick = (t: number) => {
+      compared = t;
       out.setText("Reading…");
       const keys = src.keysSince ? src.keysSince(t).catch(() => []) : Promise.resolve([]);
       void Promise.all([src.since(t), keys]).then(([w, k]) => drawSince(t, w, k, out), (e: Error) => out.setText(`Couldn't read that time: ${e.message}`));
     };
+    again = pick;
     const end = src.now.getTime();
+    const from = src.from;
+    if (from !== undefined) bar.createEl("button", { cls: "gz-small", text: "Since you last looked", attr: { type: "button" } }).addEventListener("click", () => pick(from));
     for (const [text, ago] of [["Yesterday", DAY], ["A week ago", 7 * DAY], ["A month ago", 30 * DAY]] as const) {
       bar.createEl("button", { cls: "gz-small", text, attr: { type: "button" } }).addEventListener("click", () => pick(end - ago));
     }
     const form = bar.createEl("form");
     const input = form.createEl("input", { type: "datetime-local", attr: { "aria-label": "A time to compare with" } });
-    input.value = minuteIn(end - DAY);
+    input.value = minuteIn(from ?? end - DAY);
     input.max = minuteIn(end);
     form.createEl("button", { cls: "gz-small", text: "Compare", attr: { type: "submit" } });
     form.addEventListener("submit", (ev) => {
@@ -227,6 +276,7 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
       const t = toTime(input.value) ?? new Date(input.value).getTime();
       if (Number.isFinite(t)) pick(Math.min(t, end));
     });
+    if (from !== undefined) pick(from);
   };
 
   const knobWords = (k: Knob): string => {
@@ -266,6 +316,7 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
     });
   };
 
+  let again: ((t: number) => void) | undefined;
   let fills = 0;
   const fill = async (): Promise<void> => {
     const run = ++fills;
@@ -282,7 +333,7 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
     }
     if (p.title) head.createDiv({ cls: "gz-title gz-eyebrow", text: p.title });
     head.createDiv({ cls: "gz-big", text: show(e.value) });
-    how.setText(howWords(e));
+    how.setText(howWords(e, p));
     if (e.direct) {
       since.empty();
       pull.empty();
@@ -290,7 +341,7 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
       return;
     }
     if (!since.hasChildNodes()) drawSinceBar();
-    else since.querySelector<HTMLElement>(".gz-explain-waterfall")?.empty();
+    else if (compared !== undefined) again?.(compared);
     const [origins, knobs] = await Promise.all([src.origins().catch(() => new Map<string, RowOrigin>()), src.pull ? src.pull.knobs().catch(() => []) : []]);
     if (run !== fills) return;
     drawRows(e, origins);

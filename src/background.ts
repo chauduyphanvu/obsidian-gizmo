@@ -38,6 +38,7 @@ import { THIS } from "./template.ts";
 import type { AlertFeed } from "./alert-keys.ts";
 import { sourceOf } from "./views/registry.ts";
 import { panelValue } from "./panel-value.ts";
+import { awayFor, type Away } from "./away.ts";
 
 /** The plugin's one timer ticks this often; an app without `refresh` is checked this often. */
 export const TICK_MS = 60_000;
@@ -125,6 +126,8 @@ export interface BackgroundEnv {
   writers?(kindPath: string): Record<string, WriterRecord>;
   /** Keeps a decision about a writer; undefined where none may be made (gizmod reads data.json, never writes it). */
   setWriter?(kindPath: string, writer: string, record: WriterRecord | undefined): void;
+  /** Changes an existing note's text in one read-and-write, as the person asked; false when the note is gone. Undefined where none is changed (gizmod). */
+  processText?(path: string, fn: (text: string) => string): Promise<boolean>;
   /** An app note renamed on another device, seen here as a delete and a create: what this device keeps elsewhere (its activity) follows. */
   renamed?(from: string, to: string): void;
   /** An app note gone for good (PENDING_MS with no create to match): what is kept for it elsewhere (data.json) can go. */
@@ -147,6 +150,8 @@ export interface BackgroundEnv {
    * they used last; this device's own when undefined.
    */
   zone?(): string | undefined;
+  /** The away days data.json keeps (see away.ts), which rhythms, asks and streaks of the apps they cover honour. */
+  away?(): Away[];
 }
 
 /**
@@ -254,13 +259,18 @@ export class Background {
     });
     this.alerts = this.watch.alerts;
     this.imports = new Imports(env, { granted: (entry) => this.granted(entry), say: (message) => this.say(message) });
-    this.shares = new Shares(env, { granted: (entry) => this.granted(entry), say: (message) => this.say(message) });
+    this.shares = new Shares(env, {
+      granted: (entry) => this.granted(entry),
+      say: (message) => this.say(message),
+      heldChanged: (entry) => void this.askQueue.check(entry),
+    });
     this.askQueue = new Asks(env, {
       apps: this.apps,
       fired: this.fired,
       granted: (entry) => this.granted(entry),
       evaluate: (appPath, ps, force) => this.evaluate(appPath, ps, force),
       captureIndex: () => this.captureIndex(),
+      shares: this.shares,
     });
     this.asks = this.askQueue.feed;
     env.data.asks = () => askRows(this.asks.list());
@@ -387,6 +397,16 @@ export class Background {
     return this.askQueue.skip(id);
   }
 
+  /** The away days changed: every app's asks are worked out again now. */
+  awayChanged(): void {
+    for (const entry of this.apps.values()) void this.askQueue.check(entry);
+  }
+
+  /** What a range of away days left out of Next, by app (see Asks.leftOut); undefined until the apps are known. */
+  async leftOut(range: Away): Promise<{ app: string; n: number }[] | undefined> {
+    return this.running ? this.askQueue.leftOut(range) : undefined;
+  }
+
   /** Answers an ask that changes a row, or dismisses one for good; what it did, as the Next window tells it. */
   settleAsk(ask: Ask, how: "answer" | "dismiss"): Promise<{ ok: boolean; error?: string; entryId?: string; what?: string }> {
     return this.askQueue.settle(ask, how);
@@ -447,7 +467,7 @@ export class Background {
     try {
       const loaded = await this.env.data.panelData(source, p, { appPath, dataPath: entry.dataPath, devices: entry.devices }, { ttlMs: entry.refreshMs, now, force });
       const rows = splitByWindow(p, loaded, now).current;
-      const { value, text, unit } = panelValue(p, rows, now);
+      const { value, text, unit } = panelValue(p, rows, now, awayFor(this.env.away?.() ?? [], appPath));
       return { value, shown: unit ? `${text} ${unit}` : text, rows, panel: p };
     } catch (e) {
       return { error: (e as Error).message };
@@ -609,7 +629,7 @@ export class Background {
     this.watch.hide(old.path);
     this.askQueue.drop(old.path);
     this.pauses.drop(old.path);
-    const twin = this.renames.went(old.path, old.fingerprint, this.env.now().getTime());
+    const twin = this.renames.went(old.path, old.fingerprint, this.env.now().getTime(), old.dataPath);
     if (twin) this.carried(old.path, twin);
     for (const cb of [...this.indexListeners]) cb();
     if (this.running) this.shortcuts.publishCommands();
@@ -636,6 +656,33 @@ export class Background {
   private carry(from: string, to: string): void {
     this.watch.move(from, to);
     this.fired.move(from, to);
+  }
+
+  /**
+   * Every data note an app or kind keeps, by path: that of each app and kind note, read or not (one
+   * whose keys have a problem still keeps its data), and that of each app note that went within
+   * the rename window, which a sync's rename may still bring back under a new name; with when the
+   * first of those waits ends.
+   */
+  dataNotes(): { paths: Set<string>; until?: number } {
+    const paths = new Set<string>();
+    for (const path of this.env.appPaths()) {
+      const store = this.env.frontmatter(path)?.store;
+      paths.add(this.apps.get(path)?.dataPath ?? dataPathOf(typeof store === "string" ? store : undefined, path, (s, from) => this.env.storePath(s, from)));
+    }
+    const waiting = this.renames.waiting(this.env.now().getTime());
+    for (const w of waiting) if (w.data !== undefined) paths.add(w.data);
+    return { paths, ...(waiting.length && { until: Math.min(...waiting.map((w) => w.until)) }) };
+  }
+
+  /** An app's data note, while it is indexed. */
+  dataPathOf(appPath: string): string | undefined {
+    return this.apps.get(appPath)?.dataPath;
+  }
+
+  /** Whether an app note went and nothing came back as its other half yet: not a rename, so far. */
+  wentAlone(appPath: string): boolean {
+    return this.renames.waiting(this.env.now().getTime()).some((w) => w.path === appPath);
   }
 
   /** Notes gone for PENDING_MS with nothing to match are gone for good; notes made long enough ago match nothing. */
@@ -685,6 +732,8 @@ export class Background {
     if (entry) {
       void this.watch.check(entry);
       void this.askQueue.check(entry);
+      // A shared kind given a choice takes in the rows that waited for it now, not at the next read.
+      if (entry.spec.kind?.share) void this.shares.run(entry, false);
     } else this.askQueue.drop(path);
     return entry;
   }

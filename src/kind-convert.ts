@@ -1,5 +1,7 @@
 import type { NoteReader } from "./expand.ts";
-import { isPlainObject } from "./keys.ts";
+import { isPlainObject, readFields } from "./keys.ts";
+import { stableJson } from "./hash.ts";
+import type { LineEdit } from "./activity.ts";
 import type { Row } from "./data.ts";
 import { ROW_FIELDS, fieldsProblem, kindProblem } from "./kind.ts";
 import type { Op } from "./ledger.ts";
@@ -155,6 +157,70 @@ export function planKind(opts: {
     || (p.source === list && !p.kind));
   if (fresh.length || still) return byHand;
   return { list, path, text, appText, changed };
+}
+
+/** A field's choices as a kind reads them, and the note's keys with that field's choices left out, to compare the rest. */
+function choicesIn(fm: Record<string, unknown>, field: string): { choices?: unknown[]; rest: string } {
+  const fields = isPlainObject(fm.fields) ? fm.fields : {};
+  const choices = readFields(fields).types[field];
+  const written = fields[field];
+  const without = isPlainObject(written) ? { ...written, type: null } : null;
+  return { choices: Array.isArray(choices) ? choices : undefined, rest: stableJson({ ...fm, fields: { ...fields, [field]: without } }) };
+}
+
+/**
+ * A kind note's text with `value` added to the choices of its field `field`, changing one line: a
+ * list on the field's own line (`area: [kitchen, garden]`, or a map's `type: [...]` there), or one
+ * line put in after the last `- ` line under it. The edit is checked by reading the note again: the
+ * field has the choices it had and the value, and nothing else changed. When that can't be done,
+ * the person adds it.
+ */
+export function withChoice(text: string, field: string, value: string | number, parse: (yaml: string) => unknown): { text: string; edit: LineEdit } | { error: string } {
+  const byHand = { error: `${field}'s choices aren't written so Gizmo can add one safely; add ${String(value)} to them yourself` };
+  const lines = text.split("\n");
+  const keys = (ls: string[]) => {
+    const end = ls.indexOf("---", 1);
+    if (ls[0] !== "---" || end < 0) return undefined;
+    try {
+      const fm = parse(ls.slice(1, end).join("\n"));
+      return isPlainObject(fm) ? fm : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const fm = keys(lines);
+  const was = fm && choicesIn(fm, field);
+  if (!was?.choices) return byHand;
+  if (was.choices.some((c) => String(c) === String(value))) return { error: `${String(value)} is one of ${field}'s choices already` };
+  const end = lines.indexOf("---", 1);
+  const start = lines.findIndex((l, i) => i < end && /^fields:\s*$/.test(l));
+  if (start < 0) return byHand;
+  const indent = (l: string) => l.length - l.trimStart().length;
+  const name = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const own = new RegExp(`^\\s+(["']?)${name}\\1:`);
+  // The fields' own lines are the ones as far in as the first under `fields:`.
+  const at = lines.findIndex((l, i) => i > start && i < end && indent(l) === indent(lines[start + 1] ?? "") && own.test(l));
+  if (at < 0 || lines.slice(start + 1, at).some((l) => /^\S/.test(l))) return byHand;
+  const under: number[] = [];
+  for (let i = at + 1; i < end && (lines[i].trim() === "" || indent(lines[i]) > indent(lines[at])); i++) under.push(i);
+  const typed = yamlInline(value);
+  // A list on one line: the field's own (`area: [a, b]`, `area: {type: [a, b]}`), or a map's `type:` under it.
+  const inline = [at, ...under.filter((i) => /^\s+type:/.test(lines[i]))].find((i) => lines[i].includes("]"));
+  const item = under.filter((i) => /^\s+- /.test(lines[i])).at(-1);
+  let edit: LineEdit;
+  if (inline !== undefined) {
+    const close = lines[inline].lastIndexOf("]");
+    const empty = /\[\s*$/.test(lines[inline].slice(0, close));
+    edit = { line: inline, from: lines[inline], to: `${lines[inline].slice(0, close).trimEnd()}${empty ? "" : ", "}${typed}${lines[inline].slice(close)}` };
+  } else if (item !== undefined) edit = { line: item + 1, to: `${/^\s+- /.exec(lines[item])![0]}${typed}` };
+  else return byHand;
+  const next = [...lines];
+  if (edit.from === undefined) next.splice(edit.line, 0, edit.to);
+  else next[edit.line] = edit.to;
+  const after = keys(next);
+  const now = after && choicesIn(after, field);
+  if (!now?.choices || now.rest !== was.rest || stableJson(now.choices) !== stableJson([...was.choices, value])) return byHand;
+  return { text: next.join("\n"), edit };
 }
 
 /**

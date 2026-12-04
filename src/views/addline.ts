@@ -11,6 +11,7 @@ import { stampParts } from "../time.ts";
 import { svg } from "./chart.ts";
 import type { PanelCtx, PanelHandle, RunResult } from "./registry.ts";
 import { formFields } from "../panel.ts";
+import { guess, isText, type Field } from "../guess.ts";
 
 /**
  * The composed layout's line to add things (rules 2 and 7): a form becomes one typed line that
@@ -26,10 +27,7 @@ const mac = (el: Element) => el.ownerDocument.body.classList.contains("mod-macos
 /** A choice with more options than this is shown as its value, not as a row of chips. */
 const MAX_CHIPS = 6;
 
-type Field = [string, string | string[]];
-
 const fieldsOf = (p: Panel): Field[] => Object.entries(formFields(p));
-const isText = (type: string | string[]) => type === "text" || type === "textarea";
 
 /** Whether a form reads as one typed line: at most five fields, none of them a text box or a tick box. */
 export function fitsOneLine(p: Panel): boolean {
@@ -265,27 +263,6 @@ function defaultOf(p: Panel, [name, type]: Field, now: Date): string | undefined
   return start === undefined || start === null ? undefined : textOf(start);
 }
 
-const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}']+/u).filter((w) => w.length >= 3);
-
-/**
- * A choice not typed, guessed from the list's rows, newest first: the choice of the latest row whose
- * text shares a word of 3 letters or more with the text typed. Only ever one of the field's choices.
- */
-function guess(rows: readonly Row[], fields: Field[], [name, type]: Field, params: Record<string, string>): Value | undefined {
-  if (!Array.isArray(type)) return undefined;
-  const texts = fields.filter(([, t]) => isText(t)).map(([n]) => n);
-  const typed = texts.flatMap((n) => (params[n] ? wordsOf(params[n]) : []));
-  if (!typed.length) return undefined;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const choice = type.find((o) => String(o) === String(rows[i][name]));
-    if (choice === undefined) continue;
-    const theirs = new Set(texts.flatMap((n) => (typeof rows[i][n] === "string" ? wordsOf(rows[i][n] as string) : [])));
-    const word = typed.find((w) => theirs.has(w));
-    if (word) return { value: String(choice), how: "guessed", from: word };
-  }
-  return undefined;
-}
-
 /** A value as the classic form saves it: numbers as numbers, a choice as typed in the list. */
 function typed(type: string | string[], v: string | undefined): unknown {
   if (type === "checkbox") return v === "true";
@@ -473,7 +450,7 @@ export function addLine(el: HTMLElement, p: Panel, ctx: PanelCtx, other?: () => 
       if (picked !== undefined) return [name, { value: picked, how: "picked" }];
       if (Object.hasOwn(r.params, name)) return [name, { value: r.params[name], how: "typed" }];
       const guessed = guess(rows, fields, field, r.params);
-      if (guessed) return [name, guessed];
+      if (guessed) return [name, { ...guessed, how: "guessed" }];
       // For a row logged for another day, a default of today means that day.
       const d = defaultOf(p, field, r.at ?? now);
       return [name, d === undefined || d === "" ? { how: "missing" } : { value: d, how: "default" }];

@@ -12,7 +12,8 @@ const NAMED = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["
  * for an element's end after each start took minutes on a megabyte of starts with no ends.
  */
 
-function decode(text: string): string {
+/** Text with its XML entities decoded: the five named ones, `&nbsp;`, and numbered ones. */
+export function decode(text: string): string {
   return text.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g, (all, dec?: string, hex?: string, name?: string) => {
     if (name) return NAMED.get(name) ?? all;
     const code = dec !== undefined ? Number(dec) : parseInt(hex!, 16);

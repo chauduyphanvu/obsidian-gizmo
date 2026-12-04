@@ -520,7 +520,7 @@ test("Vitals: Next asks for the morning's weigh-in with the line that logs one; 
   await t.bg.tick();
   await settle();
   const [weigh] = t.bg.asks.list();
-  assert.deepEqual([weigh?.text, lineOfAsk(weigh)], ["Weighed in? by 10:00", "weight"]);
+  assert.deepEqual([weigh?.text, lineOfAsk(weigh)], ["Weighed in? by 10:00", "weight "]);
   assert.ok((await t.bg.capture("weight 79.4")).ok);
   await settle();
   assert.deepEqual(asked(t), []);
@@ -599,7 +599,7 @@ test("Budget: the month lands at what is spent plus the bills still to pay; a bi
   choose(titled(root, "Recent").querySelector("tbody tr:not(.gz-ledger-group) select")!, "fun");
   await settle();
   assert.equal((await store.rows("spend")).at(-1)!.category, "fun");
-  assert.deepEqual([...titled(root, "Each week by category").querySelectorAll(".gz-legend-name")].map(text), ["Food", "Home", "Transport", "Fun", "Travel", "Other or none"]);
+  assert.deepEqual([...titled(root, "Each week by category").querySelectorAll(".gz-legend-name")].map(text), ["Food", "Home", "Transport", "Fun", "Travel", "Other"]);
   assert.equal(t.f.files.has("Apps/Budget data.md"), false, "nothing is kept in the app's own data note");
 });
 
@@ -627,11 +627,12 @@ test("Budget, on its sample rows: the bank export in Inbox/Bank comes in by itse
   await settle();
   assert.equal(card(), null, "nothing left to check");
   const [entry] = await t.activity.list(path);
-  // 10 pair; the 4 that pair with nothing each become logged and keep their import's id, and 2 of them settle a bill.
-  assert.deepEqual([entry.what, entry.changes.length], ["Accepted 14 rows from a file", 20]);
+  // 10 pair; the 4 that pair with nothing each become logged and keep their import's id, and 2 of them settle a bill and take its category.
+  assert.deepEqual([entry.what, entry.changes.length], ["Accepted 14 rows from a file; category: fun (1), home (1)", 22]);
   // Said under the card, with one Undo for all of it.
-  assert.equal(saidIn(root), "Accepted 14 rows from a file");
+  assert.equal(saidIn(root), "Accepted 14 rows from a file; category: fun (1), home (1)");
   const rows = await kindRows(t, "spend");
+  assert.deepEqual(["STREAMFLIX", "METRO WATER", "CITYPARK GARAGE"].map((note) => rows.find((r) => r.note === note && r.imported !== undefined)?.category), ["fun", "home", undefined]);
   const of = (note: string) => rows.filter((r) => r.note === note && String(r.at).startsWith("2026-11")).map((r) => [r.line ?? "logged", r.amount, typeof r.matched]);
   assert.deepEqual(of("METRO WATER"), [["planned", 38.2, "string"], ["logged", 38.2, "undefined"]]);
   // The bank's 17.99 is what counts; the bill planned at 15.49 is settled, so it doesn't count again.
@@ -1266,17 +1267,18 @@ test("Decision review: a lens on each decision note reads it back and saves how 
   assert.equal(text(el.querySelector(".gz-view-text .gz-text")), "I expected: It costs less than flying once I count the hotel night (80% sure). It went right.");
 });
 
-test("Task inbox: add a task to the inbox, see what is open and due this week, tick one in its own note", async () => {
-  const home = "# Home\n\n- [ ] Water plants 📅 2026-11-19\n- [ ] Buy stamps\n- [x] Call the bank 📅 2026-11-17\n";
+test("Task inbox: add a task to the inbox, see what is open and due this week, tick one in its own note, which counts as done this week", async () => {
+  const home = "# Home\n\n- [ ] Water plants 📅 2026-11-19\n- [ ] Buy stamps\n- [x] Call the bank 📅 2026-11-17 ✅ 2026-11-16\n- [x] Fix the tap ✅ 2026-11-12\n";
   const { root, f, writes } = openApp("Apps/Task inbox.md", { "Tasks/Home.md": { fm: {}, body: home } });
   await settle();
   assert.equal(root.querySelector(".gz-error"), null);
-  const [soon, form, open, done] = panels(root);
+  const [soon, doneThisWeek, form, open, done] = panels(root);
   const openRows = () => [...open.querySelectorAll("tbody tr")].map((tr) => [...tr.querySelectorAll("td")].slice(0, 3).map(text));
   // The undated task, the one still to be sorted, comes first.
   assert.deepEqual(openRows(), [["Buy stamps", "Home", "—"], ["Water plants 📅 2026-11-19", "Home", "2026-11-19"]]);
   assert.equal(text(soon.querySelector(".gz-big")), "1");
-  assert.deepEqual([...done.querySelectorAll("li")].map(text), ["Call the bank 📅 2026-11-17 · Home"]);
+  assert.equal(text(doneThisWeek.querySelector(".gz-big")), "1", "the tap was fixed the week before");
+  assert.deepEqual([...done.querySelectorAll("li")].map(text), ["Call the bank 📅 2026-11-17 ✅ 2026-11-16 · Home", "Fix the tap ✅ 2026-11-12 · Home"]);
 
   (form.querySelector("input") as HTMLInputElement).value = "Book the dentist";
   submit(form.querySelector("form")!);
@@ -1291,10 +1293,12 @@ test("Task inbox: add a task to the inbox, see what is open and due this week, t
   box.checked = true;
   change(box);
   await settle();
-  assert.equal(f.files.get("Tasks/Home.md")!.body, "# Home\n\n- [x] Water plants 📅 2026-11-19\n- [ ] Buy stamps\n- [x] Call the bank 📅 2026-11-17\n");
+  // Its line has a date of the Tasks plugin, so it gets today's done date, as the Tasks plugin writes one.
+  assert.equal(f.files.get("Tasks/Home.md")!.body, "# Home\n\n- [x] Water plants 📅 2026-11-19 ✅ 2026-11-18\n- [ ] Buy stamps\n- [x] Call the bank 📅 2026-11-17 ✅ 2026-11-16\n- [x] Fix the tap ✅ 2026-11-12\n");
   assert.equal(openRows().length, 2);
   assert.equal(text(soon.querySelector(".gz-big")), "0");
-  assert.deepEqual([...done.querySelectorAll("li:not(.gz-ledger-group)")].map(text), ["Water plants 📅 2026-11-19 · Home", "Call the bank 📅 2026-11-17 · Home"]);
+  assert.equal(text(doneThisWeek.querySelector(".gz-big")), "2");
+  assert.deepEqual([...done.querySelectorAll("li:not(.gz-ledger-group)")].map(text), ["Water plants 📅 2026-11-19 ✅ 2026-11-18 · Home", "Call the bank 📅 2026-11-17 ✅ 2026-11-16 · Home", "Fix the tap ✅ 2026-11-12 · Home"]);
 });
 
 const WEATHER = {

@@ -305,3 +305,154 @@ test("view: reconcile shows a kind's card in an app that reads the kind, asks to
   const wrong = (await import("../src/spec.ts")).readSpec({ app: "x", view: "reconcile", source: "spend" }, { notes: t.env.notes, path: "Apps/X.md" })!;
   assert.deepEqual(wrong.errors, ['reconcile checks the rows a kind read from a file; give it a source that links to a kind, e.g. source: "[[Spend]]"']);
 });
+
+const CHOICE_FIELDS = { amount: "number", category: ["food", "home", "fun"], memo: "text" };
+const CHOICE_SPEND = { kind: "spend", fields: CHOICE_FIELDS, match: [{ amount: "exact", at: "2d" }, { memo: "contains", amount: "20%", at: "3d" }] };
+
+/**
+ * Logged rows with a category, a bill planned, and four rows from a bank file that pair with
+ * nothing logged: STREAMFLIX, like a row logged in October; CITYPARK GARAGE, like none; CORNER
+ * CAFE, which the file gave a category; and FASTNET INTERNET, which settles its bill.
+ */
+async function guessing() {
+  const t = fakeEnv({ [KIND]: { fm: CHOICE_SPEND } });
+  await t.data.ledger!.write(KIND_DATA, [
+    { op: "add", l: "spend", row: "s0", v: { amount: 15.49, category: "fun", memo: "STREAMFLIX", at: "2026-10-12T07:00" } },
+    { op: "add", l: "spend", row: "s1", v: { amount: 12, category: "food", memo: "lunch at the corner cafe", at: "2026-11-02T12:30" } },
+    { op: "add", l: "spend", row: "p1", v: { amount: 65, category: "home", memo: "FASTNET INTERNET", at: "2026-11-18T09:00", line: "planned" } },
+    { op: "add", l: "spend", row: "f1", v: { amount: 65, memo: "FASTNET INTERNET", at: "2026-11-18", line: "attested" } },
+    { op: "add", l: "spend", row: "f2", v: { amount: 17.99, memo: "STREAMFLIX", at: "2026-11-12", line: "attested" } },
+    { op: "add", l: "spend", row: "f3", v: { amount: 18, memo: "CITYPARK GARAGE", at: "2026-11-13", line: "attested" } },
+    { op: "add", l: "spend", row: "f4", v: { amount: 4.5, category: "home", memo: "CORNER CAFE", at: "2026-11-14", line: "attested" } },
+  ]);
+  const open = (path: string) => {
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const c = new AppController(root, path, t.env);
+    started.push(c);
+    c.load();
+    return root;
+  };
+  const rows = () => t.env.store!(KIND_DATA, KIND).rows("spend");
+  const byId = async (id: string) => (await rows()).find((r) => rowIdOf(r) === id)!;
+  return { ...t, open, rows, byId };
+}
+
+/** The option a select shows: the one marked selected, else its first. */
+const shownOption = (select: Element) => text([...select.querySelectorAll("option")].find((o) => o.hasAttribute("selected")) ?? select.querySelector("option"));
+/** Each row of a card, by what it says, with its chips as they read: the choice shown, then where it came from. */
+const chipsOf = (root: Element) => [...card(root)!.querySelectorAll("li")].map((li) => [
+  text(li.querySelector(".gz-reconcile-row")),
+  [...li.querySelectorAll(".gz-reconcile-choice")].map((c) => `${shownOption(c.querySelector("select")!)}${text(c.querySelector(".gz-muted"))}`),
+]);
+/** Picks an option of a select by its text, as a person would; linkedom reads a select's value from its selected option. */
+const choose = (select: Element, label: string) => {
+  for (const o of select.querySelectorAll("option")) o.toggleAttribute("selected", o.textContent === label);
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+};
+const chipOf = (root: Element, row: string) => [...card(root)!.querySelectorAll("li")].find((li) => text(li.querySelector(".gz-reconcile-row")).includes(row))!.querySelector(".gz-reconcile-choice select")!;
+
+test("a row only in the file shows the choices it would be accepted with: its planned row's, else one guessed from the newest logged row that shares a word; a choice of its own stays, and with no guess it has none", async () => {
+  const t = await guessing();
+  const r = reconcileOf(await t.rows(), readMatch(CHOICE_SPEND.match, CHOICE_FIELDS).rule, CHOICE_FIELDS)!;
+  assert.deepEqual(r.open.map((o) => [rowIdOf(o.row), o.set]), [
+    ["f2", { category: { value: "fun", how: "guessed", from: "STREAMFLIX" } }],
+    ["f3", undefined],
+    ["f4", undefined],
+    ["f1", { category: { value: "home", how: "planned" } }],
+  ]);
+  assert.equal(reconcileOf(await t.rows(), readMatch(CHOICE_SPEND.match, CHOICE_FIELDS).rule)!.open.some((o) => o.set), false, "no fields given, no choices");
+  const expected = [
+    ["Nov 12 · 17.99 · STREAMFLIX", ["fun · guessed from “STREAMFLIX”"]],
+    ["Nov 13 · 18 · CITYPARK GARAGE", []],
+    ["Nov 14 · 4.50 · home · CORNER CAFE", []],
+    ["Nov 18 · 65 · FASTNET INTERNET", ["home · as planned"]],
+  ];
+  const kind = t.open(KIND);
+  t.f.files.set("Apps/C.md", { fm: { app: "c", view: "reconcile", source: "[[Spend]]" } });
+  const app = t.open("Apps/C.md");
+  await settle();
+  assert.deepEqual(chipsOf(kind), expected);
+  assert.deepEqual(chipsOf(app), expected, "view: reconcile shows the same");
+  const select = chipOf(kind, "STREAMFLIX");
+  assert.deepEqual([...select.querySelectorAll("option")].map(text), ["None", "food", "home", "fun"]);
+  assert.equal(select.getAttribute("aria-label"), "category");
+});
+
+test("Accept saves the choices a row shows in the same change as the row, and the planned row it settles; the entry names them, and Undo takes it all back", async () => {
+  const t = await guessing();
+  const kind = t.open(KIND);
+  await settle();
+  const li = () => [...card(kind)!.querySelectorAll("li")].find((x) => text(x).includes("FASTNET"))!;
+  click(buttonIn(li(), "Accept"));
+  await settle();
+  const f1 = await t.byId("f1");
+  assert.deepEqual([f1.line, f1.imported, f1.category, (await t.byId("p1")).matched], [undefined, "f1", "home", "f1"]);
+  const [entry] = await t.activity.list(KIND);
+  assert.deepEqual([entry.what, entry.changes.length], ["Accepted a row from a file; category: home", 4]);
+  await undoEntry(entry, t.undoIO);
+  const undone = await t.byId("f1");
+  assert.deepEqual([undone.line, undone.imported, undone.category, (await t.byId("p1")).matched], ["attested", undefined, undefined, undefined]);
+});
+
+test("a chip changed, or set to None, is what Accept saves; the change stays while the card is drawn again, and Enter and Shift+Enter take it", async () => {
+  const t = await guessing();
+  const kind = t.open(KIND);
+  await settle();
+  choose(chipOf(kind, "STREAMFLIX"), "food");
+  assert.deepEqual(chipsOf(kind)[0], ["Nov 12 · 17.99 · STREAMFLIX", ["food"]], "the person's own choice says where it came from no more");
+  choose(chipOf(kind, "FASTNET"), "None");
+  // Enter on CITYPARK GARAGE accepts it, and the card is drawn again.
+  const rowsOf = () => [...card(kind)!.querySelectorAll("li")] as HTMLElement[];
+  assert.equal(key(rowsOf()[1], "Enter"), true);
+  await settle();
+  assert.deepEqual(chipsOf(kind), [
+    ["Nov 12 · 17.99 · STREAMFLIX", ["food"]],
+    ["Nov 14 · 4.50 · home · CORNER CAFE", []],
+    ["Nov 18 · 65 · FASTNET INTERNET", ["None"]],
+  ]);
+  assert.equal((await t.byId("f3")).category, undefined, "no guess, no category");
+  assert.equal(key(rowsOf()[0], "Enter", { shift: true }), true);
+  await settle();
+  assert.ok(!card(kind));
+  assert.deepEqual(await Promise.all(["f2", "f4", "f1"].map(async (id) => (await t.byId(id)).category)), ["food", "home", undefined]);
+  assert.deepEqual((await t.activity.list(KIND)).map((e) => e.what), ["Accepted 3 rows from a file; category: food (1)", "Accepted a row from a file"]);
+});
+
+test("a chip changed stays while its row waits: in the kind's tab made again, as Back to now makes it, and in an app's view: reconcile drawn again", async () => {
+  const t = await guessing();
+  const kind = t.open(KIND);
+  await settle();
+  choose(chipOf(kind, "STREAMFLIX"), "food");
+  const again = t.open(KIND);
+  await settle();
+  assert.deepEqual(chipsOf(again)[0], ["Nov 12 · 17.99 · STREAMFLIX", ["food"]]);
+  t.f.files.set("Apps/C.md", { fm: { app: "c", view: "reconcile", source: "[[Spend]]" } });
+  const app = t.open("Apps/C.md");
+  await settle();
+  choose(chipOf(app, "FASTNET"), "fun");
+  click(buttonIn([...card(app)!.querySelectorAll("li")].find((li) => text(li).includes("CITYPARK"))!, "Accept"));
+  await settle();
+  assert.deepEqual(chipsOf(app).map(([, chips]) => chips), [["food"], [], ["fun"]]);
+});
+
+test("Accept all saves every row's choices in one change, which one Undo takes back", async () => {
+  const t = await guessing();
+  const kind = t.open(KIND);
+  await settle();
+  click(buttonIn(card(kind)!, "Accept all"));
+  await settle();
+  assert.ok(!card(kind));
+  assert.deepEqual(await Promise.all(["f2", "f3", "f4", "f1"].map(async (id) => (await t.byId(id)).category)), ["fun", undefined, "home", "home"]);
+  const entries = await t.activity.list(KIND);
+  assert.equal(entries.length, 1);
+  // Each row's line and import id, a category for STREAMFLIX and FASTNET, and FASTNET's bill settled.
+  assert.deepEqual([entries[0].what, entries[0].changes.length], ["Accepted 4 rows from a file; category: fun (1), home (1)", 11]);
+  await undoEntry(entries[0], t.undoIO);
+  await settle();
+  assert.deepEqual((await t.rows()).map((r) => [rowIdOf(r), r.line ?? "logged", r.category]), [
+    ["s0", "logged", "fun"], ["s1", "logged", "food"], ["p1", "planned", "home"],
+    ["f1", "attested", undefined], ["f2", "attested", undefined], ["f3", "attested", undefined], ["f4", "attested", "home"],
+  ]);
+  assert.deepEqual(chipsOf(kind).map(([, chips]) => chips), [["fun · guessed from “STREAMFLIX”"], [], [], ["home · as planned"]]);
+});

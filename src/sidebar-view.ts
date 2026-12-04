@@ -1,10 +1,16 @@
-import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
+import { FileView, ItemView, Notice, type WorkspaceLeaf } from "obsidian";
 import { when } from "./activity-view.ts";
 import { AsksCard } from "./app-asks.ts";
 import { openCapture, openCaptureWith, undoNotice } from "./capture-command.ts";
-import { buildMap } from "./map.ts";
+import { buildMap, type VaultMap } from "./map.ts";
 import type GizmoPlugin from "./main.ts";
 import { sidebarModel, type SidebarModel } from "./sidebar.ts";
+import { appData } from "./since.ts";
+import { folderDep } from "./deps.ts";
+import { logFolder } from "./ledger.ts";
+import { awayRanges, awayText, currentAway, endLabel } from "./away.ts";
+import { endAwayNow } from "./away-command.ts";
+import { VIEW_TYPE } from "./view.ts";
 
 export const HOME_VIEW = "gizmo-home";
 
@@ -20,6 +26,9 @@ export class HomeView extends ItemView {
   /** Something changed while the sidebar was out of sight: drawn when it shows again. */
   private stale = false;
   private card: AsksCard | undefined;
+  /** Stops hearing of new rows in the logs the apps' counts were read from. */
+  private unlisten: (() => void) | undefined;
+  private closed = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: GizmoPlugin) {
     super(leaf);
@@ -35,6 +44,7 @@ export class HomeView extends ItemView {
     this.register(this.plugin.onGrantsChange(later));
     this.register(this.plugin.activity.onChange(later));
     this.register(this.plugin.onHeadline(later));
+    this.register(this.plugin.since.marks.onChange(later));
     const bg = this.plugin.background;
     if (bg) {
       this.register(bg.onIndexChange(later));
@@ -45,8 +55,10 @@ export class HomeView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.closed = true;
     window.clearTimeout(this.timer);
     this.card?.stop();
+    this.unlisten?.();
   }
 
   private shown(): boolean {
@@ -67,7 +79,31 @@ export class HomeView extends ItemView {
     const plugin = this.plugin;
     const activity = await plugin.activity.list();
     const map = buildMap(plugin.background?.list() ?? [], plugin.store.grants, plugin.lenses.lenses(), activity);
-    return sidebarModel(map, plugin.background?.asks.list() ?? [], plugin.headlines);
+    return sidebarModel(map, plugin.background?.asks.list() ?? [], plugin.headlines, await this.arrived(map));
+  }
+
+  /**
+   * How many rows came into each allowed app since the person last looked at it here (see
+   * Since.count), but one open in a tab, where what comes is in view. A new line in a log of any of
+   * their data notes draws the sidebar again.
+   */
+  private async arrived(map: VaultMap): Promise<Map<string, number>> {
+    const plugin = this.plugin;
+    const out = new Map<string, number>();
+    const deps = new Set<string>();
+    const open = new Set(this.app.workspace.getLeavesOfType(VIEW_TYPE).flatMap((l) => (l.view instanceof FileView && l.view.file ? [l.view.file.path] : [])));
+    await Promise.all(map.apps.filter((a) => a.state === "allowed" && !open.has(a.path)).map(async (a) => {
+      const spec = plugin.background?.spec(a.path);
+      if (!spec) return;
+      const data = appData(spec, a.dataPath);
+      for (const d of data) deps.add(folderDep(logFolder(d.dataPath)));
+      const n = await plugin.since.count(a.path, data).catch(() => 0);
+      if (n) out.set(a.path, n);
+    }));
+    this.unlisten?.();
+    // Closed while the counts were read: nothing would stop what is subscribed now.
+    if (!this.closed) this.unlisten = plugin.dataLayer.subscribe(deps, () => this.schedule());
+    return out;
   }
 
   private async draw(): Promise<void> {
@@ -82,6 +118,13 @@ export class HomeView extends ItemView {
     const box = el.createDiv({ cls: "gizmo gz-home" });
     const find = box.createEl("button", { cls: "gz-home-find", text: "Do or find…", attr: { type: "button" } });
     find.addEventListener("click", () => openCapture(plugin));
+    const now = new Date();
+    const away = currentAway(awayRanges(plugin.store.away), now.getTime());
+    if (away) {
+      const line = box.createDiv({ cls: "gz-home-away" });
+      line.createSpan({ text: awayText(away, now) });
+      line.createEl("button", { cls: "gz-small", text: endLabel(away, now), attr: { type: "button" } }).addEventListener("click", () => void endAwayNow(plugin));
+    }
 
     const needs = box.createDiv({ cls: "gz-home-section" });
     needs.createDiv({ cls: "gz-home-heading", text: model.asks.length ? `Needs you · ${model.asks.length}` : "Needs you" });
@@ -109,13 +152,13 @@ export class HomeView extends ItemView {
     const apps = box.createDiv({ cls: "gz-home-section" });
     apps.createDiv({ cls: "gz-home-heading", text: `Apps · ${model.apps.length}` });
     const ul = apps.createEl("ul", { cls: "gz-home-apps" });
-    const now = new Date();
     for (const a of model.apps) {
       const li = ul.createEl("li", { cls: `gz-home-app is-${a.state}` });
       const link = li.createEl("button", { cls: "gz-home-open", attr: { type: "button", title: `Open ${a.name}` } });
       link.createSpan({ cls: `gz-status ${a.state === "allowed" ? "is-ok" : a.state === "blocked" ? "is-bad" : "is-off"}`, attr: { "aria-hidden": "true" } });
       link.createSpan({ cls: "gz-home-name", text: a.name });
       if (a.asks) link.createSpan({ cls: "gz-home-count", text: String(a.asks), attr: { "aria-label": `${a.asks} waiting` } });
+      if (a.arrived) link.createSpan({ cls: "gz-home-arrived", text: `${a.arrived} new`, attr: { "aria-label": `${a.arrived} new since you last looked` } });
       if (a.stateText) link.createSpan({ cls: "gz-home-state gz-muted", text: a.stateText });
       link.addEventListener("click", () => void this.app.workspace.openLinkText(a.path, "", false));
       if (a.headline) li.createDiv({ cls: "gz-home-last gz-home-headline", text: a.headline });

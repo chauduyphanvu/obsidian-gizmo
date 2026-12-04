@@ -61,26 +61,45 @@ function valueOf(v: unknown, field: string, type: string | string[]): { value: u
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? { value: String(v).slice(0, MAX_TEXT) } : { error: `${field} isn't text` };
 }
 
+/** A choice a remote row holds in a field that this vault's kind lacks. */
+export interface Lack {
+  field: string;
+  value: string | number;
+}
+
+/** A value another vault's copy of a kind may have as a choice: a number, or a short plain line of text. */
+const choiceLike = (v: unknown): v is string | number =>
+  (typeof v === "number" && Number.isFinite(v)) || (typeof v === "string" && v !== "" && v.length <= MAX_NAME && plainName(v) === v);
+
 /**
  * A remote row as this kind keeps it: `at` (a date, a stamp or an ISO time, kept as a stamp) and the
  * kind's own fields, each as its type keeps it; anything else (Gizmo's own fields, fields this kind
  * doesn't have) left out. Why not, when it can't be kept: no time, a time too far ahead, or a value
- * that doesn't fit its field (a choice the kind doesn't have, text for a number).
+ * that doesn't fit its field (a choice the kind doesn't have, text for a number). When the only
+ * values that don't fit are choices the kind doesn't have, `lacks` says which: another vault's copy
+ * of the kind may have them.
  */
-export function remoteRow(r: Record<string, unknown>, fields: Record<string, string | string[]>, now: Date): { row: Row } | { error: string } {
+export function remoteRow(r: Record<string, unknown>, fields: Record<string, string | string[]>, now: Date): { row: Row } | { error: string; lacks?: Lack[] } {
   const at = typeof r.at === "string" && r.at.length <= 40 ? stampFrom(r.at) : undefined;
   const t = at === undefined ? undefined : toTime(at);
   if (t === undefined) return { error: "it has no time" };
   if (t > now.getTime() + AHEAD_MS) return { error: "its time is more than a day ahead" };
   const row: Row = { at };
+  const lacks: Lack[] = [];
+  let lacking = "";
   for (const [field, type] of Object.entries(fields)) {
     const v = r[field];
     if (v === undefined || v === null || v === "") continue;
     const read = valueOf(v, field, type);
-    if ("error" in read) return read;
+    if ("error" in read) {
+      if (!Array.isArray(type) || !choiceLike(v)) return read;
+      lacks.push({ field, value: v });
+      lacking ||= read.error;
+      continue;
+    }
     row[field] = read.value;
   }
-  return { row };
+  return lacks.length ? { error: lacking, lacks } : { row };
 }
 
 /** What taking messages into a kind did: rows added, changed, taken back and put back, and messages left out with why. */
@@ -115,12 +134,16 @@ export interface Ingested {
  * of a writer accepted since it arrived (on another device, say) that still waits is counted now.
  * Each row that comes to count as logged settles the planned row it matches under the kind's
  * `match`, in the same write.
+ *
+ * An add whose row fits but for a choice the kind lacks is held, not refused, when `hold` takes it:
+ * its version isn't kept, so the same message is taken in when it is given again, once the kind
+ * has the choice.
  */
 export async function ingest(
   store: DataStore, kind: { name: string; fields: Record<string, string | string[]>; match?: MatchRule }, messages: readonly Opened[],
   o: {
     self: string; writers: (writer: string) => WriterState | undefined; now: Date; may?: (writer: string) => boolean;
-    name?: (writer: string) => string | undefined; versions?: Record<string, number>;
+    name?: (writer: string) => string | undefined; versions?: Record<string, number>; hold?: (m: Opened, lacks: Lack[]) => boolean;
   },
 ): Promise<Ingested> {
   const rows = await store.rows(kind.name);
@@ -181,7 +204,7 @@ export async function ingest(
         if (back ? kept === undefined || kept >= 0 || v <= -kept : v <= (kept ?? 0)) continue;
         const read = remoteRow(m.payload.r, kind.fields, o.now);
         if ("error" in read) {
-          refuse(m, read.error);
+          if (!read.lacks || !o.hold?.(m, read.lacks)) refuse(m, read.error);
           continue;
         }
         if (pending) {
@@ -204,7 +227,7 @@ export async function ingest(
       }
       const read = remoteRow(m.payload.r, kind.fields, o.now);
       if ("error" in read) {
-        refuse(m, read.error);
+        if (!read.lacks || !o.hold?.(m, read.lacks)) refuse(m, read.error);
         continue;
       }
       if (o.may && !o.may(m.writer)) continue;

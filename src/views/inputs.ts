@@ -1,6 +1,6 @@
 import { textOf } from "../text.ts";
 import { handler } from "../handler.ts";
-import { type Row } from "../data.ts";
+import { namesInTemplate, type Row } from "../data.ts";
 import { stampParts } from "../time.ts";
 import type { Panel } from "../spec.ts";
 import { THIS } from "../template.ts";
@@ -9,7 +9,8 @@ import { busy, fieldControl, heading, needsAction, redraw, stillInPast } from ".
 import { ACTION_KEYS, checkFields, isPlainObject, startOf } from "../keys.ts";
 import { addLine, fitsOneLine, underFields, verbButton } from "./addline.ts";
 import type { PanelCtx, PanelHandle, ViewDef } from "./registry.ts";
-import { checklistList } from "../panel.ts";
+import { checklistList, formFields, keptFields } from "../panel.ts";
+import { formulaReads, rowFormula } from "../formula.ts";
 
 /** Whether a panel sits in the composed layout's line to add things; asked at each draw. */
 const inLine = (ctx: PanelCtx) => ctx.place?.()?.slot === "compose";
@@ -104,6 +105,7 @@ export const form: ViewDef = {
     const others = ACTION_KEYS.filter((k) => k !== "save" && p[k] !== undefined);
     return [...errors, ...others.map((k) => `"${k}" doesn't apply with save: this, which saves each field as it changes`)];
   },
+  warn: (p) => unusedFields(p).map((f) => `the form asks for "${f}" and never saves or uses it`),
   examples: [
     { panel: { view: "form", fields: { weight: "number", note: "text", mood: ["good", "ok"] }, save: "weights" } },
     { panel: { view: "form", fields: { weight: "kilos" }, save: "weights" }, errors: ['field "weight" type must be one of text, number, date, time, checkbox, textarea, a unit (kg, USD…) or a list of choices'] },
@@ -115,6 +117,7 @@ export const form: ViewDef = {
     { panel: { view: "form", fields: { mood: { type: ["low", "ok", "good"], label: "How I feel", default: "ok" }, slept: { type: "number", label: "Hours slept" } }, save: "moods" } },
     { panel: { view: "form", fields: { mood: { type: ["low", "ok"], default: "great" } }, save: "moods" }, errors: ['field "mood" default must be one of its choices: low, ok'] },
     { panel: { view: "form", fields: ["mood", "slept"], save: "moods" }, errors: ["fields as a list names fields of the block the form saves to; save to a block with fields, or give each field a type"] },
+    { panel: { view: "form", fields: { item: "text", yen: "number" }, save: "spend", row: { note: "{item}" } }, errors: ['the form asks for "yen" and never saves or uses it'] },
   ],
   mount: (el, p, ctx, key) => {
     stillInPast(el, ctx);
@@ -123,6 +126,31 @@ export const form: ViewDef = {
       : placed(el, ctx, (composed) => (composed ? lineOrFields(el, p, ctx, key) : fieldsForm(el, p, ctx)));
   },
 };
+
+/**
+ * The fields a form with `row` neither saves nor reads: not kept beside `row` (see keptFields), and
+ * not read by a `row` value or the text its run fills (line, notify, open, name, then's fill). A new
+ * note without `name` is named by the row's name or title. A template's body may read any field,
+ * so a form with one has none.
+ */
+function unusedFields(p: Panel): string[] {
+  if (!p.row || p.template !== undefined) return [];
+  const read = new Set([...keptFields(p), ...(p.target?.kind === "folder" && p.name === undefined ? ["name", "title"] : [])]);
+  const texts = [p.line, p.notify, p.open, p.name, ...Object.values(p.then?.fill ?? {})];
+  for (const value of Object.values(p.row)) {
+    if (typeof value !== "string") continue;
+    const formula = rowFormula(value);
+    if (formula === undefined) {
+      texts.push(value);
+      continue;
+    }
+    const reads = formulaReads(formula);
+    if (!reads || reads.fields === "*") return [];
+    for (const f of reads.fields) read.add(f);
+  }
+  for (const text of texts) for (const f of text === undefined ? [] : namesInTemplate(text)) read.add(f);
+  return Object.keys(formFields(p)).filter((f) => !read.has(f));
+}
 
 /**
  * A form in the line to add things: one typed line when it reads as one, else its fields. Where

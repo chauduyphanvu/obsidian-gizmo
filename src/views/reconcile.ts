@@ -24,7 +24,7 @@ export const reconcile: ViewDef = {
       heading(el, p);
       if (!host) el.createDiv({ cls: "gz-empty", text: "Rows from a file are checked in the app as it is now." });
       else if (!host.card) el.createDiv({ cls: "gz-empty", text: host.waiting ?? p.empty ?? "Nothing read from a file waits to be checked." });
-      else renderReconcile(el, host.card, host.fields, host);
+      else renderReconcile(el, host.card, host.fields, host, host, host.keptIn);
     };
     const draw = async () => {
       const n = ++drawn;

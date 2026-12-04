@@ -176,6 +176,39 @@ export function buildMap(apps: AppSummary[], grants: Record<string, string[]>, l
   return { apps: mapped, embeds, lenses: mappedLenses };
 }
 
+/** What Gizmo left in the vault for one data note: the note with its snapshot mark, its log folder, or both. */
+export interface DataLeft {
+  dataPath: string;
+  note: boolean;
+  log: boolean;
+}
+
+/**
+ * The data notes that carry Gizmo's snapshot mark (`marked`), and the data notes whose log folders
+ * hold logs (`logged`), that no app, kind or `store:` points at any more (`kept`). A data note named
+ * for a note that is still there, `<Note> data.md` beside `<Note>.md`, is never one: a gizmo block
+ * or a lens in that note may keep it.
+ */
+export function dataLeftBehind(marked: Iterable<string>, logged: Iterable<string>, kept: ReadonlySet<string>, isNote: (path: string) => boolean): DataLeft[] {
+  const notes = new Set(marked);
+  const logs = new Set(logged);
+  return [...new Set([...notes, ...logs])]
+    .filter((path) => !kept.has(path) && !(/ data\.md$/i.test(path) && isNote(path.replace(/ data\.md$/i, ".md"))))
+    .sort()
+    .map((dataPath) => ({ dataPath, note: notes.has(dataPath), log: logs.has(dataPath) }));
+}
+
+/**
+ * Data left behind less the copies a sync made of a kept data note, as `copiesOf` tells them for
+ * each (Ledger.copiesOf): the app's own card offers to import and trash those.
+ */
+export async function withoutSyncCopies(left: DataLeft[], kept: Iterable<string>, copiesOf: (dataPath: string, paths: readonly string[]) => Promise<{ path: string }[]>): Promise<DataLeft[]> {
+  const paths = left.map((d) => d.dataPath);
+  const copies = new Set<string>();
+  for (const dataPath of kept) for (const c of await copiesOf(dataPath, paths)) copies.add(c.path);
+  return left.filter((d) => !copies.has(d.dataPath));
+}
+
 /** Why an app may change a note, or nothing when its keys never write it. */
 function writeReason(a: AppSummary, path: string, inScope: (scope: string, path: string) => boolean): string | undefined {
   if (a.dataPath === path) return "keeps its data here";

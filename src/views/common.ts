@@ -329,6 +329,8 @@ interface Picker {
   record: boolean;
   /** Whether the element takes the focus and is named for screen readers, or only the pointer picks with it. */
   keyboard: boolean;
+  /** Picks the row, or takes the pick back when it is the one picked. */
+  toggle(): void;
 }
 
 /** A panel that keeps the row picked in it when it has no `select` to keep that in. */
@@ -355,13 +357,18 @@ function pickedIn(p: Panel, ctx: PanelCtx, root: Element | undefined): Row | und
   return p.select !== undefined ? ctx.selected(p.select) : root ? OWN.get(root)?.pick : undefined;
 }
 
-/** The selectable element in a panel that shows `want`, as each compares as it was made selectable: a board's cards are rows of their own, not its groups. */
+/**
+ * The selectable element in a panel that shows `want`, as each compares as it was made selectable: a
+ * board's cards are rows of their own, not its groups. Of a mark only the pointer picks with and the
+ * item that picks its row from the keyboard (a pie's slice and its legend entry), the item.
+ */
 function shownIn(root: Element, want: Row | undefined): Element | undefined {
   if (!want) return undefined;
-  return [...root.querySelectorAll(".gz-selectable")].find((item) => {
+  const shown = [...root.querySelectorAll(".gz-selectable")].filter((item) => {
     const pick = PICKS.get(item);
     return pick && sameRow(pick.p, want, pick.row);
   });
+  return shown.find((item) => PICKS.get(item)!.keyboard) ?? shown[0];
 }
 
 /** A panel's `detail` sentence filled in for a row, its values shown as the panel shows them. */
@@ -513,10 +520,11 @@ function markAll(el: Element): void {
 /**
  * Whether a panel's rows can be picked: it names a selection, or shows a detail of the picked row.
  * In an app with a side sheet (`ctx.open`), a `record` (a table row, list item, card or timeline
- * mark) can always be picked, to open it there.
+ * mark) can always be picked, to open it there, and so can a group of a grouped panel (a bar, a day,
+ * a slice), to show the rows behind it there.
  */
 export function picks(p: Panel, ctx?: PanelCtx, record = false): boolean {
-  return p.select !== undefined || p.detail !== undefined || (record && ctx?.open !== undefined);
+  return p.select !== undefined || p.detail !== undefined || (ctx?.open !== undefined && (record || p.group !== undefined));
 }
 
 /**
@@ -524,9 +532,9 @@ export function picks(p: Panel, ctx?: PanelCtx, record = false): boolean {
  * `select`, and for its `detail`: a button for the mouse and keyboard (Enter or Space), marked
  * `gz-selected` while its row is the one picked. Picking it again clears the pick. Every element
  * of the panel is marked again in place, so the panel isn't redrawn; its detail area is drawn
- * again. Does nothing when the panel has neither `select` nor `detail`, unless `el` is a `record`
- * in an app with a side sheet. There, a pick opens the sheet (with `label` as the element's name)
- * instead of drawing the detail, and picking it again closes it.
+ * again. Does nothing when the panel has neither `select` nor `detail`, unless `el` is a `record`,
+ * or a group of a grouped panel, in an app with a side sheet. There, a pick opens the sheet (with
+ * `label` as the element's name) instead of drawing the detail, and picking it again closes it.
  * Inside a roving group (see `roving`) the element is one of the items its one Tab stop moves
  * between. With `keyboard` false only the pointer picks with it, for a mark whose pick another
  * element offers the keyboard and screen readers (a pie's slice, beside its legend entry).
@@ -537,7 +545,23 @@ export function selectable(el: Element, p: Panel, ctx: PanelCtx, row: Row, label
   if (!picks(p, ctx, record)) return () => {};
   const name = p.select;
   const root = ownerOf(el);
-  const pick: Picker = { p, ctx, row, root, label, record, keyboard };
+  const pick: Picker = {
+    p, ctx, row, root, label, record, keyboard,
+    toggle() {
+      const next = sameRow(p, pickedIn(p, ctx, root), pick.row) ? undefined : pick.row;
+      if (name !== undefined) ctx.select(name, next);
+      else if (root) OWN.get(root)!.pick = next;
+      markAll(el);
+      if (!ctx.open) {
+        if (root) drawDetail(root);
+        return;
+      }
+      // A mark only the pointer picks with opens as the item that picks its row from the keyboard,
+      // which the sheet's keys step on from and the focus comes back to.
+      const at = (!keyboard && root && shownIn(root, pick.row)) || el;
+      ctx.open(next && sheetPick(at, PICKS.get(at)!));
+    },
+  };
   PICKS.set(el, pick);
   el.classList.add("gz-selectable");
   if (keyboard) {
@@ -546,20 +570,12 @@ export function selectable(el: Element, p: Panel, ctx: PanelCtx, row: Row, label
   }
   mark(el, sameRow(p, pickedIn(p, ctx, root), row), keyboard);
   if (keyboard) rove(el);
-  const toggle = () => {
-    const next = sameRow(p, pickedIn(p, ctx, root), pick.row) ? undefined : pick.row;
-    if (name !== undefined) ctx.select(name, next);
-    else if (root) OWN.get(root)!.pick = next;
-    markAll(el);
-    if (ctx.open) ctx.open(next && sheetPick(el, pick));
-    else if (root) drawDetail(root);
-  };
-  el.addEventListener("click", (e) => { if (!fromControl(e, el)) toggle(); });
+  el.addEventListener("click", (e) => { if (!fromControl(e, el)) pick.toggle(); });
   el.addEventListener("keydown", (e) => {
     const key = (e as KeyboardEvent).key;
     if ((key !== "Enter" && key !== " ") || fromControl(e, el)) return;
     e.preventDefault();
-    toggle();
+    pick.toggle();
   });
   return (next) => {
     pick.row = next;
@@ -657,6 +673,11 @@ export function roving(root: Element, step?: Step): void {
 export function pickOf(el: Element): { p: Panel; ctx: PanelCtx; row: Row; record: boolean } | undefined {
   const pick = PICKS.get(el);
   return pick && { p: pick.p, ctx: pick.ctx, row: pick.row, record: pick.record };
+}
+
+/** Picks what `el` picks, or takes the pick back, as a click on it does; nothing for an element that picks nothing. */
+export function pickAt(el: Element): void {
+  PICKS.get(el)?.toggle();
 }
 
 /** The items of the roving group `el` belongs to, in their order; none outside a group. */

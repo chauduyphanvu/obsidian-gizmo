@@ -1,9 +1,10 @@
 import { PENDING_MS, RENAME_MS } from "./identity.ts";
 
-/** A note seen going or coming: its keys as a short text, and when. */
+/** A note seen going or coming: its keys as a short text, and when; one that went, with its data note. */
 interface Seen {
   fingerprint: string;
   at: number;
+  data?: string;
 }
 
 /**
@@ -16,13 +17,15 @@ export class RenameMatcher {
   private appeared = new Map<string, Seen>();
 
   /** An app note went: the note with the same keys that came lately, now paired with it; else it waits PENDING_MS for its other half. */
-  went(path: string, print: string, now: number): string | undefined {
+  went(path: string, print: string, now: number, data?: string): string | undefined {
+    // A note made lately and deleted is no other half of its own rename.
+    this.appeared.delete(path);
     const twin = this.twinOf(this.appeared, print, now);
     if (twin) {
       this.appeared.delete(twin);
       return twin;
     }
-    this.gone.set(path, { fingerprint: print, at: now });
+    this.gone.set(path, { fingerprint: print, at: now, ...(data !== undefined && { data }) });
     return undefined;
   }
 
@@ -41,6 +44,11 @@ export class RenameMatcher {
   renamed(from: string, to: string): void {
     this.gone.delete(from);
     this.appeared.delete(to);
+  }
+
+  /** App notes that went within RENAME_MS with nothing to match yet, each with its data note and when its wait for a create ends. */
+  waiting(now: number): { path: string; data?: string; until: number }[] {
+    return [...this.gone].filter(([, n]) => now - n.at <= RENAME_MS).map(([path, n]) => ({ path, ...(n.data !== undefined && { data: n.data }), until: n.at + RENAME_MS }));
   }
 
   /** Notes gone for PENDING_MS with nothing to match are gone for good, each told to `goneForGood`; notes made long enough ago match nothing. */

@@ -21,11 +21,12 @@ import { ResponseHistory, type FolderAdapter } from "../../src/responses.ts";
 import { SNAPSHOT_DELAY_MS, SNAPSHOT_GAP_MS } from "../../src/snapshots.ts";
 import { isApp, isKind, notePath, storeTarget, vaultPath } from "../../src/store.ts";
 import { captureNamesOf, destinationsOf, linkKeyOf, writersOf, type StoredData } from "../../src/stored.ts";
+import { awayRanges } from "../../src/away.ts";
 import { NodeVault, yamlText } from "./vault.ts";
 import { vaultWrites } from "../../src/vault-ops.ts";
 
 /** Gizmo's settings as Obsidian keeps them in data.json; gizmod only reads them. */
-export type Settings = Pick<StoredData, "grants" | "linkKeys" | "answerTo" | "captureKeys" | "policy" | "writers">;
+export type Settings = Pick<StoredData, "grants" | "linkKeys" | "answerTo" | "captureKeys" | "policy" | "writers" | "away">;
 
 /** Node's fs as the history's folder adapter. */
 export const fsAdapter: FolderAdapter = {
@@ -250,6 +251,8 @@ export function gizmodEnv(opts: GizmodOptions) {
     runsBackground: () => beat.isRunner(),
     // Deadlines mean where the person is: the zone of the phone or desktop they used last.
     zone: () => whereYouAre(beat.beats),
+    // Away days are set in Obsidian: no miss of an app they cover is kept or pushed.
+    away: () => awayRanges(store().away),
     quietAlerts: () => false,
   };
   // Only the device running background work writes data notes' snapshots: gizmod, when it's there.

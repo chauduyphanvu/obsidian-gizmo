@@ -1,6 +1,7 @@
 import { textOf } from "./text.ts";
 import { parseFeed } from "./sources/feed.ts";
 import { parseICS } from "./sources/ics.ts";
+import { isOFX, parseOFX } from "./sources/ofx.ts";
 import type { Panel } from "./spec.ts";
 import { dateWindow, inWindow, shownStamp, toTime } from "./time.ts";
 
@@ -201,7 +202,8 @@ export function localeNumber(n: number, decimals: number, group: boolean): strin
   const key = `${decimals}|${group}`;
   let format = numberFormats.get(key);
   if (!format) {
-    format = new Intl.NumberFormat(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals, useGrouping: group });
+    // A value that rounds to zero has no sign: -0.3 with no decimals is 0, not -0.
+    format = new Intl.NumberFormat(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals, useGrouping: group, signDisplay: "negative" });
     numberFormats.set(key, format);
   }
   return format.format(n);
@@ -289,14 +291,15 @@ function firstLineHasComma(text: string): boolean {
 }
 
 /**
- * Parses an API response body: a calendar or a feed into rows, else JSON, then CSV, else the raw
- * text. `now` is the moment a calendar's repeating events are expanded around.
+ * Parses an API response body: a calendar, a feed or a bank's OFX file into rows, else JSON, then
+ * CSV, else the raw text. `now` is the moment a calendar's repeating events are expanded around.
  */
 export function parseBody(text: string, contentType: string, now: Date): unknown {
   const trimmed = text.trimStart();
   if (trimmed.startsWith("BEGIN:VCALENDAR") || (contentType.includes("calendar") && !contentType.includes("json"))) {
     return parseICS(text, now);
   }
+  if (contentType.includes("ofx") || isOFX(trimmed)) return parseOFX(text);
   if (trimmed.startsWith("<") && isFeed(trimmed)) return parseFeed(text);
   if (contentType.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
     return JSON.parse(text);

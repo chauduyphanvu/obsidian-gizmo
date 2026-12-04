@@ -28,7 +28,7 @@ import { hasControl } from "./control.ts";
 import { CONTROL_PROBLEM, controlKey } from "./permissions.ts";
 import { VIEW_DEFS, viewDef } from "./views/registry.ts";
 import { aliasShortcut, backgroundKeyErrors, whatIfProblem } from "./alert-keys.ts";
-import { formFields, isFigure, typedFields } from "./panel.ts";
+import { formFields, isFigure, keptFields, typedFields } from "./panel.ts";
 import { listed } from "./text.ts";
 
 export { parseDuration };
@@ -84,7 +84,8 @@ export interface Panel {
   layout?: string;
   compare?: string;
   goal?: number;
-  stack?: boolean;
+  /** true stacks the bars of several y series; a field splits each bar by its values. */
+  stack?: boolean | string;
   body?: string | Record<string, unknown>;
   start?: string;
   end?: string;
@@ -565,7 +566,7 @@ export function checkPanel(raw: Record<string, unknown>, strict: boolean, intern
     ...backgroundKeyErrors(p),
   ];
   if (problems.length) return { errors: [...errors, ...problems] };
-  errors.push(...rowTypeErrors(p));
+  errors.push(...rowTypeErrors(p), ...(def.warn?.(p) ?? []));
   showFields(p);
   return { panel: p, errors };
 }
@@ -668,18 +669,19 @@ function showFields(p: Panel): void {
 
 /**
  * Properties a save would write into a note (a new one, or the note an embed or lens sits in) that
- * would make it run: `row`'s keys, else a form's fields. A row action without `row` saves whatever
- * the row holds, so those keys are dropped when the note is written instead.
+ * would make it run: `row`'s keys and the fields a form keeps beside them, else a form's fields. A
+ * row action without `row` saves whatever the row holds, so those keys are dropped when the note is
+ * written instead.
  */
 function definitionProblems(p: Panel, view: string): string[] {
   const kind = p.target?.kind;
   if (kind !== "folder" && kind !== "this") return [];
-  const keys = p.row ? Object.keys(p.row) : view === "form" ? Object.keys(formFields(p)) : [];
-  const what = p.row ? "row can't set" : kind === "this" ? "save: this can't change" : "save can't set";
-  return keys.flatMap((k) => {
+  const typed = p.row ? keptFields(p) : view === "form" ? Object.keys(formFields(p)) : [];
+  const said = (keys: string[], what: string) => keys.flatMap((k) => {
     const why = definitionReason(k);
     return why ? [`${what} "${k}", ${why}`] : [];
   });
+  return [...said(Object.keys(p.row ?? {}), "row can't set"), ...said(typed, kind === "this" ? "save: this can't change" : "save can't set")];
 }
 
 /** What a `row:` value reads of the time it is saved for, besides the row's own fields. */

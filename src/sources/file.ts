@@ -3,7 +3,7 @@ import { fileDep } from "../deps.ts";
 import { vaultPath } from "../store.ts";
 import type { SourceDef } from "./types.ts";
 
-const CONTENT_TYPES: Record<string, string> = { csv: "text/csv", json: "application/json", ics: "text/calendar" };
+const CONTENT_TYPES: Record<string, string> = { csv: "text/csv", json: "application/json", ics: "text/calendar", ofx: "application/x-ofx", qfx: "application/x-ofx" };
 
 /** The path or file name a file source names, without link brackets, alias or heading: `[[Finance/bank.csv|Bank]]` gives `Finance/bank.csv`. */
 export function fileTarget(source: string): string {
@@ -12,9 +12,9 @@ export function fileTarget(source: string): string {
   return link ? link[1].split("|")[0].split("#")[0].trim() : text;
 }
 
-const extensionOf = (source: string) => /\.(csv|json|ics)$/i.exec(fileTarget(source))?.[1].toLowerCase();
+const extensionOf = (source: string) => /\.(csv|json|ics|ofx|qfx)$/i.exec(fileTarget(source))?.[1].toLowerCase();
 
-/** A `.csv`, `.json` or `.ics` file in the vault, by path or `[[link]]`. */
+/** A `.csv`, `.json`, `.ics`, `.ofx` or `.qfx` file in the vault, by path or `[[link]]`. */
 export const file: SourceDef = {
   id: "file",
   matches: (source) => !/^https?:\/\//i.test(source) && extensionOf(source) !== undefined,

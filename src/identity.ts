@@ -64,6 +64,13 @@ export function moveKeys(stored: StoredData, oldPath: string, newPath: string): 
     delete writers[key];
     moved = true;
   }
+  // Away days cover the app under its new path too.
+  for (const range of stored.away ?? []) {
+    const i = range.apps.indexOf(oldPath);
+    if (i < 0) continue;
+    range.apps[i] = newPath;
+    moved = true;
+  }
   return moved;
 }
 

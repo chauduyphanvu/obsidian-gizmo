@@ -300,7 +300,7 @@ test("a board's card opens with its fields, and the field its cards move between
   assert.ok(s.root.querySelector(".gz-board-done .gz-board-card.gz-selected"));
 });
 
-test("a day opens through select: its date as the title, its value as the line; without select a day opens nothing", async () => {
+test("a day opens through select: its date as the title, its value as the line; without select a day opens too, with only the rows behind it", async () => {
   const doses = { doses: [{ at: "2026-11-17T09:00" }, { at: "2026-11-17T21:00" }, { at: "2026-11-18T08:30" }] };
   const s = setup({
     [APP]: { fm: { app: "x", panels: [
@@ -314,8 +314,10 @@ test("a day opens through select: its date as the title, its value as the line; 
   const plain = s.panel("Plain")!;
   click(plain.querySelector('.gz-cal-day[data-date="2026-11-17"]')!);
   await settle();
-  assert.ok(!s.isOpen());
-  assert.equal(plain.querySelector(".gz-selectable"), null);
+  assert.ok(s.isOpen());
+  assert.equal(text(s.sheet()!.querySelector(".gz-sheet-kicker")), "Plain");
+  assert.equal(s.sheet()!.querySelectorAll(".gz-sheet-rows .gz-explain-row").length, 2);
+  assert.equal(s.sheet()!.querySelector(".gz-sheet-panels")!.children.length, 0, "no selection to read, so no panel that reads one");
 
   click(s.panel("My year")!.querySelector('.gz-cal-day[data-date="2026-11-17"]')!);
   await settle();
@@ -532,4 +534,210 @@ test("↓ and ↑ on the sheet pick the next and the last row of the panel it wa
   await settle();
   assert.equal(title(), before);
   assert.ok(first.classList.contains("gz-selected"));
+});
+
+// ---- The rows behind a bar, a day or a slice ---------------------------------------------------
+
+const WEEKS = { spend: [
+  { at: "2026-11-10T09:00", amount: 20, category: "home", note: "Books" },
+  { at: "2026-11-16T09:00", amount: 5, category: "food", note: "Coffee" },
+  { at: "2026-11-17T12:00", amount: 40, category: "food", note: "Dinner" },
+  { at: "2026-11-18T08:00", amount: 7, category: "food", note: "Lunch" },
+] };
+const WEEKLY = { view: "bar", title: "Each week", source: "spend", group: "at", per: "week", y: "amount", agg: "sum", format: "$0,0.00" };
+const rowsBehind = (el: Element) => [...el.querySelectorAll(".gz-sheet-rows .gz-explain-row")];
+const adds = (el: Element) => rowsBehind(el).map((r) => text(r.querySelector(".gz-explain-adds")));
+
+test("a bar with neither select nor detail opens the sheet with the rows behind it, largest first, each with what it adds and Delete", async () => {
+  const s = setup({ [APP]: { fm: { app: "x", panels: [WEEKLY] } }, [DATA]: { fm: structuredClone(WEEKS) } });
+  await settle();
+  const bars = () => [...s.panel("Each week")!.querySelectorAll(".gz-bar")];
+  assert.equal(bars().length, 2);
+  click(bars()[1]);
+  await settle();
+  const aside = s.sheet()!;
+  assert.ok(s.isOpen());
+  assert.equal(text(aside.querySelector(".gz-sheet-title")), "Week of Nov 16");
+  assert.equal(text(aside.querySelector(".gz-sheet-line")), "$52.00");
+  assert.equal(text(aside.querySelector(".gz-sheet-rows .gz-explain-how")), "The sum of amount over 3 rows.");
+  assert.deepEqual(adds(aside), ["$40.00", "$7.00", "$5.00"]);
+  const lines = rowsBehind(aside);
+  assert.match(text(lines[0].querySelector(".gz-explain-what")), /^Nov 17, 12:00 · food · Dinner/);
+  assert.deepEqual(lines.map((r) => text(r.querySelector("button"))), ["Delete", "Delete", "Delete"]);
+
+  click(lines[1].querySelector("button")!);
+  await settle();
+  assert.deepEqual((listsIn(s.f.files.get(DATA)!.fm)!.spend as Record<string, unknown>[]).map((r) => r.note), ["Books", "Coffee", "Dinner"]);
+  assert.ok(s.isOpen(), "the sheet stays on the bar");
+  assert.equal(text(aside.querySelector(".gz-sheet-line")), "$45.00");
+  assert.deepEqual(adds(aside), ["$40.00", "$5.00"]);
+  assert.equal(document.activeElement, aside, "the focus goes to the sheet, for its keys");
+  assert.match(text(s.panel("Each week")!.parentElement), /Deleted \$7\.00 · food · Lunch/);
+
+  // ↑ walks to the bar before, as it walks rows.
+  key(aside, "ArrowUp");
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-title")), "Week of Nov 9");
+  assert.deepEqual(adds(aside), ["$20.00"]);
+  assert.ok(bars()[0].classList.contains("gz-selected"));
+});
+
+test("a day and a slice open with their rows too; ↓ walks the days, and a slice picked by the pointer walks as its legend entry", async () => {
+  const s = setup({
+    [APP]: { fm: { app: "x", panels: [
+      { view: "calendar", title: "Days", source: "spend", group: "at" },
+      { view: "pie", title: "By category", source: "spend", group: "category", y: "amount", agg: "sum" },
+    ] } },
+    [DATA]: { fm: structuredClone(WEEKS) },
+  });
+  await settle();
+  click(s.panel("Days")!.querySelector('.gz-cal-day[data-date="2026-11-16"]')!);
+  await settle();
+  const aside = s.sheet()!;
+  assert.equal(text(aside.querySelector(".gz-sheet-line")), "1 entry");
+  assert.match(text(rowsBehind(aside)[0]), /Coffee/);
+  key(aside, "ArrowDown");
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-title")), new Date(2026, 10, 17).toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }));
+  assert.match(text(rowsBehind(aside)[0]), /Dinner/);
+  key(aside, "ArrowDown");
+  await settle();
+  key(aside, "ArrowDown");
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-rows .gz-explain-how")), "No rows.", "Nov 19 has nothing");
+
+  const pie = s.panel("By category")!;
+  click(pie.querySelector(".gz-slice")!);
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-title")), "food");
+  assert.deepEqual(adds(aside), ["40", "7", "5"]);
+  key(aside, "ArrowDown");
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-title")), "home");
+  assert.equal(pie.querySelectorAll(".gz-pie-legend .gz-selected").length, 1);
+});
+
+test("a bar with select keeps its panels in the sheet, with the rows behind it below them", async () => {
+  const s = setup({
+    [APP]: { fm: { app: "x", panels: [
+      { view: "bar", title: "By category", source: "spend", group: "category", y: "amount", agg: "sum", select: "kind" },
+      { view: "text", title: "Kind", text: "Picked $kind.category" },
+    ] } },
+    [DATA]: { fm: structuredClone(WEEKS) },
+  });
+  await settle();
+  click(s.panel("By category")!.querySelector(".gz-bar")!);
+  await settle();
+  const body = s.sheet()!.querySelector(".gz-sheet-body")!;
+  const parts = [...body.children].map((c) => c.className);
+  assert.ok(parts.indexOf("gz-sheet-panels") < parts.indexOf("gizmo gz-explain gz-sheet-rows"), "the rows come after the panels that read the pick");
+  assert.equal(text(body.querySelector(".gz-sheet-panels .gz-text")), "Picked food");
+  assert.equal(rowsBehind(body).length, 3);
+});
+
+test("in the past the rows behind a bar show, but none can be deleted", async () => {
+  const t0 = new Date(2026, 10, 18, 12).getTime();
+  const s = setup({ [APP]: { fm: { app: "x", panels: [WEEKLY] } }, [DATA]: { fm: structuredClone(WEEKS) } }, { env: (env) => pastEnv(env, t0) });
+  await settle();
+  click(s.panel("Each week")!.querySelectorAll(".gz-bar")[1]);
+  await settle();
+  assert.ok(s.isOpen());
+  assert.equal(rowsBehind(s.sheet()!).length, 3);
+  assert.equal(s.sheet()!.querySelectorAll(".gz-sheet-rows .gz-explain-row button").length, 0);
+});
+
+test("= on a bar of two fields opens nothing, in the sheet or in focus: it has no one figure, and is no other figure's", async () => {
+  const opened: unknown[] = [];
+  const TWO = { view: "bar", title: "Amount and tip", source: "spend", group: "at", per: "week", y: ["amount", "tip"], agg: "avg" };
+  const data = { spend: WEEKS.spend.map((r) => ({ ...r, tip: 1 })) };
+  const s = setup({ [APP]: { fm: { app: "x", panels: [TOTAL, TWO] } }, [DATA]: { fm: data } }, { env: (env) => ({ ...env, explain: (src) => { opened.push(src); } }) });
+  await settle();
+  const bar = s.panel("Amount and tip")!.querySelectorAll(".gz-bar")[1];
+  click(bar);
+  await settle();
+  assert.equal(document.activeElement, s.sheet());
+  s.app.explainFirst();
+  await settle();
+  assert.notEqual(s.app.page, "explain");
+  assert.ok(s.app.closeSheet());
+  assert.equal(document.activeElement, bar);
+  s.app.explainFirst();
+  await settle();
+  assert.ok(!s.isOpen());
+  assert.equal(opened.length, 0);
+});
+
+test("the rows behind a bar say its fields as the panel does: by their labels, in its unit, and a value that rounds to 0 with no sign", async () => {
+  const TEMPS = { view: "bar", title: "High and low", source: "days", group: "at", per: "month", y: ["max", "min"], agg: "avg", unit: "°C", decimals: 0, labels: { max: "High", min: "Low" } };
+  const SPENT = { ...WEEKLY, format: undefined, unit: "USD", labels: { amount: "Spent" } };
+  const data = { days: [{ at: "2026-11-09", max: 11, min: -0.3 }, { at: "2026-11-10", max: 9.6, min: 1 }], spend: WEEKS.spend };
+  const s = setup({ [APP]: { fm: { app: "x", panels: [TEMPS, SPENT] } }, [DATA]: { fm: data } });
+  await settle();
+  click(s.panel("High and low")!.querySelector(".gz-bar")!);
+  await settle();
+  const aside = s.sheet()!;
+  assert.equal(text(aside.querySelector(".gz-sheet-rows .gz-explain-how")), "The average of each of High and Low, over 2 rows.");
+  assert.deepEqual(rowsBehind(aside).map((r) => text(r.querySelector(".gz-explain-what"))), ["Nov 9 · High 11 °C · Low 0 °C", "Nov 10 · High 10 °C · Low 1 °C"]);
+  assert.equal(aside.querySelectorAll(".gz-sheet-rows .gz-explain-adds").length, 0, "no empty column to take the room its words need");
+  assert.ok(rowsBehind(aside).every((r) => r.classList.contains("gz-explain-each")));
+  click(s.panel("Each week")!.querySelectorAll(".gz-bar")[1]);
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-rows .gz-explain-how")), "The sum of Spent over 3 rows.");
+  assert.deepEqual(adds(aside), ["40 USD", "7 USD", "5 USD"]);
+});
+
+test("rows from the web show behind a bar with no Delete; a bar of rows that came grouped opens nothing", async () => {
+  const s = setup({
+    [APP]: { fm: { app: "x", panels: [
+      { view: "bar", title: "Web", source: "https://api.example.com/spend", group: "at", per: "week", y: "amount", agg: "sum" },
+      { view: "bar", title: "Totals", source: "https://api.example.com/weekly", x: "week", y: "total" },
+    ] } },
+  }, {
+    env: (env) => {
+      env.data.host.fetch = async (url) => ({
+        status: 200, contentType: "application/json",
+        text: JSON.stringify(url.endsWith("/weekly") ? [{ week: "2026-11-09", total: 312 }] : WEEKS.spend),
+      });
+      return env;
+    },
+  });
+  await settle();
+  assert.equal(s.panel("Totals")!.querySelector(".gz-selectable"), null);
+  click(s.panel("Web")!.querySelectorAll(".gz-bar")[1]);
+  await settle();
+  assert.equal(rowsBehind(s.sheet()!).length, 3);
+  assert.equal(s.sheet()!.querySelectorAll(".gz-sheet-rows .gz-explain-row button").length, 0);
+});
+
+test("= on a picked bar explains it in the sheet: its figure, its rows and what moved it since", async () => {
+  const opened: unknown[] = [];
+  const s = setup({ [APP]: { fm: { app: "x", panels: [TOTAL, WEEKLY] } }, [DATA]: { fm: structuredClone(WEEKS) } }, { env: (env) => ({ ...env, explain: (src) => { opened.push(src); } }) });
+  await settle();
+  const bar = s.panel("Each week")!.querySelectorAll(".gz-bar")[1];
+  click(bar);
+  await settle();
+  assert.ok(s.sheet()!.querySelector(".gz-sheet-rows button[aria-haspopup]"), "Explain is offered for the bar");
+  assert.equal(document.activeElement, s.sheet());
+  assert.ok(s.app.explainFirst());
+  await settle();
+  assert.equal(opened.length, 0, "no window in the app's own tab");
+  assert.equal(s.app.page, "explain");
+  const page = s.sheet()!.querySelector(".gz-sheet-page")!;
+  assert.equal(text(s.sheet()!.querySelector(".gz-sheet-kicker")), "Each week");
+  assert.equal(text(page.querySelector(".gz-explain-head .gz-eyebrow")), "Week of Nov 16");
+  assert.equal(text(page.querySelector(".gz-explain-head .gz-big")), "$52.00");
+  assert.equal(page.querySelectorAll(".gz-explain-row").length, 3);
+  assert.ok(page.querySelector(".gz-explain-since .gz-explain-bar"), "what moved it since can be asked");
+  assert.equal(page.querySelector(".gz-explain-pull")!.childElementCount, 0, "a bar has nothing to pull");
+  // Closed, the focus is back on the bar, which = explains again; with the focus elsewhere, = is the first figure's.
+  assert.ok(s.app.closeSheet());
+  assert.equal(document.activeElement, bar);
+  assert.ok(s.app.explainFirst());
+  await settle();
+  assert.equal(text(s.sheet()!.querySelector(".gz-sheet-page .gz-eyebrow")), "Week of Nov 16");
+  s.app.closeSheet();
+  (document.activeElement as HTMLElement | null)?.blur();
+  assert.ok(s.app.explainFirst());
+  await settle();
+  assert.equal(text(s.sheet()!.querySelector(".gz-sheet-page .gz-eyebrow")), "Spent");
 });

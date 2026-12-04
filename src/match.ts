@@ -1,4 +1,5 @@
 import { toNumber, type Row } from "./data.ts";
+import { asWritten, guess } from "./guess.ts";
 import { isPlainObject, readFields } from "./keys.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { lineOf } from "./kind.ts";
@@ -262,21 +263,71 @@ export function settlements(logged: readonly { id: string; row: Row }[], rows: r
   return out;
 }
 
-/** What the reconcile card shows: how the kind's imported rows pair, and each one still open with the logged row it pairs with. */
+/**
+ * A choice a row from a file is accepted with, and where it came from: the planned row it settles,
+ * a word its text shares with a logged row's (`from`, as the row from the file writes it), or the person.
+ */
+export type Chosen = { value: string; how: "planned" | "picked" } | { value: string; how: "guessed"; from: string };
+
+/**
+ * What the reconcile card shows: how the kind's imported rows pair, and each one still open with
+ * the logged row it pairs with, or, pairing with none, the choices it is accepted with (`set`).
+ */
 export interface Reconcile {
   counts: { pairs: number; attestedOnly: number; loggedOnly: number; loggedTwice: number };
-  open: { row: Row; pair?: Row }[];
+  open: { row: Row; pair?: Row; set?: Record<string, Chosen> }[];
 }
 
-/** The reconcile card of a kind's rows, every line of them; undefined while no imported row waits. */
-export function reconcileOf(rows: readonly Row[], rule: MatchRule): Reconcile | undefined {
+const empty = (v: unknown) => v === undefined || v === null || v === "";
+
+/**
+ * The choices each of `only`, imported rows that pair with nothing, is accepted with, for each
+ * choice field of the kind it has no value in: the value of the planned row it settles, the
+ * planned rows taken one each in the order of `only`, as Accept all settles them; else one guessed
+ * from the kind's logged rows, as the add line guesses (see guess.ts). A row with neither has none.
+ */
+function choicesOf(only: readonly Row[], rows: readonly Row[], fields: Record<string, string | string[]>, rule: MatchRule): Map<Row, Record<string, Chosen>> {
+  const out = new Map<Row, Record<string, Chosen>>();
+  const all = Object.entries(fields);
+  const choices = all.filter(([, type]) => Array.isArray(type));
+  if (!choices.length) return out;
+  const logged = rows.filter((r) => lineOf(r) === "logged");
+  const taken = new Set<Row>();
+  for (const row of only) {
+    const plan = hasRule(rule) ? settledBy({ ...row, line: undefined }, rows.filter((r) => !taken.has(r)), rule) : undefined;
+    if (plan) taken.add(plan);
+    const set: Record<string, Chosen> = {};
+    for (const field of choices) {
+      const [name, type] = field;
+      if (!empty(row[name])) continue;
+      const choiceOf = (v: unknown) => (type as string[]).find((o) => String(o) === String(v));
+      const planned = plan && choiceOf(plan[name]);
+      if (planned !== undefined) {
+        set[name] = { value: planned, how: "planned" };
+        continue;
+      }
+      const guessed = guess(logged, all, field, row);
+      if (guessed) set[name] = { value: choiceOf(guessed.value)!, how: "guessed", from: asWritten(all, row, guessed.from) };
+    }
+    if (Object.keys(set).length) out.set(row, set);
+  }
+  return out;
+}
+
+/**
+ * The reconcile card of a kind's rows, every line of them, with the choices each row that pairs
+ * with nothing is accepted with, by the kind's fields (see choicesOf); undefined while no imported
+ * row waits.
+ */
+export function reconcileOf(rows: readonly Row[], rule: MatchRule, fields: Record<string, string | string[]> = {}): Reconcile | undefined {
   // Rows from a writer of another vault, waiting for it to be accepted, are asked about with that writer, not here.
   const m = matchRows(rows.filter((r) => lineOf(r) === "attested" && r.writer === undefined), rows.filter((r) => lineOf(r) === "logged"), rule);
   const pairOf = new Map(m.pairs.map((p) => [p.attested, p.logged]));
   const open = [...m.pairs.map((p) => p.attested), ...m.attestedOnly].sort((a, b) => (wallTime(a.at) ?? 0) - (wallTime(b.at) ?? 0) || cmp(idOf(a), idOf(b)));
   if (!open.length) return undefined;
+  const sets = choicesOf(open.filter((row) => !pairOf.has(row)), rows, fields, rule);
   return {
     counts: { pairs: m.pairs.length, attestedOnly: m.attestedOnly.length, loggedOnly: m.loggedOnly.length, loggedTwice: m.loggedTwice.length },
-    open: open.map((row) => ({ row, ...(pairOf.has(row) && { pair: pairOf.get(row)! }) })),
+    open: open.map((row) => ({ row, ...(pairOf.has(row) && { pair: pairOf.get(row)! }), ...(sets.has(row) && { set: sets.get(row)! }) })),
   };
 }

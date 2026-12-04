@@ -80,7 +80,7 @@ test("an appended line without line: leaves out the fields that have no value", 
   assert.equal(await row(panel(form), { title: "Tea", kg: null }), "append Daily.md: - 2026-11-18 12:00 title: Tea");
   assert.equal(await row(panel(form), { title: "Tea", kg: 0 }), "append Daily.md: - 2026-11-18 12:00 title: Tea, kg: 0");
   assert.equal(await row(panel(form), { title: "", kg: null }), "append Daily.md: - 2026-11-18 12:00 title: ");
-  assert.equal(await row(panel({ ...form, row: { gone: "{nope}" } }), { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00");
+  assert.equal(await row(checkPanel({ ...form, row: { gone: "{nope}" } }, true).panel!, { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00");
   const s = readSpec({ app: "x", panels: [{ ...form, row: { heading: "{title}", project: "$this.project" } }] }, { path: "Apps/X.md" })!;
   assert.equal(await row(resolvePanel(s.spec!.panels[0], { this: {} }).panel!, { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00 heading: Tea");
   assert.equal(await row(resolvePanel(s.spec!.panels[0], { this: { project: ["a", "b"] } }).panel!, { title: "Tea" }), "append Daily.md: - 2026-11-18 12:00 heading: Tea, project: a, b");
@@ -132,7 +132,7 @@ test("row: a value that is exactly one $reference keeps the referenced value's t
       { view: "form", fields: { why: "text" }, save: "flagged", row: { amount: "$tx.Amount" } },
     ],
   })!;
-  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.errors, ['panel 3: the form asks for "why" and never saves or uses it']);
   const form = r.spec!.panels[1];
   const tx = { Amount: -489.99, paid: false, Who: "Apple", id: "7" };
   const p = resolvePanel(form, { tx, n: 3 }).panel!;
@@ -351,4 +351,82 @@ test("a save whose row another runner already saved under the same id writes not
   const r = await runActions(panel({ view: "form", fields: { task: "text" }, save: "todo" }), { task: "bins" }, { ...d, store, rowId: "fixed", log: (what, changes) => { logged.push({ what, changes }); return Promise.resolve(undefined); } });
   assert.equal(r.ok, true);
   assert.deepEqual(logged, []);
+});
+
+test("a form's row keeps what was typed in the fields of the block it saves to: a note over notes gets them all, and its name names the file", async () => {
+  const r = readSpec({
+    app: "x",
+    data: { iteration: { source: "notes", from: "Iterations/", fields: { name: "text", due: "date", oggetto: "text" } } },
+    panels: [{ view: "form", save: "iteration", row: { id_sistema: "$this.id_sistema" } }],
+  }, { path: "Apps/X.md" })!;
+  assert.deepEqual(r.errors, []);
+  const p = resolvePanel(r.spec!.panels[0], { this: { id_sistema: "S-7" } }).panel!;
+  const { d, notes } = deps();
+  assert.deepEqual(await runActions(p, { name: "Sprint 4", due: "2026-12-01", oggetto: "Login" }, d), { ok: true, path: "Iterations/Sprint 4.md" });
+  assert.deepEqual(notes.get("Iterations/Sprint 4.md")!.fm, { due: "2026-12-01", oggetto: "Login", id_sistema: "S-7", at: savedAt("2026-11-18T12:00") });
+
+  // Named by another field, the note keeps its name as a property, as a form without row does.
+  const named = readSpec({
+    app: "x",
+    data: { iteration: { source: "notes", from: "Iterations/", fields: { name: "text", due: "date" } } },
+    panels: [{ view: "form", save: "iteration", name: "{due} {name}", row: { id_sistema: "S-7" } }],
+  }, { path: "Apps/X.md" })!;
+  assert.deepEqual(named.errors, []);
+  const other = deps();
+  await runActions(named.spec!.panels[0].panel, { name: "Sprint 4", due: "2026-12-01" }, other.d);
+  assert.deepEqual(other.notes.get("Iterations/2026-12-01 Sprint 4.md")!.fm, { name: "Sprint 4", due: "2026-12-01", id_sistema: "S-7", at: savedAt("2026-11-18T12:00") });
+});
+
+test("a form's row keeps what was typed in a kind's fields and adds to it or overrides it; a field of the form's own is saved only through row", async () => {
+  const notes: Record<string, Record<string, unknown>> = {
+    "Kinds/Spend.md": { kind: "spend", fields: { amount: "number", category: ["food", "travel"], note: "text", local: "number" } },
+  };
+  const reader = { resolve: (l: string) => Object.keys(notes).find((p) => p.endsWith(`/${l}.md`)), frontmatter: (p: string) => notes[p] };
+  const r = readSpec({ app: "x", panels: [
+    { view: "form", save: "[[Spend]]", fields: { amount: "number", note: "text" }, row: { category: "travel" } },
+    { view: "form", save: "[[Spend]]", fields: { item: "text", yen: "number" }, row: { note: "{item}", local: "{yen}", amount: "=round(yen / 150, 2)" } },
+    { view: "form", save: "[[Spend]]", fields: { amount: "number", note: "text" }, row: { amount: "=amount * 2", category: "food" } },
+  ] }, { notes: reader, path: "Apps/X.md" })!;
+  assert.deepEqual(r.errors, []);
+  const saved = async (i: number, input: Record<string, unknown>) => {
+    const { d, data } = deps();
+    assert.equal((await runActions(r.spec!.panels[i].panel, input, d)).ok, true);
+    return data.spend;
+  };
+  const at = savedAt("2026-11-18T12:00");
+  // What a value typed in another currency was typed as goes with it.
+  assert.deepEqual(await saved(0, { amount: 9.99, amount_as: "1500 JPY @150.2", note: "ramen" }), [{ amount: 9.99, amount_as: "1500 JPY @150.2", note: "ramen", category: "travel", at }]);
+  assert.deepEqual(await saved(1, { item: "ramen", yen: 1500 }), [{ note: "ramen", local: 1500, amount: 10, at }]);
+  assert.deepEqual(await saved(2, { amount: 4, note: "tea" }), [{ note: "tea", amount: 8, category: "food", at }]);
+});
+
+test("a form's row is the whole row where the list it saves to declares no fields, as before", async () => {
+  const { d, data } = deps();
+  const p = checkPanel({ view: "form", fields: { title: "text", kg: "number" }, save: "picks", row: { title: "{title}", on: "{date}" } }, true).panel!;
+  await runActions(p, { title: "Tea", kg: 2 }, d);
+  assert.deepEqual(data, { picks: [{ title: "Tea", on: "2026-11-18", at: savedAt("2026-11-18T12:00") }] });
+});
+
+test("a form field that row neither keeps nor reads, and no text of the run reads, is told; the panel still shows", () => {
+  const notes: Record<string, Record<string, unknown>> = {
+    "Kinds/Spend.md": { kind: "spend", fields: { amount: "number", note: "text" } },
+  };
+  const reader = { resolve: (l: string) => Object.keys(notes).find((p) => p.endsWith(`/${l}.md`)), frontmatter: (p: string) => notes[p] };
+  const read = (panel: Record<string, unknown>) => readSpec({ app: "x", panels: [panel] }, { notes: reader, path: "Apps/X.md" })!;
+  const kind = { view: "form", save: "[[Spend]]", fields: { amount: "number", yen: "number" }, row: { note: "trip" } };
+  const told = read(kind);
+  assert.deepEqual(told.errors, ['panel 1: the form asks for "yen" and never saves or uses it']);
+  assert.equal(told.spec!.panels.length, 1);
+  // Read by row, by a formula, by notify, open, name, a line or then's fill, it is used.
+  for (const uses of [
+    { row: { note: "{yen} yen" } }, { row: { note: "trip", local: "=yen / 150" } }, { notify: "Spent {yen} yen" },
+    { open: "Trips/{yen}" }, { append: "Daily", line: "- {yen}" }, { then: { app: "[[Other]]", do: "add", fill: { what: "{yen.0}" } } },
+  ]) assert.deepEqual(read({ ...kind, ...uses }).errors, [], JSON.stringify(uses));
+  // A template's body may read any field; a form without row saves them all.
+  assert.deepEqual(read({ ...kind, save: "Trips/", template: "[[Trip]]" }).errors, []);
+  assert.deepEqual(read({ ...kind, row: undefined }).errors, []);
+  // Saved to a list that declares no fields, row is the whole row; a new note is named by the row's name or title.
+  assert.deepEqual(read({ view: "form", save: "picks", fields: { amount: "number", yen: "number" }, row: { amount: "{amount}" } }).errors, ['panel 1: the form asks for "yen" and never saves or uses it']);
+  assert.deepEqual(read({ view: "form", save: "Ideas/", fields: { name: "text", title: "text", yen: "number" }, row: { status: "new" } }).errors, ['panel 1: the form asks for "yen" and never saves or uses it']);
+  assert.deepEqual(read({ view: "form", save: "Ideas/", name: "{yen}", fields: { name: "text", yen: "number" }, row: { status: "new" } }).errors, ['panel 1: the form asks for "name" and never saves or uses it']);
 });

@@ -128,6 +128,13 @@ test("a device taking over carries each rhythm on from the latest point any devi
     "A.md\npaused:": { paused: 5, reason: "now asks to …" },
     "B.md\nexpect:s": { decided: 50 },
   });
+  // The point held for away days goes with the latest decided; the first check is the earliest, known only when every device noted it.
+  assert.deepEqual(carryOver({ "A.md\nexpect:r": { decided: 100, since: 20 } }, [{ "A.md\nexpect:r": { decided: 200, held: 150, since: 40 } }]), {
+    "A.md\nexpect:r": { decided: 200, held: 150, since: 20 },
+  });
+  assert.deepEqual(carryOver({ "A.md\nexpect:r": { decided: 300, since: 20 } }, [{ "A.md\nexpect:r": { decided: 200 } }]), {
+    "A.md\nexpect:r": { decided: 300 },
+  });
 });
 
 test("taking over from a device that decided Thursday's and Friday's deadlines, this one decides Saturday's, and only that", async () => {

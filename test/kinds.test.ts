@@ -263,7 +263,7 @@ test("a data block can read a kind, and a form that saves to the block adds to t
 test("a row value that can't be a number, for a number field of the kind or block a panel saves to, is an error on the panel", () => {
   const t = vault();
   const errors = (row: Record<string, string>, more: Record<string, unknown> = {}) =>
-    readSpec({ app: "x", panels: [{ view: "form", save: "[[Spend]]", fields: { what: "text", n: "number", when: "date" }, row, ...more }] }, { notes: t.env.notes, path: "Apps/X.md" })!.errors;
+    readSpec({ app: "x", panels: [{ view: "form", save: "[[Spend]]", fields: { what: "text", n: "number", when: "date" }, row, notify: "{what} {n} {when}", ...more }] }, { notes: t.env.notes, path: "Apps/X.md" })!.errors;
   assert.deepEqual(errors({ amount: "lunch" }), ['panel 1: row.amount: amount is a number field, and "lunch" isn\'t a number']);
   assert.deepEqual(errors({ amount: "{n} each" }), ['panel 1: row.amount: amount is a number field, and "{n} each" can\'t be a number']);
   assert.deepEqual(errors({ amount: "{when}" }), ['panel 1: row.amount: amount is a number field, and "{when}" can\'t be a number']);

@@ -2,7 +2,7 @@ import { document } from "./support/dom.ts";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { AppController } from "../src/app.ts";
-import { importRows, importedText, readImports, runImport } from "../src/import.ts";
+import { fileRowIds, importRows, importedText, readImports, runImport } from "../src/import.ts";
 import { undoEntry } from "../src/activity.ts";
 import { permissionsOf } from "../src/permissions.ts";
 import { readSpec } from "../src/spec.ts";
@@ -108,6 +108,7 @@ test("an import adds every new row in one write and one activity entry, which on
   assert.equal((await store.rows("spend")).length, 0);
   const after = await runImport(deps, spec.kind!, spec.kind!.imports[0], file);
   assert.deepEqual([after.added, after.gone], [0, 4], "rows imported, then undone, are told and stay out");
+  assert.equal(importedText(after, "Spend", "nov.csv"), "Nothing new in nov.csv for Spend; 4 rows already imported, then deleted or undone, so left out");
 });
 
 test("an import changes no panel's total until its rows are accepted", async () => {
@@ -254,4 +255,229 @@ test("an import's ids name its map: the same charge in two accounts on one day i
   const first = await runImport({ store, now: () => new Date(2026, 10, 18, 12) }, { name: "spend", fields: FIELDS }, bank, { path: "Inbox/Bank/Checking 2026-11-15.csv", text: CSV });
   const later = await runImport({ store, now: () => new Date(2026, 10, 18, 12) }, { name: "spend", fields: FIELDS }, bank, { path: "Inbox/Bank/Checking 2026-11-18.csv", text: CSV });
   assert.deepEqual([first.added, later.added, later.there], [4, 0, 4]);
+});
+
+/** A bank's OFX 1 export, in SGML: header lines, then tags with a value and no end tag. Its last transaction has no end tag either. */
+const OFX_1 = [
+  "OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE", "ENCODING:USASCII", "CHARSET:1252", "COMPRESSION:NONE", "OLDFILEUID:NONE", "NEWFILEUID:NONE", "",
+  "<OFX>",
+  "<SIGNONMSGSRSV1><SONRS><STATUS><CODE>0<SEVERITY>INFO</STATUS><DTSERVER>20261120083000[-5:EST]<LANGUAGE>ENG<INTU.BID>3000</SONRS></SIGNONMSGSRSV1>",
+  "<BANKMSGSRSV1><STMTTRNRS><TRNUID>1<STMTRS><CURDEF>USD",
+  "<BANKACCTFROM><BANKID>000000000<ACCTID>0000<ACCTTYPE>CHECKING</BANKACCTFROM>",
+  "<BANKTRANLIST>",
+  "<DTSTART>20261101",
+  "<DTEND>20261120",
+  "<STMTTRN>", "<TRNTYPE>DEBIT", "<DTPOSTED>20261117120000[-5:EST]", "<TRNAMT>-14.50", "<FITID>2026111701", "<NAME>CORNER CAFE", "<MEMO>CARD 1234", "</STMTTRN>",
+  "<STMTTRN>", "<TRNTYPE>DEBIT", "<DTPOSTED>20261118", "<TRNAMT>-82.10", "<FITID>2026111802", "<NAME>CITY POWER &amp; LIGHT", "</STMTTRN>",
+  "<STMTTRN>", "<TRNTYPE>CREDIT", "<DTPOSTED>20261118000000.000", "<TRNAMT>2400.00", "<FITID>2026111803", "<NAME>PAYROLL",
+  "</BANKTRANLIST>",
+  "<LEDGERBAL><BALAMT>1234.56<DTASOF>20261120</LEDGERBAL>",
+  "</STMTRS></STMTTRNRS></BANKMSGSRSV1>",
+  "</OFX>", "",
+].join("\r\n");
+
+/** A card's OFX 2 export, in XML: every tag ends, and a payee is a group of its own. */
+const OFX_2 = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<?OFX OFXHEADER="200" VERSION="220" SECURITY="NONE" OLDFILEUID="NONE" NEWFILEUID="NONE"?>
+<OFX>
+  <CREDITCARDMSGSRSV1>
+    <CCSTMTTRNRS>
+      <CCSTMTRS>
+        <BANKTRANLIST>
+          <DTSTART>20261101</DTSTART>
+          <STMTTRN>
+            <TRNTYPE>DEBIT</TRNTYPE>
+            <DTPOSTED>20261119233000.000[+5.5:IST]</DTPOSTED>
+            <TRNAMT>-6.75</TRNAMT>
+            <FITID>CC-991</FITID>
+            <PAYEE><NAME>BLUE DOOR CAFE</NAME><CITY>Pune</CITY></PAYEE>
+            <MEMO>Coffee &lt;2 cups&gt;</MEMO>
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>DEBIT</TRNTYPE>
+            <DTPOSTED>20261120090000[-3.5:NST]</DTPOSTED>
+            <TRNAMT>-18.00</TRNAMT>
+            <FITID>CC-992</FITID>
+            <NAME>CITYPARK GARAGE</NAME>
+          </STMTTRN>
+        </BANKTRANLIST>
+      </CCSTMTRS>
+    </CCSTMTTRNRS>
+  </CREDITCARDMSGSRSV1>
+</OFX>
+`;
+
+test("an OFX file's transactions are its rows, by their tags, in OFX 1's SGML and OFX 2's XML alike, with or without the file's type", async () => {
+  const { parseBody } = await import("../src/data.ts");
+  const now = new Date(2026, 10, 20, 12);
+  const one = [
+    { TRNTYPE: "DEBIT", DTPOSTED: "2026-11-17T12:00-05:00", TRNAMT: "-14.50", FITID: "2026111701", NAME: "CORNER CAFE", MEMO: "CARD 1234" },
+    { TRNTYPE: "DEBIT", DTPOSTED: "2026-11-18", TRNAMT: "-82.10", FITID: "2026111802", NAME: "CITY POWER & LIGHT" },
+    { TRNTYPE: "CREDIT", DTPOSTED: "2026-11-18T00:00", TRNAMT: "2400.00", FITID: "2026111803", NAME: "PAYROLL" },
+  ];
+  assert.deepEqual(parseBody(OFX_1, "application/x-ofx", now), one);
+  assert.deepEqual(parseBody(OFX_1, "", now), one, "known by its header");
+  const two = [
+    { TRNTYPE: "DEBIT", DTPOSTED: "2026-11-19T23:30+05:30", TRNAMT: "-6.75", FITID: "CC-991", NAME: "BLUE DOOR CAFE", CITY: "Pune", MEMO: "Coffee <2 cups>" },
+    { TRNTYPE: "DEBIT", DTPOSTED: "2026-11-20T09:00-03:30", TRNAMT: "-18.00", FITID: "CC-992", NAME: "CITYPARK GARAGE" },
+  ];
+  assert.deepEqual(parseBody(OFX_2, "", now), two, "known by its OFX root");
+  assert.deepEqual(parseBody("<OFX><BANKTRANLIST></BANKTRANLIST></OFX>", "", now), [], "a statement with no transactions");
+});
+
+test("an .ofx file that is empty, isn't OFX or is cut short imports nothing and says why, from a folder and from the command; one with no transactions says it has no rows", async () => {
+  const ofx = { ...SPEND, import: { ofx: { folder: "Inbox/Bank", at: "DTPOSTED", amount: "-TRNAMT", memo: "NAME", where: { TRNAMT: "< 0" } } } };
+  const t = fakeBackground({ [KIND]: { fm: ofx } });
+  await t.bg.start();
+  const cut = OFX_1.slice(0, OFX_1.indexOf("<NAME>CITY POWER"));
+  for (const [name, text] of [["Empty.ofx", ""], ["Garbage.ofx", "this is not an ofx file"], ["Truncated.ofx", cut]]) {
+    t.f.others.set(`Inbox/Bank/${name}`, text);
+    t.changed(`Inbox/Bank/${name}`);
+  }
+  await settle();
+  assert.equal((await t.env.store!(KIND_DATA, KIND).rows("spend")).length, 0);
+  // Each change to the folder reads it whole again, but a file it can't read is told once, until what it says changes.
+  const told = [
+    "Spend: couldn't import Empty.ofx: it isn't an OFX file",
+    "Spend: couldn't import Garbage.ofx: it isn't an OFX file",
+    "Spend: couldn't import Truncated.ofx: it ends before </OFX>, so it may be cut short",
+  ];
+  assert.deepEqual(t.notices.filter((n) => n.includes("import")).sort(), told);
+  t.f.others.set("Inbox/Bank/Checking.ofx", OFX_1);
+  t.changed("Inbox/Bank/Checking.ofx");
+  await settle();
+  assert.deepEqual(t.notices.filter((n) => n.includes("couldn't import")).sort(), told);
+  t.f.others.set("Inbox/Bank/Empty.ofx", "still not ofx");
+  t.f.others.set("Inbox/Bank/Truncated.ofx", OFX_1);
+  t.changed("Inbox/Bank/Truncated.ofx");
+  await settle();
+  assert.deepEqual(t.notices.filter((n) => n.includes("couldn't import")).sort(), told, "the same error again, and a file mended, say nothing more");
+  t.f.others.set("Inbox/Bank/Truncated.ofx", cut);
+  t.changed("Inbox/Bank/Truncated.ofx");
+  await settle();
+  assert.equal(t.notices.filter((n) => n.includes("Truncated.ofx: it ends")).length, 2, "a file that breaks again after it was read is told again");
+  assert.deepEqual(await t.bg.importFile(KIND, "ofx", "Inbox/Bank/Garbage.ofx", "you"), { error: "it isn't an OFX file" });
+  t.f.others.set("Downloads/NoTxns.ofx", "<OFX><BANKTRANLIST></BANKTRANLIST></OFX>");
+  const none = await t.bg.importFile(KIND, "ofx", "Downloads/NoTxns.ofx", "you");
+  assert.ok(!("error" in none));
+  assert.equal(importedText(none, "Spend", "NoTxns.ofx"), "No rows in NoTxns.ofx for Spend");
+});
+
+test("an import way reads .ofx and .qfx files by their tags: a date with its offset, a where on TRNAMT, a sign turned", async () => {
+  const [ofx] = readImports({ ofx: { folder: "Inbox/Bank", at: "DTPOSTED", amount: "-TRNAMT", memo: "NAME", where: { TRNAMT: "< 0" } } }, FIELDS).maps;
+  const seen: Record<string, unknown>[] = [];
+  const store = { dataPath: KIND_DATA, batch: async (edits: { row: Record<string, unknown> }[]) => edits.map((e) => (seen.push(e.row), { row: e.row })) } as never;
+  const now = () => new Date(2026, 10, 20, 12);
+  const r = await runImport({ store, now }, { name: "spend", fields: FIELDS }, ofx, { path: "Inbox/Bank/Checking.ofx", text: OFX_1 });
+  assert.deepEqual([r.added, r.left, r.skipped], [2, 1, []], "the pay cheque left out");
+  assert.deepEqual(seen, [
+    { at: "2026-11-17T12:00-05:00", amount: 14.5, memo: "CORNER CAFE", line: "attested" },
+    { at: "2026-11-18", amount: 82.1, memo: "CITY POWER & LIGHT", line: "attested" },
+  ]);
+  await runImport({ store, now }, { name: "spend", fields: FIELDS }, ofx, { path: "Inbox/Bank/Card.QFX", text: OFX_2 });
+  assert.deepEqual(seen.slice(2).map((row) => [row.at, row.amount, row.memo]), [["2026-11-19T23:30+05:30", 6.75, "BLUE DOOR CAFE"], ["2026-11-20T09:00-03:30", 18, "CITYPARK GARAGE"]]);
+  const { importable } = await import("../src/import.ts");
+  assert.deepEqual(["a.ofx", "b.QFX", "c.csv", "d.txt"].map(importable), [true, true, true, false]);
+});
+
+test("an import way's id names the column of the file's own id: a later export where the bank revised a memo adds nothing, and a row without one takes the id of what it holds", async () => {
+  const fields = { ...FIELDS };
+  const ways = readImports({ ofx: { at: "DTPOSTED", amount: "-TRNAMT", memo: "NAME", id: "FITID", where: { TRNAMT: "< 0" } }, plain: { at: "DTPOSTED", amount: "-TRNAMT", memo: "NAME", where: { TRNAMT: "< 0" } } }, fields);
+  assert.deepEqual(ways.errors, []);
+  const [byId, plain] = ways.maps;
+  assert.equal(byId.id, "FITID");
+  const revised = OFX_1.replace("<NAME>CORNER CAFE", "<NAME>CORNER CAFE #12 DOWNTOWN");
+  const t = fakeEnv({ [KIND]: { fm: SPEND } });
+  const store = t.env.store!(KIND_DATA, KIND);
+  const now = () => new Date(2026, 10, 20, 12);
+  const read = (map: typeof byId, text: string, path: string) => runImport({ store, now }, { name: "spend", fields }, map, { path, text });
+  assert.equal((await read(byId, OFX_1, "Inbox/Bank/nov-18.ofx")).added, 2);
+  const again = await read(byId, revised, "Inbox/Bank/nov-20.ofx");
+  assert.deepEqual([again.added, again.there], [0, 2], "the same FITIDs, so the same rows");
+  assert.deepEqual((await store.rows("spend")).map((r) => r.memo), ["CORNER CAFE", "CITY POWER & LIGHT"], "the first memo stays");
+  // Without id, a revised memo is a new row.
+  await read(plain, OFX_1, "Inbox/Bank/nov-18.ofx");
+  assert.equal((await read(plain, revised, "Inbox/Bank/nov-20.ofx")).added, 1);
+
+  // A CSV's column, by its header. Two rows alike with their own ids are two rows; a row without one falls back to what it holds.
+  const [csv] = readImports({ card: { at: "Date", amount: "-Amount", memo: "Description", id: "Transaction ID" } }, fields).maps;
+  const records = [
+    { Date: "2026-11-17", Description: "CORNER CAFE", Amount: -4.5, "Transaction ID": "T-1" },
+    { Date: "2026-11-17", Description: "CORNER CAFE", Amount: -4.5, "Transaction ID": "T-2" },
+    { Date: "2026-11-18", Description: "BOOKSHOP", Amount: -18, "Transaction ID": "" },
+    { Date: "2026-11-18", Description: "BOOKSHOP REFUND MEMO", Amount: -3, "Transaction ID": "T-1" },
+  ];
+  const ids = importRows("spend", csv, fields, records).rows.map((r) => r.id);
+  assert.equal(new Set(ids.slice(0, 3)).size, 3);
+  assert.equal(ids[3], ids[0], "the same id is the same row, whatever it holds");
+  assert.equal(ids[2], importRows("spend", { ...csv, id: undefined }, fields, [records[2]]).rows[0].id, "no id: the id of what it holds");
+  // Two ways' ids never meet, though their files give the same id.
+  const [other] = readImports({ other: { at: "Date", amount: "-Amount", memo: "Description", id: "Transaction ID" } }, fields).maps;
+  assert.notEqual(importRows("spend", other, fields, records).rows[0].id, ids[0]);
+  assert.deepEqual(readImports({ x: { at: "Date", id: "" } }, fields).errors, ["import.x: id must name the column of the file that holds the id of each row, e.g. id: FITID"]);
+});
+
+test("a way given an id after it was used adds none of the rows it added before again, by the ids of what they hold; a new row comes in", async () => {
+  const fields = { ...FIELDS };
+  const [byId] = readImports({ ofx: { at: "DTPOSTED", amount: "-TRNAMT", memo: "NAME", id: "FITID", where: { TRNAMT: "< 0" } } }, fields).maps;
+  const used = { ...byId, id: undefined };
+  const t = fakeEnv({ [KIND]: { fm: SPEND } });
+  const store = t.env.store!(KIND_DATA, KIND);
+  const now = () => new Date(2026, 10, 20, 12);
+  const read = (map: typeof byId, text: string, path: string) => runImport({ store, now }, { name: "spend", fields }, map, { path, text });
+  assert.equal((await read(used, OFX_1, "Inbox/Bank/nov-18.ofx")).added, 2);
+  const later = OFX_1.replace("</BANKTRANLIST>", ["<STMTTRN>", "<TRNTYPE>DEBIT", "<DTPOSTED>20261119", "<TRNAMT>-9.00", "<FITID>2026111904", "<NAME>BOOKSHOP", "</STMTTRN>", "</BANKTRANLIST>"].join("\r\n"));
+  const r = await read(byId, later, "Inbox/Bank/nov-20.ofx");
+  assert.deepEqual([r.added, r.there], [1, 2]);
+  assert.deepEqual((await store.rows("spend")).map((row) => row.memo), ["CORNER CAFE", "CITY POWER & LIGHT", "BOOKSHOP"]);
+  // What a kind not allowed yet says waits in its folder reads the same ids.
+  const file = { path: "Inbox/Bank/nov-18.ofx", text: OFX_1 };
+  assert.deepEqual(fileRowIds({ name: "spend", fields }, byId, file, now()).map((x) => x.was), fileRowIds({ name: "spend", fields }, used, file, now()).map((x) => x.id));
+});
+
+test("a source can be an .ofx or .qfx file in the vault: its transactions are the rows", async () => {
+  const { sourceDef } = await import("../src/sources/registry.ts");
+  const { DataLayer } = await import("../src/datalayer.ts");
+  const { fakeHost } = await import("./support/fakes.ts");
+  assert.deepEqual(["Finance/bank.ofx", "[[Finance/card.QFX]]"].map((s) => sourceDef(s).id), ["file", "file"]);
+  const f = fakeHost({ "Finance/bank.ofx": { raw: OFX_1 } });
+  const p = readSpec({ app: "x", view: "table", source: "Finance/bank.ofx", where: { TRNAMT: "< 0" } })!.spec!.panels[0].panel;
+  const rows = await new DataLayer(f.host).panelData(p.source, p, { appPath: "Apps/X.md", dataPath: "Apps/X data.md" }, { ttlMs: 0, now: new Date(2026, 10, 20, 12) }) as Record<string, unknown>[];
+  assert.deepEqual(rows.map((r) => [r.DTPOSTED, r.NAME]), [["2026-11-17T12:00-05:00", "CORNER CAFE"], ["2026-11-18", "CITY POWER & LIGHT"]]);
+});
+
+test("a row a way added before it had its id, and then deleted, stays out once the way has it: the import adds nothing, and no file is said to wait", async () => {
+  const kind = { ...SPEND, import: { bank: { ...SPEND.import.bank, id: "Ref" } } };
+  const app = { app: "B", panels: [{ view: "reconcile", source: "[[Spend]]", empty: "Nothing waits." }] };
+  const t = fakeEnv({ [KIND]: { fm: kind }, "Apps/B.md": { fm: app } });
+  const spec = readSpec(kind, { notes: t.env.notes, path: KIND })!.spec!;
+  const byId = spec.kind!.imports[0];
+  const file = { path: "Inbox/Bank/nov.csv", text: ["Posted Date,Description,Amount,Ref", "11/17/2026,CORNER CAFE,-14.50,R-1", "11/18/2026,CITY POWER,-82.10,R-2", ""].join("\n") };
+  t.f.others.set(file.path, file.text);
+  const store = t.env.store!(KIND_DATA, KIND);
+  const deps = { store, now: () => t.env.now() };
+  assert.equal((await runImport(deps, spec.kind!, { ...byId, id: undefined }, file)).added, 2);
+  const [cafe, power] = await store.rows("spend");
+  assert.ok("row" in (await store.set("spend", { id: rowIdOf(cafe), shown: cafe }, "line", undefined)), "accepted");
+  assert.ok("row" in (await store.delete("spend", { id: rowIdOf(power), shown: power })));
+  // Spend isn't allowed yet: Budget-like apps say when a file in its folder holds rows it lacks.
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  const c = new AppController(root, "Apps/B.md", t.env);
+  started.push(c);
+  c.load();
+  await settle();
+  assert.equal(root.querySelector(".gz-empty")?.textContent, "Nothing waits.");
+  const r = await runImport(deps, spec.kind!, byId, file);
+  assert.deepEqual([r.added, r.there, r.gone], [0, 1, 1]);
+  assert.deepEqual((await store.rows("spend")).map((row) => row.memo), ["CORNER CAFE"]);
+});
+
+test("lists kept in a note's properties take an add whose earlier id a row has for that row too", async () => {
+  const { frontmatterStore } = await import("../src/datastore.ts");
+  const fm: Record<string, unknown> = {};
+  const store = frontmatterStore(KIND_DATA, async (_p, fn) => fn(fm), () => fm);
+  await store.batch([{ op: "add", list: "spend", row: { amount: 4 }, id: "held" }]);
+  assert.deepEqual(await store.batch([{ op: "add", list: "spend", row: { amount: 4 }, id: "own", was: "held" }]), [{ row: { amount: 4 }, already: "there" }]);
+  assert.equal((fm.spend as unknown[]).length, 1);
 });

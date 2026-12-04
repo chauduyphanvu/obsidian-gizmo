@@ -390,3 +390,18 @@ test("⌫ deletes nothing in the past, nor from a field being typed in", async (
   await settle();
   assert.equal(t.list("spend").length, 2);
 });
+
+test("a row deleted behind a bar of a kind is named by its values, not by the import id Gizmo keeps on it", async () => {
+  const KIND = "Kinds/Spend.md";
+  const KIND_DATA = "Kinds/Spend data.md";
+  const SPEND = { kind: "spend", fields: { amount: "number", memo: "text" } };
+  const rows = { spend: [{ at: "2026-11-17T09:15", amount: 23, memo: "CORNER BOOKSHOP", imported: "429855d238c59a8c" }] };
+  const bar = { view: "bar", title: "Each week", source: "[[Spend]]", group: "at", per: "week", y: "amount", agg: "sum" };
+  const o = open({ [KIND]: { fm: SPEND }, [KIND_DATA]: { fm: rows }, [APP]: { fm: { app: "W", panels: [{ view: "form", save: "[[Spend]]" }, bar] } } });
+  await settle();
+  click(o.panel("Each week").querySelector(".gz-bar")!);
+  await settle();
+  click(o.sheet().querySelector(".gz-sheet-rows .gz-explain-row button")!);
+  await settle();
+  assert.equal(text(o.panel("Each week").parentElement!.querySelector(".gz-notice-text")), "Deleted 23 · CORNER BOOKSHOP");
+});

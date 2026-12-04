@@ -14,6 +14,7 @@ import { TimeRail, typing } from "./rail.ts";
 import { pastEnv } from "./replay.ts";
 import { readSpec } from "./spec.ts";
 import { dataPathOf } from "./store.ts";
+import { saveTabNote } from "./tab-note.ts";
 import { toTime } from "./time.ts";
 
 export const VIEW_TYPE = "gizmo";
@@ -163,9 +164,10 @@ export class AppView extends FileView {
   }
 
   /**
-   * The tab's menu: the app's activity, the app as of a time, its data, a reload, backtests, and
-   * the link to each of its shortcuts. A link's key is made when one is copied, not when the menu
-   * opens, so opening it never writes the plugin's settings.
+   * The tab's menu: the app's activity, the app as of a time, its data, a reload, the open tab saved
+   * as a note (not ahead, where rows are what-ifs), backtests, and the link to each of its shortcuts.
+   * A link's key is made when one is copied, not when the menu opens, so opening it never writes the
+   * plugin's settings.
    */
   onPaneMenu(menu: Menu, source: string): void {
     super.onPaneMenu(menu, source);
@@ -178,6 +180,7 @@ export class AppView extends FileView {
     }));
     menu.addItem((item) => item.setTitle("Inspect data").setIcon("search-code").setChecked(this.controller?.inspectorShown ?? false).setSection("view").onClick(() => void this.controller?.toggleInspector()));
     menu.addItem((item) => item.setTitle("Reload data").setIcon("refresh-cw").setSection("view").onClick(() => this.controller?.reload()));
+    menu.addItem((item) => item.setTitle("Save this tab as a note…").setIcon("file-down").setSection("action").setDisabled(this.ahead !== undefined).onClick(() => void this.saveTab()));
     const bg = this.plugin.background;
     const app = bg?.list().find((a) => a.path === path);
     if (path && this.past === undefined && this.ahead === undefined) {
@@ -199,6 +202,21 @@ export class AppView extends FileView {
         copyText(embedBlock(this.app.metadataCache.fileToLinktext(file, "")), () => new Notice(`Copied the embed of ${file.basename}; paste it into any note to show the app there`));
       }));
     }
+  }
+
+  /** Writes what the open tab shows, now or as it was, into a new note beside the app, and opens it in a new tab. */
+  private async saveTab(): Promise<void> {
+    const file = this.file;
+    const tab = this.controller?.openTab();
+    if (!file || !tab) return void new Notice("This app shows nothing to save yet");
+    let saved: TFile;
+    try {
+      saved = await saveTabNote(this.app.vault, file.path, tab, new Date());
+    } catch (e) {
+      return void new Notice(`Couldn't save this tab: ${(e as Error).message}`);
+    }
+    new Notice(`Saved this tab as ${saved.basename}`);
+    await this.app.workspace.getLeaf("tab").openFile(saved);
   }
 
   async onLoadFile(file: TFile): Promise<void> {

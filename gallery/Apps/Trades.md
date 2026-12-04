@@ -33,8 +33,6 @@ data:
       basis: if(side == "sell", if(held > 0, basis_before - shares * avg_before, 0), basis_before + shares * price)
       avg_cost: if(held > 0, basis / held, "")
       realized: if(side == "sell" && shares <= before, round(shares * (price - avg_before), 2), 0)
-  ledger_rows:
-    source: ledger
   latest_first:
     source: ledger
     sort: -key
@@ -58,8 +56,6 @@ data:
     compute:
       cash: shares * price
     sort: at
-  plan_rows:
-    source: plans
 tabs:
   Holdings:
     - view: number
@@ -82,7 +78,7 @@ tabs:
       alert: "> $this.invest_monthly"
     - view: number
       title: Realized this year
-      source: ledger_rows
+      source: ledger
       where: {at: this year}
       field: realized
       agg: sum
@@ -139,7 +135,7 @@ tabs:
       empty: No sell is over what you hold.
     - view: bar
       title: Realized gain each year, at average cost
-      source: ledger_rows
+      source: ledger
       where: {side: sell}
       group: at
       per: year
@@ -151,7 +147,7 @@ tabs:
   Plan:
     - view: number
       title: Still to buy
-      source: plan_rows
+      source: plans
       where: {side: buy}
       field: cash
       agg: sum
@@ -159,7 +155,7 @@ tabs:
       label: in buys planned and not filled yet
     - view: text
       title: Next tranche
-      source: plan_rows
+      source: plans
       where: {at: upcoming}
       text: "{shares} {symbol}, {at}"
       format: {at: relative}
@@ -168,12 +164,12 @@ tabs:
       title: Plan a buy
       save: "[[Trade]]"
       fields: [symbol, shares, price]
-      row: {symbol: "{symbol}", side: buy, shares: "{shares}", price: "{price}"}
+      row: {side: buy}
       label: Plan buy
       alias: tranche
     - view: table
       title: Planned buys
-      source: plan_rows
+      source: plans
       columns: [at, symbol, shares, price, cash]
       labels: {at: When, symbol: Symbol, shares: Shares, price: Price, cash: Cash}
       format: {at: date, price: "$0,0.00", cash: "$0,0.00"}

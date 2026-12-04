@@ -127,15 +127,15 @@ export class AsksCard {
         b.addEventListener("click", handler(() => run(fn)));
       };
       const primary = () => this.answer(ask);
-      const secondary = ask.refuse || ask.dismiss ? () => this.dismiss(ask) : undefined;
+      const secondary = ask.refuse || ask.leave || ask.dismiss ? () => this.dismiss(ask) : undefined;
       const skip = () => this.skip(ask);
       button("Skip", "s", skip);
-      if (secondary) button(ask.refuse ? "Refuse" : "Dismiss", "x", secondary);
+      if (secondary) button(ask.refuse ? "Refuse" : ask.leave ? "Leave out" : "Dismiss", "x", secondary);
       button(this.label(ask), "Enter", primary, true);
       return { key: ask.id, el: li, primary, secondary, skip };
     });
     queue(ul, items, { home: this, run });
-    const x = asks.some((a) => a.refuse) ? "x refuses" : asks.some((a) => a.dismiss) ? "x dismisses" : undefined;
+    const x = asks.some((a) => a.refuse) ? "x refuses" : asks.some((a) => a.leave) ? "x leaves them out" : asks.some((a) => a.dismiss) ? "x dismisses" : undefined;
     card.createDiv({ cls: "gz-queue-keys gz-muted", text: ["↑↓ move", "Enter answers", "s skips until tomorrow", ...(x ? [x] : [])].join(" · ") });
   }
 

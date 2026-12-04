@@ -811,3 +811,244 @@ test("a change whose write is refused keeps no version: the same message, read a
   await ingest(store, SPEC, [msg(MAI, "Mai", { t: "add", id: "00000000000000f1", r: { task: "Bags", at: "2026-11-18T08:00" }, q: 3 })], o);
   assert.equal(versions[id], 3);
 });
+
+// ---- A choice another vault's copy of the kind has ------------------------------------------------
+
+test("a row that fits but for a choice the kind lacks is held, its version not kept, and comes in once the kind has the choice; one that doesn't fit otherwise is refused", async () => {
+  const t = fakeEnv({ [KIND]: { fm: CHORE } });
+  const store = t.env.store!(KIND_DATA, KIND);
+  const versions: Record<string, number> = {};
+  const held: string[] = [];
+  const take = (fields: Record<string, string | string[]>, ...m: Opened[]) => ingest(store, { name: "chore", fields }, m, {
+    self: ME, writers: () => "accepted", now: t.env.now(), versions,
+    hold: (o, lacks) => { held.push(...lacks.map((l) => `${o.payload.t === "add" ? o.payload.r.task : ""}: ${l.field} ${l.value}`)); return true; },
+  });
+  const at = "2026-11-17T20:00";
+  const kim = msg(MAI, "Mai", { t: "add", id: "00000000000000a1", r: { task: "Sweep", who: "Kim", at }, q: 5 });
+  const r = await take(
+    SPEC.fields, kim,
+    msg(MAI, "Mai", { t: "add", id: "00000000000000a2", r: { task: "Bins", who: "Kim", minutes: "soon", at } }),
+    msg(MAI, "Mai", { t: "add", id: "00000000000000a3", r: { task: "Mop", who: "Kim\nSam", at } }),
+    msg(MAI, "Mai", { t: "add", id: "00000000000000a4", r: { task: "Dust", who: "Sam", at } }),
+  );
+  assert.deepEqual(r.added.map((x) => x.task), ["Dust"]);
+  assert.deepEqual(held, ["Sweep: who Kim"]);
+  assert.deepEqual(r.refused, ["a row from Mai: minutes isn't a number", "a row from Mai: who isn't one of Alex, Sam"], "another reason, or a value no copy of the kind could have as a choice");
+  assert.equal(versions[remoteRowId(MAI, "00000000000000a1")], undefined, "nothing kept of the held row");
+  const later = await take({ ...SPEC.fields, who: ["Alex", "Sam", "Kim"] }, kim);
+  assert.deepEqual(later.added.map((x) => [x.task, x.who]), [["Sweep", "Kim"]]);
+  assert.equal(versions[remoteRowId(MAI, "00000000000000a1")], 5);
+  // Without a place to hold it, it is refused, as before.
+  const refusing = await ingest(store, SPEC, [msg(MAI, "Mai", { t: "add", id: "00000000000000a5", r: { task: "Rake", who: "Kim", at } })], { self: ME, writers: () => "accepted", now: t.env.now(), versions });
+  assert.deepEqual([refusing.added.length, refusing.refused], [0, ["a row from Mai: who isn't one of Alex, Sam"]]);
+});
+
+/** Chore as Bo typed it, which Gizmo can change line by line. */
+const CHORE_TEXT = `---\nkind: chore\nfields:\n  task: text\n  who: [Alex, Sam]\n  minutes: number\nshare:\n  relay: ${RELAY}\n  key:\n    secret: chore-key\n---\nWho does what at home.\n`;
+
+/** Ann's Chore with Kim as a choice of who, and her rows using it read by Bo. */
+async function kimAtAnns(relay: ReturnType<typeof memoryRelay>) {
+  const vaults = await sharedVaults(2, relay);
+  const [ann, bo] = vaults;
+  bo.t.f.files.get(KIND)!.raw = CHORE_TEXT;
+  ann.t.f.files.get(KIND)!.fm = { ...SHARED, fields: { ...CHORE.fields, who: ["Alex", "Sam", "Kim"] } };
+  ann.t.changed(KIND);
+  await settle();
+  return { vaults, ann, bo };
+}
+
+test("Next asks once for each choice another vault's rows use: Enter adds it to the kind's fields as one change, the held rows come in, and Undo takes the choice out", async () => {
+  let vaults: Vault[] = [];
+  const relay = memoryRelay({ now: () => vaults[0]?.t.env.now().getTime() ?? 0 });
+  const { ann, bo, vaults: all } = await kimAtAnns(relay);
+  vaults = all;
+  for (const task of ["Bins", "Dishes"]) await ann.store.add("chore", { task, who: "Kim", at: "2026-11-18T08:00" });
+  await ann.store.add("chore", { task: "Sweep", who: "Sam", at: "2026-11-18T09:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.deepEqual((await bo.store.rows("chore")).map((r) => r.task), ["Sweep"], "a row that fits comes in at once");
+  assert.equal(Object.keys((JSON.parse(bo.t.shareState.text!) as { kinds: Record<string, { held: object }> }).kinds[KIND].held).length, 2, "the others are kept in the share file");
+  const asks = bo.t.bg.asks.list().filter((a) => a.id.startsWith("choice\n"));
+  assert.deepEqual(asks.map((a) => a.text), ["Ann's Chore rows use who “Kim”, which your Chore doesn't have; 2 rows wait."]);
+  const { answerLabel, keyAction } = await import("../src/asks.ts");
+  assert.equal(answerLabel(asks[0]), "Add Kim to Chore");
+  assert.deepEqual(["Enter", "x", "s"].map((key) => keyAction({ key, mod: false, typing: false }, asks[0])), ["answer", "dismiss", "skip"]);
+  // Read again, they ask the same once: a message given again is held once.
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.equal(bo.t.bg.asks.list().filter((a) => a.id.startsWith("choice\n")).length, 1);
+
+  const r = await bo.t.bg.settleAsk(asks[0], "answer");
+  assert.deepEqual([r.ok, r.what], [true, "Added Kim to who in Chore"]);
+  await settle();
+  assert.equal(bo.t.f.files.get(KIND)!.raw, CHORE_TEXT.replace("who: [Alex, Sam]", "who: [Alex, Sam, Kim]"), "one line of the note, the rest as typed");
+  assert.deepEqual((await bo.store.rows("chore")).map((r) => [r.task, r.who, r.line]), [["Sweep", "Sam", undefined], ["Bins", "Kim", undefined], ["Dishes", "Kim", undefined]]);
+  assert.equal(bo.t.bg.asks.list().filter((a) => a.id.startsWith("choice\n")).length, 0);
+  const entries = await bo.t.activity.list(KIND);
+  const said = entries.map((e) => `${e.actor}: ${e.what}`);
+  assert.ok(said.includes("you: Added Kim to who in Chore") && said.includes("share: Took in 2 rows from Ann"), said.join("\n"));
+
+  const { undoEntry } = await import("../src/activity.ts");
+  const added = entries.find((e) => e.what === "Added Kim to who in Chore")!;
+  assert.deepEqual(await undoEntry(added, bo.t.undoIO), { undone: 1, total: 1 });
+  assert.equal(bo.t.f.files.get(KIND)!.raw, CHORE_TEXT);
+  assert.deepEqual(bo.t.f.files.get(KIND)!.fm, SHARED);
+});
+
+test("x leaves out the rows that use a choice, now and later; s skips the ask until tomorrow; a writer not accepted isn't held", async () => {
+  let vaults: Vault[] = [];
+  const relay = memoryRelay({ now: () => vaults[0]?.t.env.now().getTime() ?? 0 });
+  const { ann, bo, vaults: all } = await kimAtAnns(relay);
+  vaults = all;
+  await ann.store.add("chore", { task: "Bins", who: "Kim", at: "2026-11-18T08:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  const ask = () => bo.t.bg.asks.list().find((a) => a.id.startsWith("choice\n"));
+  await bo.t.bg.skipAsk(ask()!.id);
+  assert.equal(ask(), undefined, "skipped");
+  bo.t.advance(24 * 3_600_000);
+  await bo.t.bg.tick();
+  await settle();
+  const r = await bo.t.bg.settleAsk(ask()!, "dismiss");
+  assert.deepEqual([r.ok, r.what], [true, "Left out 1 row with who Kim"]);
+  await settle();
+  assert.equal(ask(), undefined);
+  await ann.store.add("chore", { task: "Dishes", who: "Kim", at: "2026-11-18T09:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.deepEqual(await bo.store.rows("chore"), []);
+  assert.equal(ask(), undefined, "later rows with Kim are left out too");
+  assert.deepEqual(bo.t.notices.filter((n) => n.includes("left out")), [], "Bo chose to leave them out: nothing more is said");
+  assert.equal(bo.t.f.files.get(KIND)!.raw, CHORE_TEXT, "the kind is as it was");
+
+  // A writer Bo hasn't accepted: its row is refused, as before, and nothing is asked.
+  delete bo.t.writers[`${KIND}\n${ann.fp}`];
+  ann.t.f.files.get(KIND)!.fm = { ...SHARED, fields: { ...CHORE.fields, who: ["Alex", "Sam", "Lee"] } };
+  ann.t.changed(KIND);
+  await ann.store.add("chore", { task: "Mop", who: "Lee", at: "2026-11-18T10:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.equal(ask(), undefined);
+  assert.deepEqual(Object.keys((JSON.parse(bo.t.shareState.text!) as { kinds: Record<string, { held: object }> }).kinds[KIND].held), []);
+});
+
+test("held rows: at most 200 a kind, the longest held go first, and none kept past 30 days; another device's held rows are held by the one taking over", async () => {
+  const { HELD_MS, MAX_HELD } = await import("../src/background-share.ts");
+  assert.deepEqual([MAX_HELD, HELD_MS], [200, 30 * 86_400_000]);
+  let vaults: Vault[] = [];
+  const relay = memoryRelay({ now: () => vaults[0]?.t.env.now().getTime() ?? 0 });
+  vaults = await sharedVaults(2, relay);
+  const [ann, bo] = vaults;
+  const now = bo.t.env.now().getTime();
+  const id = (i: number) => i.toString(16).padStart(16, "0");
+  const held = Object.fromEntries(Array.from({ length: 207 }, (_, i) => {
+    const m = msg(ann.fp, "Ann", { t: "add", id: id(i + 1), r: { task: `Task ${i}`, who: "Kim", at: "2026-11-17T20:00" }, q: 1 });
+    // Five held over 30 days ago, then one every minute, the newest first.
+    const at = i < 5 ? now - HELD_MS - (i + 1) * 60_000 : now - (i - 5) * 60_000;
+    return [`${ann.fp}\n${id(i + 1)}`, { m, lacks: [{ field: "who", value: "Kim" }], at }];
+  }));
+  // Another device held them, and this one takes over background work.
+  bo.t.otherShareStates.push(JSON.stringify({ v: 1, kinds: { [KIND]: { sent: {}, v: {}, seen: {}, held } } }));
+  bo.t.device.background = false;
+  await bo.t.bg.share(KIND);
+  bo.t.device.background = true;
+  await bo.t.bg.share(KIND);
+  await settle();
+  const kept = Object.keys((JSON.parse(bo.t.shareState.text!) as { kinds: Record<string, { held: object }> }).kinds[KIND].held);
+  assert.equal(kept.length, MAX_HELD);
+  assert.ok(kept.includes(`${ann.fp}\n${id(6)}`) && kept.includes(`${ann.fp}\n${id(205)}`), "the newest held stay");
+  assert.ok(!kept.includes(`${ann.fp}\n${id(206)}`) && !kept.includes(`${ann.fp}\n${id(207)}`), "past 200, the longest held go");
+  assert.ok(!kept.includes(`${ann.fp}\n${id(1)}`), "held over 30 days: gone");
+  assert.deepEqual(bo.t.bg.asks.list().filter((a) => a.id.startsWith("choice\n")).map((a) => a.text), ["Ann's Chore rows use who “Kim”, which your Chore doesn't have; 200 rows wait."]);
+});
+
+/** How many rows a device's share file holds for a choice its Chore lacks. */
+const heldIn = (v: Vault) => Object.keys((JSON.parse(v.t.shareState.text!) as { kinds: Record<string, { held: object }> }).kinds[KIND].held).length;
+
+test("held rows that fit once the choice is added, but come past their writer's hourly cap, stay held and come in after the hour", async () => {
+  let vaults: Vault[] = [];
+  const relay = memoryRelay({ now: () => vaults[0]?.t.env.now().getTime() ?? 0 });
+  const { ann, bo, vaults: all } = await kimAtAnns(relay);
+  vaults = all;
+  for (const task of ["Bins", "Dishes"]) await ann.store.add("chore", { task, who: "Kim", at: "2026-11-18T08:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  const ask = bo.t.bg.asks.list().find((a) => a.id.startsWith("choice\n"))!;
+  // Bo took in all the rows of Ann's he may this hour; his device reads its share file again as it takes over.
+  const state = JSON.parse(bo.t.shareState.text!);
+  state.kinds[KIND].hour[ann.fp] = [bo.t.env.now().getTime(), MAX_PER_HOUR];
+  bo.t.shareState.text = JSON.stringify(state);
+  bo.t.device.background = false;
+  await bo.t.bg.share(KIND);
+  bo.t.device.background = true;
+  assert.ok((await bo.t.bg.settleAsk(ask, "answer")).ok);
+  await settle();
+  assert.deepEqual(await bo.store.rows("chore"), [], "past the cap, nothing comes in yet");
+  assert.equal(heldIn(bo), 2, "still held");
+  bo.t.advance(3_600_000);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.deepEqual((await bo.store.rows("chore")).map((r) => r.task), ["Bins", "Dishes"]);
+  assert.equal(heldIn(bo), 0);
+});
+
+test("where another device runs background work, gizmod say, Next here asks about the rows it holds: Enter adds the choice and they come in there; x leaves them out there too", async () => {
+  let vaults: Vault[] = [];
+  const relay = memoryRelay({ now: () => vaults[0]?.t.env.now().getTime() ?? 0 });
+  const { ann, bo, vaults: all } = await kimAtAnns(relay);
+  vaults = all;
+  ann.t.f.files.get(KIND)!.fm = { ...SHARED, fields: { ...CHORE.fields, who: ["Alex", "Sam", "Kim", "Lee"] } };
+  ann.t.changed(KIND);
+  await settle();
+  await ann.store.add("chore", { task: "Bins", who: "Kim", at: "2026-11-18T08:00" });
+  await ann.store.add("chore", { task: "Dishes", who: "Lee", at: "2026-11-18T09:00" });
+  await ann.t.bg.share(KIND);
+  // Bo's gizmod runs background work: it holds both rows, and has no Next to ask in.
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.equal(heldIn(bo), 2);
+  // Bo's laptop: Obsidian, with the same notes and plugin files, by sync.
+  const laptop = fakeBackground({ [KIND]: { fm: SHARED } });
+  laptop.f.files.get(KIND)!.raw = CHORE_TEXT;
+  laptop.writers[`${KIND}\n${ann.fp}`] = { name: "Ann", state: "accepted", at: 0 };
+  laptop.device.background = false;
+  laptop.otherShareStates.push(bo.t.shareState.text!);
+  await laptop.bg.start();
+  await laptop.bg.tick();
+  await settle();
+  const asks = () => laptop.bg.asks.list().filter((a) => a.id.startsWith("choice\n"));
+  assert.deepEqual(asks().map((a) => a.text), [
+    "Ann's Chore rows use who “Kim”, which your Chore doesn't have; 1 row waits.",
+    "Ann's Chore rows use who “Lee”, which your Chore doesn't have; 1 row waits.",
+  ]);
+  const [kim, lee] = asks();
+  const added = await laptop.bg.settleAsk(kim, "answer");
+  assert.deepEqual([added.ok, added.what], [true, "Added Kim to who in Chore"]);
+  // The kind note syncs to gizmod, which takes in the row that waited for Kim.
+  const note = laptop.f.files.get(KIND)!;
+  Object.assign(bo.t.f.files.get(KIND)!, { raw: note.raw, fm: note.fm });
+  bo.t.changed(KIND);
+  await settle();
+  assert.deepEqual((await bo.store.rows("chore")).map((r) => [r.task, r.who]), [["Bins", "Kim"]]);
+
+  const left = await laptop.bg.settleAsk(lee, "dismiss");
+  assert.deepEqual([left.ok, left.what], [true, "Left out 1 row with who Lee"]);
+  await settle();
+  assert.deepEqual(asks().map((a) => a.text), []);
+  // The laptop's share file syncs to gizmod, which refuses those rows from then on.
+  bo.t.otherShareStates.push(laptop.shareState.text!);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.equal(heldIn(bo), 0);
+  await ann.store.add("chore", { task: "Mop", who: "Lee", at: "2026-11-18T10:00" });
+  await ann.t.bg.share(KIND);
+  await bo.t.bg.share(KIND);
+  await settle();
+  assert.equal(heldIn(bo), 0, "a later row with Lee is left out too");
+  assert.deepEqual((await bo.store.rows("chore")).map((r) => r.task), ["Bins"]);
+});

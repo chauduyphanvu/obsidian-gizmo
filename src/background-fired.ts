@@ -4,7 +4,18 @@ import type { BackgroundEnv } from "./background.ts";
  * What an alert with `then` ran for (whether its value condition held, or which rows matched), where
  * a rhythm got to, an app's pause, or until when an ask is skipped here.
  */
-export type Fired = { on: boolean } | { rows: string[] } | { decided: number } | { paused: number; reason: string; told?: true } | { skipped: number };
+export type Fired = { on: boolean } | { rows: string[] } | Decided | { paused: number; reason: string; told?: true } | { skipped: number };
+
+/**
+ * Where a rhythm got to: the deadline it last decided, and while away days that still run cover
+ * some of its windows, the point before the first of them, where it decides from again; and when
+ * it was first checked, before which no window of it ever asks.
+ */
+export interface Decided {
+  decided: number;
+  held?: number;
+  since?: number;
+}
 
 /** The version of what alerts ran for, as kept on disk. */
 const FIRED_VERSION = 2;
@@ -67,6 +78,18 @@ export class FiredStore {
     this.save();
   }
 
+  /**
+   * When a rhythm, by its key, was first checked on any device; undefined when no device kept it, or
+   * one kept it from before this was noted.
+   */
+  async firstChecked(key: string): Promise<number | undefined> {
+    const kept = [await this.state(), ...await this.otherFired()].flatMap((fired) => {
+      const v = fired[key];
+      return v && "decided" in v ? [v] : [];
+    });
+    return earliest(kept);
+  }
+
   /** What the other devices kept of their alerts and rhythms, in a version this one knows. */
   private async otherFired(): Promise<Record<string, Fired>[]> {
     const texts = await this.env.otherTriggers?.().catch(() => []) ?? [];
@@ -122,8 +145,17 @@ export function carryOver(mine: Record<string, Fired>, others: readonly Record<s
     for (const [key, value] of Object.entries(fired)) {
       if (!("decided" in value) || typeof value.decided !== "number") continue;
       const had = out[key];
-      if (!had || !("decided" in had) || had.decided < value.decided) out[key] = { decided: value.decided };
+      const both = had && "decided" in had ? earliest([had, value]) : value.since;
+      const since = typeof both === "number" ? { since: both } : {};
+      if (!had || !("decided" in had) || had.decided < value.decided) out[key] = { decided: value.decided, ...(typeof value.held === "number" && { held: value.held }), ...since };
+      else out[key] = { decided: had.decided, ...(had.held !== undefined && { held: had.held }), ...since };
     }
   }
   return out;
+}
+
+/** The earliest first check of a rhythm's kept points; undefined when one has none. */
+function earliest(kept: readonly Decided[]): number | undefined {
+  if (!kept.length || kept.some((v) => typeof v.since !== "number")) return undefined;
+  return Math.min(...kept.map((v) => v.since!));
 }

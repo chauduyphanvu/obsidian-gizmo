@@ -1,19 +1,25 @@
 import { textOf } from "./text.ts";
 import { handler } from "./handler.ts";
 import { PolicyModal } from "./policy-command.ts";
-import { ItemView, MarkdownView, Modal, Notice, parseYaml, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
+import { ItemView, MarkdownView, Modal, Notice, TFile, parseYaml, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import { dryLines } from "./background-shortcuts.ts";
 import { openActivity, when } from "./activity-view.ts";
 import { blockKey, parseHosted } from "./hosted.ts";
-import { copyShortcutLink } from "./link-command.ts";
+import { logFileParts, logFolder } from "./ledger.ts";
+import { listsOf, readMark } from "./ledger-store.ts";
+import { askToTrash, copyShortcutLink } from "./link-command.ts";
 import type GizmoPlugin from "./main.ts";
 import { mapCanvas } from "./map-canvas.ts";
-import { ASK_GROUPS, buildMap, gizmoBlocks, writersOf, type AppSummary, type Ask, type MapApp, type MapEmbed, type MapLens, type VaultMap } from "./map.ts";
+import {
+  ASK_GROUPS, buildMap, dataLeftBehind, gizmoBlocks, withoutSyncCopies, writersOf, type AppSummary, type Ask, type DataLeft, type MapApp, type MapEmbed, type MapLens, type VaultMap,
+} from "./map.ts";
 import { writersOf as storedWriters } from "./stored.ts";
 import { describePermission } from "./permissions.ts";
-import { basename } from "./store.ts";
+import { basename, dataPathOf } from "./store.ts";
+import { vaultFrontmatter, vaultStorePath } from "./host.ts";
 import { dayIn } from "./time.ts";
 import { isFigure } from "./panel.ts";
+import { trashDataLeft } from "./vault-ops.ts";
 
 export const MAP_VIEW = "gizmo-map";
 
@@ -32,6 +38,8 @@ export class MapView extends ItemView {
   private note: string | undefined;
   private query = "";
   private timer: number | undefined;
+  /** Draws the map again when an app note that went stops waiting for a sync's rename to bring it back. */
+  private leftTimer: number | undefined;
   private rendering = 0;
 
   constructor(leaf: WorkspaceLeaf, plugin: GizmoPlugin) {
@@ -65,6 +73,7 @@ export class MapView extends ItemView {
 
   async onClose(): Promise<void> {
     window.clearTimeout(this.timer);
+    window.clearTimeout(this.leftTimer);
   }
 
   private schedule(): void {
@@ -107,7 +116,114 @@ export class MapView extends ItemView {
     const inNotes = box.createDiv();
     this.drawInNotes(inNotes, map);
     this.drawShared(box, apps);
+    void this.drawLeft(box.createDiv(), run, map.embeds).catch(() => {});
     this.drawCaptureKeys(box);
+  }
+
+  /**
+   * Data notes and log folders Gizmo made that no app, kind, `store:` or gizmo block allowed points
+   * at any more, each with Open and Move to trash.
+   */
+  private async drawLeft(el: HTMLElement, run: number, embeds: MapEmbed[]): Promise<void> {
+    const bg = this.plugin.background;
+    if (!bg) return;
+    const { vault, metadataCache } = this.app;
+    const marked = vault.getMarkdownFiles().filter((f) => readMark(metadataCache.getFileCache(f)?.frontmatter) !== undefined).map((f) => f.path);
+    const logged = vault.getAllFolders().filter((f) => f.name === "log" && f.path.endsWith("/log") && f.children.some((c) => c instanceof TFile && logFileParts(c.path)))
+      .map((f) => `${f.path.slice(0, -"/log".length)}.md`);
+    const kept = bg.dataNotes();
+    for (const path of await this.blockStores(embeds)) kept.paths.add(path);
+    window.clearTimeout(this.leftTimer);
+    if (kept.until !== undefined) this.leftTimer = window.setTimeout(() => this.render(), Math.max(0, kept.until - Date.now()) + 1000);
+    const ledger = this.plugin.dataLayer.ledger;
+    const appOf = new Map(bg.list().map((a) => [a.dataPath, a.path]));
+    const frontmatter = vaultFrontmatter(this.app);
+    const left = await withoutSyncCopies(
+      dataLeftBehind(marked, logged, kept.paths, (path) => vault.getFileByPath(path) !== null),
+      kept.paths,
+      async (dataPath, paths) => {
+        const app = appOf.get(dataPath);
+        return ledger ? ledger.copiesOf(dataPath, paths, (app === undefined ? undefined : frontmatter(app)) ?? {}) : [];
+      },
+    );
+    const shown = await Promise.all(left.map(async (d) => ({ ...d, ...(await this.leftSize(d)) })));
+    if (run !== this.rendering || !shown.length) return;
+    el.createEl("h4", { text: "Data with no app" });
+    el.createDiv({ cls: "gz-muted", text: "Gizmo kept these for an app or kind that is gone. Bases, Dataview and search still count their rows." });
+    const now = new Date();
+    for (const d of shown) {
+      const card = el.createDiv({ cls: "gz-card gz-map-app gz-map-left" });
+      const head = card.createDiv({ cls: "gz-map-app-head" });
+      if (d.note) this.link(head, d.dataPath, basename(d.dataPath), "gz-title");
+      else head.createSpan({ cls: "gz-title", text: basename(d.dataPath) });
+      const actions = head.createDiv({ cls: "gz-map-actions" });
+      if (d.note) actions.createEl("button", { text: "Open" }).addEventListener("click", () => void this.app.workspace.openLinkText(d.dataPath, "", false));
+      actions.createEl("button", { text: "Move to trash" }).addEventListener("click", handler(() => this.trashLeft(d, d.rows)));
+      const what = d.note && d.log ? "The data note and its event log" : d.note ? "The data note" : `The event log in ${logFolder(d.dataPath)}`;
+      card.createDiv({ cls: "gz-muted", text: `${what}: ${d.rows} ${d.rows === 1 ? "row" : "rows"}${d.at ? `, last changed ${when(d.at, now)}` : ""}` });
+    }
+  }
+
+  /** The data notes that gizmo blocks you allowed keep in a note of their own choosing (`store`). */
+  private async blockStores(embeds: MapEmbed[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const embed of embeds) {
+      const file = this.app.vault.getFileByPath(embed.hostPath);
+      const source = file ? gizmoBlocks(await this.app.vault.cachedRead(file)).find((b) => blockKey(embed.hostPath, b) === embed.key) : undefined;
+      let block: ReturnType<typeof parseHosted> | undefined;
+      try {
+        block = source === undefined ? undefined : parseHosted(parseYaml(source));
+      } catch {
+        continue;
+      }
+      const store = block && "kind" in block && block.kind === "embed" ? block.definition.store : undefined;
+      if (typeof store === "string") out.push(dataPathOf(store, embed.hostPath, vaultStorePath(this.app)));
+    }
+    return out;
+  }
+
+  /** How many rows data left behind holds, as its log folds them or, with no log, as its note holds them; and when one of its files last changed. */
+  private async leftSize(d: DataLeft): Promise<{ rows: number; at: number }> {
+    const vault = this.app.vault;
+    const note = vault.getFileByPath(d.dataPath);
+    const lists = d.log
+      ? (await this.plugin.dataLayer.ledger?.state(d.dataPath, {}).catch(() => undefined))?.lists.values()
+      : note && Object.values(listsOf(this.app.metadataCache.getFileCache(note)?.frontmatter).lists);
+    const rows = [...(lists ?? [])].reduce((n, l) => n + l.rows.length, 0);
+    const files = [note, ...(vault.getFolderByPath(logFolder(d.dataPath))?.children ?? [])].filter((f): f is TFile => f instanceof TFile);
+    return { rows, at: Math.max(0, ...files.map((f) => f.stat.mtime)) };
+  }
+
+  /** Moves data left behind to the trash, the note and its log folder together, once the person says so. */
+  private async trashLeft(d: DataLeft, rows: number): Promise<void> {
+    const { vault, metadataCache, fileManager } = this.app;
+    const name = basename(d.dataPath);
+    const lines = [
+      ...(d.note ? [`${name}, with ${rows} ${rows === 1 ? "row" : "rows"}`] : []),
+      ...(d.log ? [`Its event log, ${logFolder(d.dataPath)}`] : []),
+    ];
+    const note = "No app, kind or store key points at it any more. Your trash setting says where it goes, and you can bring it back from there.";
+    if (!(await askToTrash(this.app, `Move ${name} to the trash?`, lines, note, "Move to trash"))) return;
+    // An app may have come back for it while the window was open.
+    if (this.plugin.background?.dataNotes().paths.has(d.dataPath)) return void new Notice(`${name} belongs to an app again; nothing was moved`);
+    const moved = await trashDataLeft({
+      marked: (path) => {
+        const f = vault.getFileByPath(path);
+        return !!f && readMark(metadataCache.getFileCache(f)?.frontmatter) !== undefined;
+      },
+      children: (folder) => vault.getFolderByPath(folder)?.children.map((c) => ({ path: c.path, folder: !(c instanceof TFile) })),
+      trash: async (path) => {
+        const f = vault.getAbstractFileByPath(path);
+        if (f) await fileManager.trashFile(f);
+      },
+    }, d.dataPath).catch((e: Error) => {
+      new Notice(`Couldn't move ${name} to the trash: ${e.message}`);
+      return undefined;
+    });
+    if (!moved) return;
+    const kept = d.log && !moved.some((p) => p !== d.dataPath) ? ` ${logFolder(d.dataPath)} holds files Gizmo didn't make, so it stays.` : "";
+    new Notice(moved.length ? `Moved ${moved.join(" and ")} to the trash.${kept}` : `Nothing was moved: ${name} has changed since.${kept}`);
+    this.render();
   }
 
   /** Each shared kind with the writers this vault decided about: Remove ends what comes from one; what came stays. */

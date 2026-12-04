@@ -2,12 +2,14 @@
  * The side sheet of an app in its own tab: a row, card, bar or day picked in the app opens here,
  * beside it, rather than as a detail under the rows. It shows what was picked (its name, its detail
  * sentence or value, and a record's fields, edited in place where its panel edits them), the panels
- * that read the pick, and the record's actions. A row of one of the app's own saved lists can also
- * be moved in time and deleted here. One per app; the controller moves the panels in and out, and
- * this draws the rest. It sits in the app's shell but is placed against the tab's content box, so it
- * stays where it is while the app scrolls under it.
+ * that read the pick, and the record's actions; for a bar, day or slice, the rows behind it. A row
+ * of one of the app's own saved lists can also be moved in time and deleted here. One per app; the
+ * controller moves the panels in and out, and this draws the rest. It sits in the app's shell but
+ * is placed against the tab's content box, so it stays where it is while the app scrolls under it.
  */
 import { getPath, toNumber, type Row } from "./data.ts";
+import type { Explanation } from "./explain.ts";
+import { drawParts, howWords } from "./explain-view.ts";
 import { display, labelOf } from "./format.ts";
 import { stableJson } from "./hash.ts";
 import { SHEET_PAD, sheetWidth } from "./layout.ts";
@@ -18,7 +20,7 @@ import { rowsAreSaved } from "./sources/registry.ts";
 import { minuteIn, stampOf, toTime, wallTime } from "./time.ts";
 import { sayBelow } from "./views/addline.ts";
 import { itemText } from "./views/board.ts";
-import { busy, detailText, noteLink, pickOf, rovingItems, rowNote, seriesNames } from "./views/common.ts";
+import { busy, detailText, noteLink, pickAt, pickOf, rovingItems, rowNote, seriesNames } from "./views/common.ts";
 import type { PanelCtx, SheetPick } from "./views/registry.ts";
 import { fieldBox, listItem, rowAction, rowFields } from "./views/rows.ts";
 
@@ -31,6 +33,10 @@ export interface Opened {
   p: Panel;
   ctx: PanelCtx;
   pick: SheetPick;
+  /** For a bar, day or slice: the rows behind it, from the load its panel shows; absent where they can't be told. */
+  behind?: Explanation;
+  /** Opens the Explain page of the bar, day or slice shown, where it has one figure. */
+  explain?: () => void;
 }
 
 interface Shown extends Opened {
@@ -39,6 +45,8 @@ interface Shown extends Opened {
   /** What shows the row's new values in each field. */
   fields: ((row: Row) => void)[];
   title: HTMLElement;
+  /** The rows behind a bar, day or slice as drawn, and what they were drawn from. */
+  rows?: { el: HTMLElement; from: string };
 }
 
 export class Sheet {
@@ -79,10 +87,11 @@ export class Sheet {
     const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
     const items = step ? rovingItems(s.pick.el) : [];
     const i = items.indexOf(s.pick.el);
-    const next = i < 0 ? undefined : items[i + step] as HTMLElement | undefined;
+    const next = i < 0 ? undefined : items[i + step];
     if (!next) return;
     e.preventDefault();
-    next.click();
+    // Not a click: a bar or a day of the year is an SVG element, which has none.
+    pickAt(next);
   }
 
   /** The panel whose pick the sheet shows, by its key; undefined while it is closed. */
@@ -165,9 +174,10 @@ export class Sheet {
     const s = this.shown;
     if (!s) return;
     if (shapeOf(o) !== s.shape) return this.draw(o);
-    Object.assign(s, { p: o.p, ctx: o.ctx, pick: o.pick });
+    Object.assign(s, { p: o.p, ctx: o.ctx, pick: o.pick, behind: o.behind, explain: o.explain });
     for (const show of s.fields) show(o.pick.row);
     this.fill();
+    this.drawBehind();
   }
 
   /** Slides the sheet away, keeping what it shows while it goes; returns what it showed, or undefined when it was closed. */
@@ -246,6 +256,52 @@ export class Sheet {
     }
     this.shown = { ...o, shape: shapeOf(o), fields, title };
     this.fill();
+    this.drawBehind();
+  }
+
+  /**
+   * Last, the rows behind a bar, day or slice, as Explain shows a figure's: what each adds, its time
+   * and its other fields, with Delete on each row the app may change; then Explain, for what moved
+   * it. Drawn again only when they change, so a resize keeps the focus where it is; the focus in
+   * them goes to the sheet, for its keys.
+   */
+  private drawBehind(): void {
+    const s = this.shown!;
+    const e = s.behind;
+    const from = e ? stableJson([e.value, e.left, e.parts.map((x) => [x.key, x.row])]) : "";
+    if ((s.rows?.from ?? "") === from) return;
+    const focused = !!s.rows?.el.contains(this.el.ownerDocument.activeElement);
+    s.rows?.el.remove();
+    s.rows = undefined;
+    if (e) {
+      // A page's look, at the sheet's width: the panel's format for the group's figure.
+      const el = this.body.createDiv({ cls: "gizmo gz-explain gz-sheet-rows" });
+      el.createDiv({ cls: "gz-explain-how", text: e.parts.length || e.left ? howWords(e, s.p) : "No rows." });
+      drawParts(el.createDiv({ cls: "gz-explain-rows" }), { ...s.p, field: e.field }, s.ctx.now, e, { remove: (x) => this.deletes(x.row) });
+      if (s.explain) {
+        const b = el.createDiv().createEl("button", { cls: "gz-small", text: "Explain", attr: { type: "button", title: "Where this figure comes from (=)", "aria-haspopup": "dialog" } });
+        b.addEventListener("click", () => this.shown?.explain?.());
+      }
+      s.rows = { el, from };
+    }
+    if (focused) this.el.focus({ preventScroll: true });
+  }
+
+  /**
+   * What Delete does to a row behind the bar, day or slice shown, where the app may change that row:
+   * takes it out of its list and says so under the panel, with Undo, as the sheet's own Delete does;
+   * the sheet stays, and shows the rows left.
+   */
+  private deletes(row: Row): (() => Promise<unknown>) | undefined {
+    const { p, ctx } = this.shown!;
+    if (!ctx.deleteRow || !changeable(p, ctx, row)) return undefined;
+    return async () => {
+      const text = `Deleted ${deletedName(p, row, ctx.now)}`;
+      // The panel as it is drawn now: a resize draws its bars again.
+      const panel = this.shown?.pick.el.closest<HTMLElement>(".gz-panel");
+      const done = await ctx.deleteRow!(row);
+      if (done && panel?.isConnected) sayBelow(panel, ctx, text, done.entry);
+    };
   }
 
   /**
@@ -338,9 +394,13 @@ export function deleteFocused(el: HTMLElement): boolean {
 }
 
 function ownRow(o: Opened): boolean {
-  const { p, ctx, pick } = o;
-  if (!pick.record || ctx.readOnly || !rowsAreSaved(p.source) || ctx.rowsWritable?.() === false || theirsOf(o)) return false;
-  return rowIdOf(pick.row) !== undefined || typeof (pick.row as Record<symbol, unknown>)[ROW_INDEX] === "number";
+  return o.pick.record && changeable(o.p, o.ctx, o.pick.row);
+}
+
+/** A row of one of the app's own saved lists, or of a kind it may change, as it is now, that isn't someone else's. */
+function changeable(p: Panel, ctx: PanelCtx, row: Row): boolean {
+  if (ctx.readOnly || !rowsAreSaved(p.source) || ctx.rowsWritable?.() === false || ctx.theirs?.(row)) return false;
+  return rowIdOf(row) !== undefined || typeof (row as Record<symbol, unknown>)[ROW_INDEX] === "number";
 }
 
 /** Why the record shown isn't this vault's to change: someone else wrote it, in a shared kind. */
@@ -396,6 +456,9 @@ function whenBox(box: HTMLElement, ctx: PanelCtx, row: Row, label: string): (row
   return show;
 }
 
+/** Ids Gizmo keeps on a kind's rows, which name nothing a person would know the row by. */
+const KIND_IDS = new Set(["imported", "matched", "writer"]);
+
 /**
  * A row as the notice that it was deleted names it: as its list's item or its card says it, else
  * its first few values as the sheet shows them, and its time only when it has nothing else.
@@ -407,7 +470,7 @@ function deletedName(p: Panel, row: Row, now: Date): string {
     const v = getPath(row, f);
     return v === undefined || v === null || v === "" ? [] : [display(p, f, v, now, "text")];
   });
-  const words = values(rowFields(p, row).map(([f]) => f).filter((f) => f !== "at")).slice(0, 3);
+  const words = values(rowFields(p, row).map(([f]) => f).filter((f) => f !== "at" && !(p.kind && KIND_IDS.has(f)))).slice(0, 3);
   return (words.length ? words : values(["at"])).join(" · ") || "a row";
 }
 
@@ -440,7 +503,7 @@ function firstText(p: Panel, row: Row, fields: string[], now: Date): string {
 }
 
 /** A day, bar or slice by what it stands for: its date, or its category as the panel shows it. */
-function xText(p: Panel, row: Row, now: Date): string | undefined {
+export function xText(p: Panel, row: Row, now: Date): string | undefined {
   const x = p.group ?? p.x;
   if (x === undefined) return undefined;
   const v = getPath(row, x);
