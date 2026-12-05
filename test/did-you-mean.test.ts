@@ -21,6 +21,8 @@ test("an unknown view one typo away from a view says which; otherwise every view
   assert.deepEqual(errors({ panels: [{ view: "tabel", source: "s" }] }), ['panel 1: "tabel" isn\'t a view (did you mean table?)']);
   assert.deepEqual(errors({ panels: [{ view: "gauge" }] }), [`panel 1: view must be one of ${VIEW_DEFS.map((d) => d.id).join(", ")}`]);
   assert.deepEqual(checkPanel({ view: "nubmer", source: "s" }, true).errors, ['"nubmer" isn\'t a view (did you mean number?)']);
+  // The key itself mistyped: no view is there, and the key that is says what it meant.
+  assert.deepEqual(errors({ panels: [{ veiw: "number", source: "s" }] }), ['panel 1: unknown key "veiw" (did you mean view?)']);
 });
 
 test("a key the view doesn't take names the few views it works on", () => {

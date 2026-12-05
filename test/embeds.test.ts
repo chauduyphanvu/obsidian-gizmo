@@ -316,6 +316,21 @@ test("source: this is one row, the note's properties, and follows the note", asy
   assert.equal(resolvePanel(r.spec!.panels[0], { this: { pages: 10 } }).panel!.max, 10);
 });
 
+test("a progress whose max reads a $this property the note doesn't have says so, rather than measuring against 100", async () => {
+  const budget = {
+    app: "Know where the month lands",
+    limit: 2500,
+    panels: [{ view: "progress", title: "Against my limit", source: "spend", field: "amount", agg: "sum", max: "$this.limit", format: "$0,0" }],
+  };
+  const notes = { "Apps/Budget.md": { fm: budget }, "Apps/Budget data.md": { fm: { spend: [{ amount: 166, at: "2026-11-18T08:00" }] } } };
+  const t = embed({ app: "[[Budget]]" }, notes, { grants: { "Apps/Budget.md": [] } });
+  await settle();
+  assert.equal(text(t.root.querySelector(".gz-view-progress")).includes("Over the limit"), false, "no alarm against a limit nobody set");
+  assert.match(text(t.root.querySelector(".gz-view-progress")), /max reads \$this\.limit, and this note has no limit property/);
+  const r = readSpec({ app: "", view: "progress", source: "this", field: "page", max: "$this.pages" }, { path: HOST, host: {} })!;
+  assert.deepEqual(resolvePanel(r.spec!.panels[0], { this: {} }).errors, ["max reads $this.pages, and this note has no pages property: add it to the note's properties"]);
+});
+
 test("an embed of an app runs as that app: its grants, its data note, only the panels named", async () => {
   const meds = {
     app: "Log when I take my meds",

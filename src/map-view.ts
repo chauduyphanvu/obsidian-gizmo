@@ -15,7 +15,7 @@ import {
 } from "./map.ts";
 import { writersOf as storedWriters } from "./stored.ts";
 import { describePermission } from "./permissions.ts";
-import { basename, dataPathOf } from "./store.ts";
+import { basename, dataPathOf, isKind } from "./store.ts";
 import { vaultFrontmatter, vaultStorePath } from "./host.ts";
 import { dayIn } from "./time.ts";
 import { isFigure } from "./panel.ts";
@@ -321,7 +321,9 @@ export class MapView extends ItemView {
   private drawWriters(box: HTMLElement, note: string, apps: ReturnType<NonNullable<GizmoPlugin["background"]>["list"]>, activity: Awaited<ReturnType<GizmoPlugin["activity"]["list"]>>): void {
     const card = box.createDiv({ cls: "gz-card gz-map-writers" });
     card.createDiv({ cls: "gz-title", text: `Apps that can change ${basename(note)}` });
-    const writers = writersOf(note, apps, activity, (scope, path) => this.plugin.dataLayer.inScope(scope, path));
+    // A kind's rows are what its note shows, though they are kept in its data note.
+    const kind = isKind(vaultFrontmatter(this.app)(note)) ? apps.find((a) => a.path === note)?.dataPath : undefined;
+    const writers = writersOf(note, apps, activity, (scope, path) => this.plugin.dataLayer.inScope(scope, path), kind);
     const embedded = Object.keys(this.plugin.store.grants).filter((k) => k.startsWith(`${note}#`));
     if (!writers.length && !embedded.length) card.createDiv({ cls: "gz-muted", text: "None: no app's keys let it change this note, and the log has no change to it." });
     const ul = card.createEl("ul");

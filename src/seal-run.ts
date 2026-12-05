@@ -117,11 +117,24 @@ export async function lastSealed(host: SealHost, dataPath: string, device: strin
 export async function extractOf(host: SealHost, dataPath: string, kind: { name: string; list: string; fields: { name: string; label: string }[] }, rows: readonly Row[], now: number): Promise<Extract> {
   const logs = await logsOf(host, dataPath);
   const chains = (await chainsOf(host, dataPath)).map((c) => c.seals).filter((s) => s.length);
-  const shown = rows.flatMap((row) => {
+  // A row the data note held before Gizmo kept its logs (base.json) has no event a seal covers.
+  const added = new Set<string>();
+  for (const text of Object.values(logs)) {
+    for (const line of text.split("\n")) {
+      try {
+        const e = JSON.parse(line) as { op?: unknown; l?: unknown; row?: unknown };
+        if (e?.op === "add" && e.l === kind.list && typeof e.row === "string") added.add(e.row);
+      } catch {
+        // not an event
+      }
+    }
+  }
+  const ids = rows.flatMap((row) => {
     const id = rowIdOf(row);
     return id === undefined ? [] : [{ id, row: { ...row } }];
   });
-  return { kind: kind.name, fields: kind.fields, rows: shown, list: kind.list, logs, chains, made: now, lateMs: LATE_MS };
+  const shown = ids.filter((r) => added.has(r.id));
+  return { kind: kind.name, fields: kind.fields, rows: shown, earlier: ids.length - shown.length, list: kind.list, logs, chains, made: now, lateMs: LATE_MS };
 }
 
 /** A token as bytes, for a tool that checks its signature (`openssl ts -verify`). */

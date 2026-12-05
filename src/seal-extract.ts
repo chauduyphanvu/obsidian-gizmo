@@ -17,6 +17,8 @@ export interface Extract {
   fields: { name: string; label: string }[];
   /** The rows shown, each with its id in the ledger. */
   rows: { id: string; row: Row }[];
+  /** Rows left out: the data note held them before its logs began, so no seal covers them. */
+  earlier: number;
   /** The list the rows are in, as the logs name it. */
   list: string;
   /** Every log file by name: its text as it was when the extract was made. */
@@ -251,6 +253,11 @@ function shown(v: unknown): string {
 }
 
 /** The extract as one HTML file. */
+/** The rows an extract leaves out, said for its page and for the notice that it was made. */
+export function earlierWords(n: number): string {
+  return n === 1 ? "1 row from before its logs began isn't here, since no seal covers it" : `${n} rows from before its logs began aren't here, since no seal covers them`;
+}
+
 export function extractPage(x: Extract): string {
   const data = JSON.stringify(x).replace(/</g, "\\u003c");
   const head = ["When", ...x.fields.map((f) => f.label), "Proof"].map((h) => `<th>${esc(h)}</th>`).join("");
@@ -268,7 +275,7 @@ export function extractPage(x: Extract): string {
 </head>
 <body>
 <h1>${esc(x.kind)}</h1>
-<div class="meta">${x.rows.length} ${x.rows.length === 1 ? "row" : "rows"} · made ${made} UTC · this file loads nothing and sends nothing</div>
+<div class="meta">${x.rows.length} ${x.rows.length === 1 ? "row" : "rows"}${x.earlier ? ` · ${earlierWords(x.earlier)}` : ""} · made ${made} UTC · this file loads nothing and sends nothing</div>
 <noscript><div id="unchecked">This viewer doesn't run this file's check, so it hasn't been verified. Open the file in a web browser.</div></noscript>
 <div id="verdict">Checking this file…</div>
 <ul id="problems"></ul>

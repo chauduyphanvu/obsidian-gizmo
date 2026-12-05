@@ -4,7 +4,7 @@ import {
 import { handler } from "./handler.ts";
 import { undoMessage } from "./activity.ts";
 import { copyText } from "./host.ts";
-import { captureLine, completed, parseLine, plannedText, receipt, whenText, type CaptureTarget, type Parsed } from "./capture.ts";
+import { captureLine, completed, fallbackHint, parseLine, plannedText, receipt, whenText, type CaptureTarget, type Parsed } from "./capture.ts";
 import { frozen, rowLineText } from "./row-lines.ts";
 import { parseWhatIf, whatIfLine } from "./ahead.ts";
 import { askLine } from "./ask.ts";
@@ -189,7 +189,7 @@ export class LineBox {
     const offered = whatIf ? [] : this.choices();
     if (offered.length) {
       this.hint.toggleClass("gz-error-text", false);
-      this.hint.setText(`No shortcut is called that · Enter: ${offered[0].label}`);
+      this.hint.setText(fallbackHint(parsed, offered[0].label));
       for (const c of offered) {
         this.chips.createEl("button", { cls: "gz-small gz-capture-chip gz-capture-open", text: c.label }).addEventListener("click", () => {
           c.run();

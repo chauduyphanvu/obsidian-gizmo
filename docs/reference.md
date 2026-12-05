@@ -89,7 +89,7 @@ Run **Gizmo: New app from the gallery** to copy an app, its components and its k
 | Practice | Save how many minutes you practise. Compare this week with the last week, and see a chart against your goal. It is three lines on the Tracker kit. |
 | Budget | See where the month will land: what you spent, plus the bills planned for the rest of it. Gizmo tells you when that total passes your limit, before you spend it. The limit is the `limit` property of the note. The charges of a bank export wait on a card in the app until you check them. |
 | Bills and renewals | Each bill is a planned row of Spend, and each renewal a planned row of Renewal, with its deadline and the day to start. See the bills of the next 30 days and of a year, bill by bill, and each bill whose charge cost more than you planned, whatever name the bank gave the charge. **Next** asks about a bill that nothing paid and a renewal whose day to start has come. |
-| Household chores | Each chore is a row of the kind Chore, with who did it. Plan the rota as planned rows, for example `@every week from thu 20:00`, and plan each bit of upkeep with how often, such as `@every 3 months` for the furnace filter. A chore done by anyone settles its turn, and **Next** asks about a turn that nothing settled. See this week's rota, what is overdue, who did what this week and the upkeep of the next 12 months. What upkeep costs is saved in Spend, so Budget counts it. Gizmo does not plan the next time when you do one; plan it again. Each phone keeps its own log, so two people can save at the same time. |
+| Household chores | Each chore is a row of the kind Chore, with who did it. Plan the rota as planned rows, for example `@every week from thu 20:00 until 2027-03-01`, and plan each bit of upkeep with how often, such as `@every 3 months from dec 12 until 2028-01-01` for the furnace filter. A chore done by anyone settles its turn, and **Next** asks about a turn that nothing settled. See this week's rota, what is overdue, who did what this week and the upkeep of the next 12 months. What upkeep costs is saved in Spend, so Budget counts it. Gizmo does not plan the next time when you do one; plan it again. Each phone keeps its own log, so two people can save at the same time. |
 | Book finder | Search Open Library. Add a book to your shelf as a note, then set its status on its card. |
 | Project board | Move each project from idea to done on a board. See the dates of all projects on a timeline. |
 | Task inbox | Add a task from anywhere. Set a task to done in the table, and Gizmo changes the checkbox in the note of that task. **Done this week** counts the tasks with a done date (✅) in this week. |
@@ -767,7 +767,7 @@ seal: {authority: https://freetsa.org/tsr}
 
 The device that does background work also seals each sealed kind one time each day, when the kind has permission and has new lines.
 
-**The sealed extract** is one file with the logged rows, the event logs and the seals. It loads nothing and sends nothing. In a browser, it does these checks by itself:
+**The sealed extract** is one file with the logged rows, the event logs and the seals. It loads nothing and sends nothing. Rows that the data note had before Gizmo kept its logs are not in the extract, because no seal covers them. The extract and the notice say how many. In a browser, it does these checks by itself:
 
 - Each log still starts with the lines that each seal hashed, and each seal follows the seal before it.
 - Each row in the table is the row that the logs give: the event that added it, and each change after that.
@@ -815,9 +815,9 @@ Some keys operate when the app is not open:
 | `alert: ">= 5"` | Shows a notice when the value matches. On a list, `alert: {kp: ">= 5"}` tells you about each new row that matches. |
 | `pin: status` | Shows the value in the status bar, on desktop. |
 
-An alert, a `pin` or a `shortcut` can read the properties of the app note with `$this`, for example `alert: "> $this.limit"` with `limit: 2500` in the properties. This adds no permission. If the note has no `limit` property, the panel says so: "alert reads $this.limit, and this note has no limit property". A `where` on a property that the note does not have matches no row.
+An alert, a `pin` or a `shortcut` can read the properties of the app note with `$this`, for example `alert: "> $this.limit"` with `limit: 2500` in the properties. This adds no permission. If the note has no `limit` property, the panel says so: "alert reads $this.limit, and this note has no limit property". A `progress` with `max: $this.limit` says so too, and does not show a bar against 100. In a `gizmo` block, `$this` is the note that has the block. A `where` on a property that the note does not have matches no row.
 
-Background work operates only for apps that you opened one time and gave permission. It operates while Obsidian is open, or with `gizmod`. Only one device does background work at a time. In **Settings → Gizmo**, set **Background work** on or off for each device. A phone does background work only when no other device does it.
+Background work operates only for apps that you opened one time and gave permission. It operates while Obsidian is open, or with `gizmod`. Only one device does background work at a time, and each device picks the same one: gizmod first, then a computer, then a phone. **Settings → Gizmo** says which device does it. If that device is not heard from for 20 minutes, a different device starts the work. A phone does background work only when no other device does it.
 
 ## Expectations
 
@@ -1180,7 +1180,7 @@ Gizmo operates with iCloud, Syncthing and other sync services:
 - If Obsidian closes on the device that does background work, a different device starts the work immediately.
 - If two devices write a data note at the same time, a sync service can keep a copy of it beside it, for example `Aurora watch data (conflict iPhone 20261118-120000).md`, `Aurora watch data 2.md` (iCloud), `Aurora watch data (Sam's conflicted copy 2026-11-18).md` (Dropbox) or `Aurora watch data.sync-conflict-20261118-120000-ABC1234.md` (Syncthing). Bases, Dataview and search count the rows of a copy again. The app shows a card for the copies: "11 copies of Aurora watch data that a sync made; every row in them is in the logs." **Move them to trash** asks first, then moves those copies to the trash. A copy with rows that the logs do not have gets **Import** instead. **Import** adds those rows to the log, as **Import** does for a data note that you edit by hand. Gizmo looks only at notes in the folder of the data note, whose name is made from the name of the data note, and that a snapshot of Gizmo wrote. A note with logs of its own is the data note of an app, a kind or a `store`, and is never a copy. A note with a name such as `Aurora watch data 2.md` is a copy only if it holds rows that are also in the logs of the data note. It moves a copy only if it did not change after the card showed it. Only the device that does background work writes data notes. It checks this again when it writes. A device that wakes from sleep first waits a few seconds, so that it can read which device does the work now.
 
-In **Settings → Gizmo**, give the device a name. You can also set its background work there. The settings also show the other devices. Gizmo shows a warning when two devices both do background work.
+In **Settings → Gizmo**, give the device a name. The settings also say which device does background work, and show the other devices with when each was last open.
 
 A list from `record` keeps its newest 500 rows in the data note. Gizmo keeps the older rows in checkpoints beside the event log.
 

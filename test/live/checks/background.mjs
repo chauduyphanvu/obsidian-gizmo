@@ -58,7 +58,7 @@ export default async function background(t) {
     return `sightings ${r.before} → ${r.after}`;
   });
 
-  await check("an alert that turns true gives one notice and shows in Attention with a link; set back, Attention is clear", async () => {
+  await check("an alert that turns true gives one notice and shows in Attention with a link; set back, it leaves Attention", async () => {
     const r = await run(`
       const file = na.file("Apps/Space weather.md");
       const original = await app.vault.read(file);
@@ -69,7 +69,8 @@ export default async function background(t) {
       const panel = () => na.view().contentEl.querySelector(".gz-view-alerts");
       const listed = await na.until(() => panel() && na.text(panel()).includes("Kp now") && { text: na.text(panel()), links: [...panel().querySelectorAll("a")].map((a) => a.textContent) }, 5000);
       await app.vault.modify(file, original);
-      const cleared = await na.until(() => na.text(panel()).includes("Nothing needs attention.") && na.text(panel()), 8000);
+      // Other apps' alerts read live feeds (a real M7 quake trips Planet Earth's), so only this one has to go.
+      const cleared = await na.until(() => { const text = na.text(panel()); return text && !text.includes("Kp now") && text; }, 8000);
       return { notices: notices.filter((n) => n.startsWith("Space weather")), listed, cleared };`);
     expect(r.notices.length === 1 && /^Space weather: Kp now \d+\.\d\d$/.test(r.notices[0]), r);
     expect(r.listed && r.listed.links.some((l) => l.includes("Space weather")) && r.cleared, r);

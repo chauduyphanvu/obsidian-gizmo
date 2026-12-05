@@ -93,6 +93,26 @@ test("an app's own tab tells its headline when it changes, for the sidebar to sh
   assert.deepEqual(m.apps.map((a) => a.headline), ["Spent: 12", undefined], "a paused app's figure isn't shown");
 });
 
+test("the headline told is the first tab's, with its unit apart from the figure; another tab's never takes its place", async () => {
+  const { fakeEnv } = await import("./support/fakes.ts");
+  const { AppController } = await import("../src/app.ts");
+  const fm = {
+    app: "P",
+    tabs: {
+      Week: [{ view: "number", title: "Latest", source: "log", field: "minutes", agg: "last", unit: "minutes" }],
+      Year: [{ view: "number", title: "Sessions", source: "log", agg: "count" }],
+    },
+  };
+  const told: (string | undefined)[] = [];
+  const t = fakeEnv({ "Apps/P.md": { fm }, "Apps/P data.md": { fm: { log: [{ minutes: 40, at: "2026-11-18T08:00" }] } } });
+  t.env.headline = (_path, text) => { told.push(text); };
+  const c = new AppController(document.body.createDiv(), "Apps/P.md", t.env);
+  c.load();
+  await settle();
+  assert.deepEqual(told, ["Latest: 40 minutes"]);
+  c.dispose();
+});
+
 test("beside each allowed app the sidebar counts what came since the person last looked; none, or an app not allowed, shows nothing", () => {
   const app = (name: string, state: VaultMap["apps"][number]["state"]) => ({ path: `Apps/${name}.md`, name, state }) as VaultMap["apps"][number];
   const map = { apps: [app("A", "allowed"), app("B", "allowed"), app("C", "paused")], embeds: [], lenses: [] } as VaultMap;

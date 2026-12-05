@@ -528,6 +528,11 @@ function parseForm(target: CaptureTarget, tokens: Token[], now: Date): Parsed {
   return { ok: true, target, params: { ...read.params, at: atParam(read, tokens) }, at: read.at, ...(read.plan && { plan: read.plan }), next, ...rest };
 }
 
+/** Do…'s hint over what Enter opens for a line that runs nothing: a shortcut's name alone says what it still needs. */
+export function fallbackHint(parsed: Parsed, label: string): string {
+  return `${!parsed.ok && parsed.target ? parsed.error : "No shortcut is called that"} · Enter: ${label}`;
+}
+
 /**
  * Why a line whose text field took the rest of it, while fields after it stay empty, isn't run
  * where nothing shows first what it would save (a keyed capture link, gizmod's keyed /do):

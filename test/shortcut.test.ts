@@ -31,6 +31,17 @@ test("each shortcut is a command named after its app and panel; commands follow 
   assert.deepEqual(t.out.commands.map((c) => c.id), ["Apps/Meds.md:effects", "Apps/Meds.md:took-meds"]);
 });
 
+test("two shortcuts of one app with the same label are told apart in the command palette by their titles", async () => {
+  const vitals = { app: "v", panels: [
+    { view: "form", title: "Weighed in", fields: { kg: "number" }, save: "weights", label: "Log", shortcut: "weight" },
+    { view: "form", title: "Took a reading", fields: { bp: "number" }, save: "readings", label: "Log", shortcut: "reading" },
+    { view: "button", label: "Slept", save: "sleep", shortcut: "slept" },
+  ] };
+  const t = fakeBackground({ "Apps/Vitals.md": { fm: vitals } });
+  await t.bg.start();
+  assert.deepEqual(t.out.commands.map((c) => c.name), ["Vitals: Log (Took a reading)", "Vitals: Slept", "Vitals: Log (Weighed in)"]);
+});
+
 test("a button's command runs its actions without opening the app", async () => {
   const t = meds();
   await t.bg.start();

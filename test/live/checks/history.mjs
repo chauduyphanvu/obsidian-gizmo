@@ -1,6 +1,6 @@
 // A recorded app with a long history, synced in from another device: 10,080 samples over 105 days in
 // its monthly logs. Its data note keeps the newest 500, a checkpoint keeps the rest, and opening it
-// again after a restart reads only the log with the last week in it.
+// again after a restart reads only the logs with the last week in them.
 
 export default async function history(t) {
   const { check, run, expect, shot } = t;
@@ -44,7 +44,7 @@ export default async function history(t) {
     return `${r.files} monthly logs; the note keeps 500 rows; ${r.checkpoint.path.split("/").pop()} (${r.checkpoint.kb} KB)`;
   });
 
-  await check("history: after a restart, opening it again reads only the log with the last week in it", async () => {
+  await check("history: after a restart, opening it again reads only the logs with the last week in them", async () => {
     const r = await run(`
       await app.plugins.disablePlugin("gizmo");
       // Every file Gizmo reads from now on, by path.
@@ -57,12 +57,15 @@ export default async function history(t) {
         await na.open("Apps/Kp history");
         const shown = await na.until(() => /10,?080/.test(na.text()) && na.text(), 20000);
         const logs = read.filter((p) => p.startsWith("Apps/Kp history data/log/"));
-        return { shown: !!shown, logs };
+        // The checkpoint holds all but the last week (SETTLE_MS); early in a month that week starts in the last one's log.
+        const newest = Date.now() - 3_600_000;
+        const months = new Set([newest - 7 * 86_400_000, newest].map((t) => new Date(t).toISOString().slice(0, 7))).size;
+        return { shown: !!shown, logs, months };
       } finally {
         app.vault.cachedRead = cached;
       }`);
     const jsonl = r.logs.filter((p) => p.endsWith(".jsonl"));
-    expect(r.shown && jsonl.length === 1 && r.logs.some((p) => p.includes("/checkpoint-")), r);
+    expect(r.shown && jsonl.length === r.months && r.logs.some((p) => p.includes("/checkpoint-")), r);
     return `read ${r.logs.map((p) => p.split("/").pop()).join(", ")}`;
   });
 }

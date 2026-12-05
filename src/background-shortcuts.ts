@@ -536,7 +536,15 @@ export class Shortcuts {
   /** Every app's shortcuts as commands, published when that list changes. */
   publishCommands(): void {
     const list = [...this.apps.values()]
-      .flatMap((e) => [...e.shortcuts].map(([id, ps]) => ({ id: `${e.path}:${id}`, name: `${e.name}: ${labelOf(ps.panel, id)}` })))
+      .flatMap((e) => {
+        const shortcuts = [...e.shortcuts];
+        const labels = shortcuts.map(([id, ps]) => labelOf(ps.panel, id));
+        // Two forms that both say Log are two commands that read alike: each is told apart by its title.
+        return shortcuts.map(([id, ps], i) => {
+          const shared = labels.filter((l) => l === labels[i]).length > 1 && ps.panel.title !== undefined && ps.panel.title !== labels[i];
+          return { id: `${e.path}:${id}`, name: `${e.name}: ${labels[i]}${shared ? ` (${ps.panel.title})` : ""}` };
+        });
+      })
       .sort((a, b) => a.id.localeCompare(b.id));
     const json = JSON.stringify(list);
     if (json === this.commands) return;

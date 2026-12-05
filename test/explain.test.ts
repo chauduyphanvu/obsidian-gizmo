@@ -285,6 +285,17 @@ test("the window: a target solves each knob, and Keep sets it", async () => {
   assert.equal(text(el.querySelector(".gz-explain-head .gz-big")), "$810.00");
 });
 
+test("the window: Pull it to offers the figure as typed, without the noise of adding cents", async () => {
+  const p = panel(LANDS);
+  const cents = [0.1, 0.2, 0];
+  const rows = PLANS.map((r, i) => Object.defineProperty({ ...r, amount: cents[i] }, ROW_ID, { value: (r as Record<symbol, string>)[ROW_ID] }));
+  const el = document.createElement("div");
+  await drawExplain(el, sourceOf(p, rows, {
+    pull: { knobs: async () => knobsOf(p, rows, NOW), solve: async (k, target) => solve(p, rows, NOW, k, target), keep: async () => ({ text: "" }) },
+  }));
+  assert.equal((el.querySelector(".gz-explain-pull input") as HTMLInputElement).placeholder, "0.3");
+});
+
 // ---- in an app ------------------------------------------------------------------------------------
 
 const KIND = "Kinds/Spend.md";

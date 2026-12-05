@@ -4,7 +4,7 @@ import { readFields } from "./keys.ts";
 import { lineOf } from "./kind.ts";
 import type GizmoPlugin from "./main.ts";
 import { permissionsOf } from "./permissions.ts";
-import { extractPage } from "./seal-extract.ts";
+import { earlierWords, extractPage } from "./seal-extract.ts";
 import { checkNow, checkWords, extractOf, lastSealed, sealNow, type SealHost } from "./seal-run.ts";
 import { readSpec, type KindSpec } from "./spec.ts";
 import { defaultDataPath, isKind } from "./store.ts";
@@ -45,8 +45,8 @@ async function seal(plugin: GizmoPlugin, file: TFile, kind: KindSpec, wanted: st
   return authority && !host.postBytes ? `${done.said}. Allow ${file.basename} to ask its authority for a time stamp.` : done.said;
 }
 
-/** Writes the kind's logged rows, its logs and its seals as one HTML file beside the kind note; gives the file's path. */
-async function extract(plugin: GizmoPlugin, file: TFile, kind: KindSpec): Promise<string> {
+/** Writes the kind's logged rows, its logs and its seals as one HTML file beside the kind note; gives the file's path and how many rows it left out. */
+async function extract(plugin: GizmoPlugin, file: TFile, kind: KindSpec): Promise<{ path: string; earlier: number }> {
   const { app } = plugin;
   const fm = app.metadataCache.getFileCache(file)?.frontmatter ?? {};
   const dataPath = defaultDataPath(file.path);
@@ -62,7 +62,7 @@ async function extract(plugin: GizmoPlugin, file: TFile, kind: KindSpec): Promis
   let path = normalizePath(`${folder}${file.basename} sealed ${day}.html`);
   for (let n = 2; app.vault.getAbstractFileByPath(path); n++) path = path.replace(/( \d+)?\.html$/, ` ${n}.html`);
   await app.vault.create(path, extractPage(x));
-  return path;
+  return { path, earlier: x.earlier };
 }
 
 /**
@@ -90,7 +90,8 @@ export function registerSeal(plugin: GizmoPlugin): void {
   command("seal-extract", "Make a sealed extract", async (k) => {
     // What isn't under a seal yet is sealed first, so the extract shows every row as sealed.
     await seal(plugin, k.file, k.kind, k.wanted);
-    return `Made ${await extract(plugin, k.file, k.kind)}: one file that checks itself in any browser`;
+    const made = await extract(plugin, k.file, k.kind);
+    return `Made ${made.path}: one file that checks itself in any browser${made.earlier ? `; ${earlierWords(made.earlier)}` : ""}`;
   });
 
   const due = async () => {

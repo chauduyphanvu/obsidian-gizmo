@@ -112,6 +112,21 @@ test("panels reading late values are checked with stand-ins, so only real proble
   assert.deepEqual(resolvePanel(countdown, { ev: { date: "soon" } }).errors, ['"to" is not a date']);
 });
 
+test("a title that reads a late value says … where it goes until there is one, never the stand-in it was checked with", () => {
+  const r = readSpec({
+    app: "x",
+    inputs: { q: "text" },
+    panels: [
+      { view: "list", source: "events", select: "ev", item: "{title}" },
+      { view: "countdown", title: "$ev.title is coming", to: "$ev.date" },
+      { view: "list", title: "Found for $q", source: "https://api.example.com/s?q=$q" },
+    ],
+  }, { now: NOW })!;
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.spec!.panels.slice(1).map((p) => p.panel.title), ["… is coming", "Found for …"]);
+  assert.equal(resolvePanel(r.spec!.panels[1], { ev: { date: "2027-01-01", title: "Party" } }).panel!.title, "Party is coming");
+});
+
 test("a component's own selection belongs to that use of it", () => {
   const notes = {
     "Picker.md": {

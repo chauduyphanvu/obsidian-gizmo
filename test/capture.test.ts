@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { captureDate, captureLine, captureTargets, captureTime, completed, parseFields, parseLine, receipt, swallowed, type CaptureApp } from "../src/capture.ts";
+import { captureDate, captureLine, captureTargets, captureTime, completed, fallbackHint, parseFields, parseLine, receipt, swallowed, type CaptureApp } from "../src/capture.ts";
 import { readSpec } from "../src/spec.ts";
 import { fakeBackground, savedAt } from "./support/fakes.ts";
 
@@ -141,6 +141,11 @@ test("nothing is guessed: each wrong value says what was expected, with what cou
   assert.deepEqual(!typedOn.ok && typedOn.completions, [], "past the name, names aren't offered for the last word");
   const cat = bad("spend 5 f");
   assert.deepEqual(!cat.ok && cat.completions, ["food", "fun"]);
+});
+
+test("Do… over what Enter would open: a shortcut's name alone says what it needs, not that no shortcut is called that", () => {
+  assert.equal(fallbackHint(bad("spend"), "Open Spend"), "type what spend saves, starting with amount · Enter: Open Spend");
+  assert.equal(fallbackHint(bad("planet earth"), "Open Planet Earth"), "No shortcut is called that · Enter: Open Planet Earth");
 });
 
 // ---- The fields alone: the Do… command's strict read, and an add line's loose one --------------------

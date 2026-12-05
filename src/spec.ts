@@ -309,16 +309,20 @@ function checkFilled(template: Record<string, unknown>, filled: Record<string, u
 }
 
 /**
- * Why an alert can't be told: its condition reads a `$this` property the note doesn't have, so it
- * would only ever compare with nothing. (A `where` on one matches no row; see absentThis.)
+ * Why a panel can't be drawn or told: its alert, or the max a progress measures against, reads a
+ * `$this` property the note doesn't have, so it would compare with nothing, or with the default
+ * 100. (A `where` on one matches no row; see absentThis.)
  */
 function missingProperty(t: Record<string, unknown>, note: unknown): string | undefined {
-  let missing: string | undefined;
-  resolveWith(t.alert, (ref) => {
-    if (missing === undefined && ref.input === THIS && ref.path && (readRef(note, ref.path) ?? "") === "") missing = ref.path;
-    return "";
-  }, []);
-  return missing && `alert reads $this.${missing}, and this note has no ${missing} property: add it to the note's properties`;
+  for (const key of ["alert", "max"]) {
+    let missing: string | undefined;
+    resolveWith(t[key], (ref) => {
+      if (missing === undefined && ref.input === THIS && ref.path && (readRef(note, ref.path) ?? "") === "") missing = ref.path;
+      return "";
+    }, []);
+    if (missing) return `${key} reads $this.${missing}, and this note has no ${missing} property: add it to the note's properties`;
+  }
+  return undefined;
 }
 
 /** A `where` condition no value meets: a comparison with nothing to compare against. */
@@ -520,7 +524,11 @@ export function isUrl(source: string | undefined): source is string {
  */
 export function checkPanel(raw: Record<string, unknown>, strict: boolean, internal: Partial<Panel> = {}): { panel?: Panel; errors: string[] } {
   const def = typeof raw.view === "string" ? viewDef(raw.view) : undefined;
-  if (!def) return { errors: [viewProblem(raw.view)] };
+  if (!def) {
+    // `veiw: number`: what is wrong is the key, and the view it names is fine.
+    const typed = raw.view === undefined ? Object.keys(raw).find((k) => nearMiss(k, ["view"]) !== undefined) : undefined;
+    return { errors: [typed === undefined ? viewProblem(raw.view) : `unknown key "${typed}" (did you mean view?)`] };
+  }
   const allowed = new Set<string>([...COMMON_KEYS, ...def.keys]);
   const errors: string[] = [];
   const panel: Record<string, unknown> = {};
@@ -1168,8 +1176,13 @@ function checkStandIns(
     const filled = resolveWith(template, (ref) => (late(ref.input) ? s : readRef(values[ref.input], ref.path)), []);
     return checkTemplate(filled as Record<string, unknown>, strict);
   });
-  const panel = runs.find((r) => r.panel)?.panel;
-  if (!panel) return runs[0];
+  const found = runs.find((r) => r.panel)?.panel;
+  if (!found) return runs[0];
+  // A stand-in is no value anyone gave: where a title shows the checked panel, it says … in its place.
+  const title = template.title !== undefined && typeof found.title === "string"
+    ? String(resolveWith(template.title, (ref) => (late(ref.input) ? "…" : readRef(values[ref.input], ref.path)), []))
+    : undefined;
+  const panel = title === undefined ? found : { ...found, title };
   return { panel, errors: runs[0].errors.filter((e) => runs.every((r) => r.errors.includes(e))) };
 }
 

@@ -159,7 +159,7 @@ export function buildMap(apps: AppSummary[], grants: Record<string, string[]>, l
       last: last && {
         at: last.at,
         actor: describeActor(last.actor),
-        what: last.changes.length ? describeChange(last.changes[0]) : last.sent ? describeSent(last.what, last.sent) : last.what,
+        what: `${last.changes.length ? describeChange(last.changes[0]) : last.sent ? describeSent(last.what, last.sent) : last.what}${undoneMark(last)}`,
       },
     };
   }).sort((x, y) => x.name.localeCompare(y.name) || x.path.localeCompare(y.path));
@@ -219,6 +219,11 @@ function writeReason(a: AppSummary, path: string, inScope: (scope: string, path:
   return best && describePermission(best);
 }
 
+/** Said after an entry's change when every change of it has been undone since. */
+function undoneMark(e: Entry): string {
+  return e.changes.length > 0 && e.undone >= e.changes.length ? " (undone)" : "";
+}
+
 export interface Writer {
   path: string;
   name: string;
@@ -230,21 +235,22 @@ export interface Writer {
 
 /**
  * The apps that can change a note, from their keys, and the ones the activity log saw change it.
- * Embeds whose block sits in the note come with them, since a `save: this` there writes it.
+ * Embeds whose block sits in the note come with them, since a `save: this` there writes it. For a
+ * kind's note, `rowsIn` is its data note: the apps that change its rows change it as a person sees it.
  */
 export function writersOf(
-  path: string, apps: AppSummary[], activity: Entry[], inScope: (scope: string, path: string) => boolean,
+  path: string, apps: AppSummary[], activity: Entry[], inScope: (scope: string, path: string) => boolean, rowsIn?: string,
 ): Writer[] {
   const out = new Map<string, Writer>();
   for (const a of apps) {
-    const reason = writeReason(a, path, inScope);
+    const reason = writeReason(a, path, inScope) ?? (rowsIn === undefined ? undefined : writeReason(a, rowsIn, inScope));
     if (reason) out.set(a.path, { path: a.path, name: a.name, reason });
   }
   for (const e of activity) {
-    const change = e.changes.find((c) => c.path === path);
+    const change = e.changes.find((c) => c.path === path || (rowsIn !== undefined && c.path === rowsIn));
     if (!change) continue;
     const w = out.get(e.app) ?? { path: e.app, name: basename(e.app) };
-    w.last ??= { at: e.at, actor: describeActor(e.actor), what: describeChange(change) };
+    w.last ??= { at: e.at, actor: describeActor(e.actor), what: `${describeChange(change)}${undoneMark(e)}` };
     out.set(e.app, w);
   }
   return [...out.values()].sort((x, y) => x.name.localeCompare(y.name) || x.path.localeCompare(y.path));

@@ -155,9 +155,15 @@ export function previewInstall(notes: BundleNote[], target: InstallTarget): Inst
   const result = preview?.result ?? readSpec(fm, { path: self, notes: reader }) ?? { errors: [], empty: true };
   const verdict = result.spec && !component ? target.judge?.(result.spec, self, reader) : undefined;
   const asks = result.spec ? (verdict?.asked ?? permissionsOf(result.spec, self)).map(describePermission) : [];
+  const existing: Record<string, string[]> = Object.fromEntries(notes.map((n) => [n.name, target.existing(n.name)]));
+  const asGallery = (n: BundleNote) => ({ path: `${n.name}.md`, text: n.text });
+  const plan = planCopy(asGallery(first), notes.slice(1).map(asGallery), existing);
   const extras = notes.slice(1).flatMap((n) => {
     const other = fms.get(pathOf(n.name));
     if (isApp(other)) return [`${n.name} is an app of its own`];
+    // The same kind here already is used as it is (see planCopy), even while the app's own name is taken.
+    const have = existing[n.name] ?? [];
+    if (isKind(other) && have.length && have.every((text) => text === n.text)) return [`${n.name} is a kind you have: the app reads and adds to its rows`];
     if (isKind(other)) return [`${n.name} is a kind: its rows start empty, and any app here can read and add to them`];
     if (other && isComponent(other) && other.for !== undefined && other.for !== null) return [`${n.name} shows on every note in ${textOf(other.for)}`];
     return [];
@@ -165,13 +171,11 @@ export function previewInstall(notes: BundleNote[], target: InstallTarget): Inst
   for (const t of thenTargets(result.spec?.panels ?? [])) {
     if (!reader.resolve(t.app, self)) extras.push(`It runs “${t.do}” in ${t.app}, which you don't have`);
   }
-  const existing: Record<string, string[]> = Object.fromEntries(notes.map((n) => [n.name, target.existing(n.name)]));
-  const asGallery = (n: BundleNote) => ({ path: `${n.name}.md`, text: n.text });
   return {
     name: first.name,
     about: textOf((component ? fm.component : fm.app) ?? ""),
     kind: preview?.lens ? "lens" : component ? "component" : "app",
-    plan: planCopy(asGallery(first), notes.slice(1).map(asGallery), existing),
+    plan,
     errors: result.errors,
     asks,
     extras,

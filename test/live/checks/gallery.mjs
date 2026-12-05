@@ -839,7 +839,10 @@ export default async function gallery(t) {
     expect(before.title === "4 rows from a file to check" && before.counts[0] === "2 pair with rows you logged" && before.counts[1] === "2 only in the file", before);
     expect(after.tranche >= 1 && after.held[0]?.startsWith("VTI | 45 | $277.00") && !after.held.some((x) => x.startsWith("MSFT")) && after.over.length === 1, after);
     expect(after.preview.some((x) => x.startsWith("planned")) && Math.abs(money(after.stillAfter) - money(after.still) - 2240) < 0.005 && after.errors === 0, after);
-    expect(ahead.hint?.startsWith("What if, in Trades: ") && ahead.ahead === ahead.live + 10 && !gone, ahead);
+    // What if… shows Trades at the end of the month, which holds the QQQ planned @+20d too when that day comes before it.
+    const planned = new Date(Date.now() + 20 * 86_400_000);
+    const plannedIn = planned.getMonth() === new Date().getMonth() ? 4 : 0;
+    expect(ahead.hint?.startsWith("What if, in Trades: ") && ahead.ahead === ahead.live + 10 + plannedIn && !gone, { ...ahead, plannedIn });
     return `${before.imported[0]}; MSFT sell flagged; after Accept all ${after.held[0]}; planned QQQ: still to buy ${after.still} → ${after.stillAfter}; what if: QQQ ${ahead.live} → ${ahead.ahead}`;
   });
 

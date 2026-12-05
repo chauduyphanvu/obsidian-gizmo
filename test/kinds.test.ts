@@ -236,6 +236,16 @@ test("an app is shared and installed with the kinds it links to, never their row
   assert.deepEqual(p.errors, []);
   assert.deepEqual(p.asks, ["Add and change rows of Spend", "Read the rows of Spend"]);
   assert.deepEqual(p.extras, ["Spend is a kind: its rows start empty, and any app here can read and add to them"]);
+  // The same kind already here is used as it is, with its rows.
+  const have = previewInstall([app, kind], { folder: "Inbox", existing: (name) => (name === "Spend" ? [kind.text] : []), notes: { resolve: () => undefined, frontmatter: () => undefined }, parse: parseYaml });
+  assert.ok(!("error" in have));
+  assert.deepEqual(have.plan, { create: [{ path: "Budget.md", text: app.text }], reuse: ["Spend"] });
+  assert.deepEqual(have.extras, ["Spend is a kind you have: the app reads and adds to its rows"]);
+
+  // The app's own name already taken (installing it again) still uses the Spend here.
+  const again = previewInstall([app, kind], { folder: "Inbox", existing: (name) => (name === "Spend" ? [kind.text] : name === "Budget" ? [app.text] : []), notes: { resolve: () => undefined, frontmatter: () => undefined }, parse: parseYaml });
+  assert.ok(!("error" in again));
+  assert.deepEqual(again.extras, ["Spend is a kind you have: the app reads and adds to its rows"]);
 });
 
 test("a data block can read a kind, and a form that saves to the block adds to the kind", async () => {

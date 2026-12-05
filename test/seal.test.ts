@@ -242,6 +242,17 @@ test("the extract's own checker: a log line changed after sealing, and a row sho
   assert.deepEqual((await verifyExtract(invented)).problems, ["row ffffffffffffffff: no event in the logs adds this row"]);
 });
 
+test("a row the note held before its logs began isn't in the extract, which checks out and says how many it leaves out", async () => {
+  const earlier = row("eeeeeeeeeeeeeeee", { at: "2026-11-01T08:00-08:00", what: "morning", taken: true });
+  const rows = [earlier, row(R1, { at: "2026-11-19T08:14-08:00", what: "morning", taken: true }), row(R2, { at: "2026-11-20T08:02-08:00", what: "morning", taken: true })];
+  const x = await extractOfLogs(LOG, rows);
+  assert.deepEqual(x.rows.map((r) => r.id), [R1, R2]);
+  assert.equal(x.earlier, 1);
+  const v = await verifyExtract(x);
+  assert.deepEqual([v.ok, v.problems], [true, []]);
+  assert.match(extractPage(x), /2 rows · 1 row from before its logs began isn't here, since no seal covers it · made/);
+});
+
 test("the extract calls a row sealed only when every line it rests on is: an undo written since leaves it not sealed yet", async () => {
   const at = "2026-11-19T08:14-08:00";
   const setAt = T0 + DAY;

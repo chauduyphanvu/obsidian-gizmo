@@ -252,6 +252,8 @@ export class AppController {
   private gridLayout: AppSpec["layout"] | undefined;
   /** In the composed layout, each panel's place, by id, and each tab's pane; empty on the grid. */
   private placements = new Map<string, Placement>();
+  /** The panel whose figure the sidebar shows for this app: the first scope's headline. */
+  private headlineId: string | undefined;
   private panes = new Map<string, HTMLElement>();
   /** In the composed layout, the sheet slot each panel that waits for a pick belongs in, by id, in the order written. */
   private slots = new Map<string, HTMLElement>();
@@ -738,6 +740,9 @@ export class AppController {
     const composition = composed ? compose(spec.panels, spec.selections) : undefined;
     const placedBefore = this.placements;
     this.placements = new Map(composition ? ids.map((id, i) => [id, composition.placements[i]]) : []);
+    // The app's one figure is the headline of what it shows first; each other tab has its own.
+    const first = composition?.scopes.find((s) => s.answer.headline !== undefined)?.answer.headline;
+    this.headlineId = first === undefined ? undefined : ids[first];
     const keep = new Set(ids);
     for (const [id, m] of this.mounted) {
       if (!keep.has(id)) {
@@ -1262,7 +1267,7 @@ export class AppController {
     m.el.removeClass("gz-loading", "gz-error", "gz-stale", "gz-collapsed");
     m.handle.update(data);
     this.markAsOf(m, asOf);
-    if (this.ownTab && this.placements.get(m.id)?.slot === "headline") this.reportHeadline(m);
+    if (this.ownTab && m.id === this.headlineId) this.reportHeadline(m);
   }
 
   /** The app's one figure, as its headline shows it now, for the Gizmo sidebar; told only when it changes. */
@@ -1272,7 +1277,9 @@ export class AppController {
       window.setTimeout(() => { if (this.mounted.get(m.id) === m) this.reportHeadline(m, tries + 1); }, 200);
       return;
     }
-    const figure = m.el.querySelector(".gz-big, .gz-ans-text")?.textContent?.trim();
+    // The unit is a span of its own, set apart by CSS: as text it is set apart by a space.
+    const big = m.el.querySelector(".gz-big, .gz-ans-text");
+    const figure = big && [...big.childNodes].map((n) => n.textContent?.trim() ?? "").filter(Boolean).join(" ");
     const text = figure ? (m.p.title ? `${m.p.title}: ${figure}` : figure) : undefined;
     if (text === this.headline) return;
     this.headline = text;

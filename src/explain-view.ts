@@ -290,7 +290,9 @@ export function drawExplain(el: HTMLElement, src: ExplainSource): Promise<void> 
     if (!src.pull || !knobs.length || toNumber(e.value) === undefined) return;
     pull.createDiv({ cls: "gz-explain-title", text: "Pull it to" });
     const form = pull.createEl("form", { cls: "gz-explain-bar" });
-    const input = form.createEl("input", { type: "text", attr: { inputmode: "decimal", placeholder: String(toNumber(e.value)), "aria-label": "The figure you want" } });
+    // toPrecision drops the binary noise of a sum of cents (0.1 + 0.2), which no one typed.
+    const figure = String(Number(toNumber(e.value)!.toPrecision(15)));
+    const input = form.createEl("input", { type: "text", attr: { inputmode: "decimal", placeholder: figure, "aria-label": "The figure you want" } });
     form.createEl("button", { cls: "gz-small", text: "Solve", attr: { type: "submit" } });
     const out = pull.createDiv({ cls: "gz-explain-knobs", attr: { role: "status" } });
     form.addEventListener("submit", (ev) => {

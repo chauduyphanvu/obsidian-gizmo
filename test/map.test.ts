@@ -92,6 +92,11 @@ test("the map shows each app's last change from the activity log", async () => {
   ];
   const meds = buildMap(apps, {}, [], activity).apps.find((a) => a.name === "Meds")!;
   assert.deepEqual(meds.last, { at: 2000, actor: "A link", what: "Saved a row to doses in Meds data" });
+  // A change since undone is still the last thing that happened, and says it was undone.
+  const undone = [{ ...activity[0], undone: 1 }, activity[1]];
+  assert.equal(buildMap(apps, {}, [], undone).apps.find((a) => a.name === "Meds")!.last!.what, "Saved a row to doses in Meds data (undone)");
+  const inScope = () => false;
+  assert.equal(writersOf("Apps/Meds data.md", apps, undone, inScope)[0].last!.what, "Saved a row to doses in Meds data (undone)");
 });
 
 test("which apps can change a note: data notes, appended notes, scopes, the app's own note, and the log", async () => {
@@ -187,6 +192,21 @@ test("a note that can be both made and changed by an app is said to be changed b
   assert.deepEqual(app.wanted, ["create:Health", "edit:Health", "read:Health"]);
   const reasons = writersOf("Health/Dentist.md", t.bg.list(), [], (scope, path) => t.data.inScope(scope, path)).map((w) => w.reason);
   assert.deepEqual(reasons, ["Change properties of notes in Health"]);
+});
+
+test("which apps can change a kind's note: the ones that add and change its rows, which live in its data note", async () => {
+  const t = fakeBackground({
+    "Kinds/Spend.md": { fm: { kind: "spend", fields: { amount: "number", note: "text" } } },
+    "Apps/Budget.md": { fm: { app: "Budget", panels: [{ view: "form", fields: ["amount", "note"], save: "[[Spend]]" }, { view: "number", source: "[[Spend]]", field: "amount", agg: "sum" }] } },
+  });
+  await t.bg.start();
+  const inScope = (scope: string, path: string) => t.data.inScope(scope, path);
+  const activity: Entry[] = [
+    { id: "1", at: 1000, app: "Kinds/Spend.md", actor: "link", what: "Add", undone: 0, changes: [{ kind: "row-added", path: "Kinds/Spend data.md", list: "spend", row: { amount: 3 } }] },
+  ];
+  const names = writersOf("Kinds/Spend.md", t.bg.list(), activity, inScope, "Kinds/Spend data.md").map((w) => `${w.name}: ${w.reason ?? ""}${w.last ? ` · ${w.last.what}` : ""}`);
+  assert.deepEqual(names, ["Budget: Add and change rows of Spend", "Spend: keeps its data here · Saved amount 3 to spend in Spend data"]);
+  assert.deepEqual(writersOf("Kinds/Spend.md", t.bg.list(), activity, inScope).map((w) => w.name), [], "its own note, alone, no app changes");
 });
 
 // ---- Data with no app ---------------------------------------------------------------------------
