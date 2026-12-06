@@ -294,6 +294,8 @@ export class AppController {
   private verbWatchers = new Map<string, (s: VerbState | undefined) => void>();
   private rhythmRun = 0;
   private rhythmTimer: number | undefined;
+  private diskTimers = new Set<number>();
+  private headlineTimer: number | undefined;
   /** What the app's headline said last, as told to the sidebar. */
   private headline: string | undefined;
   /** Of each set of records drawn as one (see mergeRecords), by its first panel's id, the panel shown. */
@@ -428,11 +430,18 @@ export class AppController {
     this.timers.stop();
     if (this.refreshHandle) window.clearInterval(this.refreshHandle);
     if (this.resizeHandle) window.clearTimeout(this.resizeHandle);
+    if (this.headlineTimer) window.clearTimeout(this.headlineTimer);
+    for (const t of this.diskTimers) window.clearTimeout(t);
+    this.diskTimers.clear();
     this.checks.stop();
     this.asksCard?.stop();
     this.since?.stop();
     this.rhythmRun++;
     window.clearTimeout(this.rhythmTimer);
+    this.verbWatchers.clear();
+    this.verbStates.clear();
+    this.placements.clear();
+    this.mergedShown.clear();
     this.shell.remove();
   }
 
@@ -548,17 +557,19 @@ export class AppController {
       if (Math.abs(width - this.width) < 8) return;
       this.width = width;
       this.layout(false);
-      for (const [id, m] of this.mounted) m.handle.resize?.(this.widthOf(id));
+      // Read geometry once before invoking panel resize handlers to avoid interleaved layout thrashing.
+      const sheetW = this.composed ? this.sheet?.innerWidth(width) : undefined;
+      for (const [id, m] of this.mounted) m.handle.resize?.(this.widthOf(id, width, sheetW));
       this.sheet?.keepUnderHeader();
     }, 150);
   }
 
   /** The drawing width inside a panel, from the layout's arithmetic rather than measuring it. */
-  private widthOf(id: string): number {
-    const width = this.shell.clientWidth;
+  private widthOf(id: string, shellWidth?: number, sheetInnerWidth?: number): number {
+    const width = shellWidth ?? this.shell.clientWidth;
     const m = this.mounted.get(id);
     if (this.composed) {
-      if (m && this.sheet?.holds(m.el)) return this.sheet.innerWidth(width);
+      if (m && this.sheet?.holds(m.el)) return sheetInnerWidth ?? this.sheet.innerWidth(width);
       return this.hosting ? composedWidth(width, HOSTED_PAD, HOSTED_MAX) : composedWidth(width);
     }
     return widthFor(m?.tracks ?? this.ownTracks(m?.span ?? MAX_COLUMNS), width, ...this.shellBox());
@@ -784,7 +795,7 @@ export class AppController {
       for (const m of order) if (m.tab !== undefined) this.grid.appendChild(m.el);
     }
     this.layout();
-    this.subscribe();
+    this.subscribe(true);
     this.asksCard?.draw();
     void this.refreshRhythms();
     if (moved) this.refillHostReaders();
@@ -1144,7 +1155,7 @@ export class AppController {
     return { appPath: this.appPath, dataPath: this.dataPath, hostPath: this.hostPath, ...(this.spec?.split && { devices: devicesFolder(this.dataPath) }) };
   }
 
-  private subscribe(): void {
+  private subscribe(runChecks = false): void {
     this.unsubscribe?.();
     const definition = this.definitionDeps();
     const deps = new Set(definition);
@@ -1159,8 +1170,12 @@ export class AppController {
     const self = this.hosting?.kind === "embed" ? "" : fileDep(this.appPath);
     this.unsubscribe = this.env.data.subscribe(deps, (changed) => {
       // Lists typed into the app note are part of its definition, so a change there is
-      // handled by reconcile, which reloads the panels it keeps.
-      if (definition.some((d) => changed.has(d))) this.reconcile();
+      // handled by reconcile, which reloads the panels it keeps and re-subscribes.
+      if (definition.some((d) => changed.has(d))) {
+        const before = this.definition;
+        this.reconcile();
+        if (this.definition !== before) return;
+      }
       for (const m of this.mounted.values()) {
         if (m.source && m.deps.some((d) => d !== self && changed.has(d))) void this.loadPanel(m);
       }
@@ -1172,11 +1187,13 @@ export class AppController {
       void this.checks.checkRenames();
       void this.checks.checkReconcile();
     });
-    void this.checks.checkHandEdit();
-    void this.checks.checkSyncCopies();
-    void this.checks.checkRenames();
-    void this.checks.checkReconcile();
-    void this.checks.checkAhead();
+    if (runChecks) {
+      void this.checks.checkHandEdit();
+      void this.checks.checkSyncCopies();
+      void this.checks.checkRenames();
+      void this.checks.checkReconcile();
+      void this.checks.checkAhead();
+    }
   }
 
   private setRefresh(spec: AppSpec): void {
@@ -1231,10 +1248,20 @@ export class AppController {
     const now = this.env.now();
     const fromDisk = () => this.env.data.cachedPanelData(m.source, m.p, this.files(), now);
     let answered = false;
+    let diskTimer: number | undefined;
     // A web response slow to come (memory is cold after a restart) is painted from disk meanwhile.
-    window.setTimeout(() => {
-      if (!answered && current()) void fromDisk().then((copy) => { if (copy && !answered && current()) this.show(m, copy.data, copy.at); });
-    }, DISK_FIRST_MS);
+    // Only schedule when the panel actually reads a URL and disk history is available.
+    const canDiskPaint = this.env.data.host.responses !== undefined
+      && this.env.data.at === undefined
+      && this.env.data.ahead === undefined
+      && (isUrl(m.source) || m.deps.some((d) => d.startsWith("url:")));
+    if (canDiskPaint) {
+      diskTimer = window.setTimeout(() => {
+        if (diskTimer !== undefined) this.diskTimers.delete(diskTimer);
+        if (!answered && current()) void fromDisk().then((copy) => { if (copy && !answered && current()) this.show(m, copy.data, copy.at); });
+      }, DISK_FIRST_MS);
+      this.diskTimers.add(diskTimer);
+    }
     try {
       const raw = await this.env.data.rawData(m.source, m.p, this.files(), {
         ttlMs: this.spec?.refreshMs ?? CACHE_MS,
@@ -1251,6 +1278,11 @@ export class AppController {
       if (!current()) return;
       if (copy) this.show(m, copy.data, copy.at);
       else this.showFailure(m, e);
+    } finally {
+      if (diskTimer !== undefined) {
+        window.clearTimeout(diskTimer);
+        this.diskTimers.delete(diskTimer);
+      }
     }
   }
 
@@ -1274,7 +1306,11 @@ export class AppController {
   private reportHeadline(m: Mounted, tries = 0): void {
     // Counting up, the figure shows the old value first: read once it has come to the new one.
     if (m.el.classList.contains("gz-counting") && tries < 10) {
-      window.setTimeout(() => { if (this.mounted.get(m.id) === m) this.reportHeadline(m, tries + 1); }, 200);
+      if (this.headlineTimer) window.clearTimeout(this.headlineTimer);
+      this.headlineTimer = window.setTimeout(() => {
+        this.headlineTimer = undefined;
+        if (this.mounted.get(m.id) === m) this.reportHeadline(m, tries + 1);
+      }, 200);
       return;
     }
     // The unit is a span of its own, set apart by CSS: as text it is set apart by a space.

@@ -4,7 +4,7 @@ import {
 } from "obsidian";
 import type { Change } from "./activity.ts";
 import { BASES_VIEWS, basesPanel, entryIds, entryRow, optionValues, writeErrors, type BasesKind, type OptionDef } from "./bases-rows.ts";
-import type { Row } from "./data.ts";
+import { namesInTemplate, type Row } from "./data.ts";
 import { obsidianWrites } from "./host.ts";
 import type GizmoPlugin from "./main.ts";
 import { compilePipeline } from "./pipeline.ts";
@@ -105,8 +105,13 @@ class GizmoBasesView extends BasesView {
   private rows(): Row[] {
     const host = this.plugin.dataLayer.host;
     const picked = BASES_VIEWS[this.kind].options.flatMap((o) => (o.type === "property" ? [this.config.getAsPropertyId(o.key)] : []));
-    // Every formula, for card text; of the file properties a notes row lacks, only those picked, since some (backlinks) are costly.
-    const ids = entryIds([...this.allProperties.filter((id) => id.startsWith("formula.")), ...picked.filter((id) => id !== null)]);
+    // Only evaluate `formula.*` properties actually read by this view (picked options or card `item` template).
+    let formulas: BasesPropertyId[] = [];
+    if (this.panel?.item) {
+      const wanted = new Set(namesInTemplate(this.panel.item));
+      formulas = this.allProperties.filter((id) => id.startsWith("formula.") && (wanted.has(id) || wanted.has(id.slice(8))));
+    }
+    const ids = entryIds([...formulas, ...picked.filter((id) => id !== null)]);
     return this.data.data.map((e) => entryRow({ file: e.file, getValue: (id) => plain(e.getValue(id as BasesPropertyId)) }, ids, host));
   }
 

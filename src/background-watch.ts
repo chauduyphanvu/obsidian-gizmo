@@ -69,7 +69,10 @@ export class Watch {
   clear(): void {
     this.pins.clear();
     this.active.clear();
+    this.alertOn.clear();
     this.listeners.clear();
+    this.status = "";
+    this.alertsShown = "[]";
   }
 
   /** Evaluates an app's pinned and alerting panels; asked again meanwhile, it runs once more after. */
@@ -149,14 +152,20 @@ export class Watch {
     const fired = await this.fired.state();
     const before = fired[key];
     if (rows === undefined) {
-      fired[key] = { on };
-      this.fired.save();
+      if (!before || !("on" in before) || before.on !== on) {
+        fired[key] = { on };
+        this.fired.save();
+      }
       if (before && "on" in before && !before.on && on) await this.runThen(entry.path, then, { value });
       return;
     }
     const ids = rows.map(rowId);
-    fired[key] = { rows: [...new Set(ids)] };
-    this.fired.save();
+    const unique = [...new Set(ids)];
+    const sameRows = before && "rows" in before && before.rows.length === unique.length && before.rows.every((id, i) => id === unique[i]);
+    if (!sameRows) {
+      fired[key] = { rows: unique };
+      this.fired.save();
+    }
     if (!before || !("rows" in before)) return;
     const seen = new Set(before.rows);
     // A row's then saves under an id from the alert and the row as it is now, the same on any runner;

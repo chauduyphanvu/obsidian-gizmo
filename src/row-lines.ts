@@ -35,13 +35,18 @@ export function rowLineText(r: RowLine): string {
 
 /** Every row line in a note's text, with the number of the line it is on (from 0). Lines in a code block aren't rows. */
 export function rowLinesIn(text: string): (RowLine & { at: number })[] {
+  if (!text.includes("^gz-")) return [];
   const out: (RowLine & { at: number })[] = [];
   let fence = false;
-  text.split("\n").forEach((line, at) => {
+  const lines = text.split("\n");
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at];
     if (/^\s*(```|~~~)/.test(line)) fence = !fence;
-    const r = fence ? undefined : readRowLine(line);
-    if (r) out.push({ ...r, at });
-  });
+    else if (!fence && line.includes("^gz-")) {
+      const r = readRowLine(line);
+      if (r) out.push({ ...r, at });
+    }
+  }
   return out;
 }
 
@@ -157,6 +162,8 @@ export interface RowLinesDeps {
   home(path: string, shortcut: string): RowHome | undefined;
   /** A list's rows as they are now, each with its id. */
   rows(dataPath: string, list: string): Promise<Row[]>;
+  /** Optional O(1) lookup of a single row by id. */
+  rowById?(dataPath: string, list: string, id: string): Promise<Row | undefined>;
   /** Sets fields of a row, as one change in the activity, said to come from the note. */
   set(home: RowHome, row: Row, changes: Record<string, unknown>, note: string): Promise<void>;
   /** Takes a row out, as one change in the activity; gives how to put it back. */
@@ -205,6 +212,10 @@ export class RowLines {
     this.known.set(to, lines);
   }
 
+  deleted(path: string): void {
+    this.known.delete(path);
+  }
+
   /** The notes with row lines among those seen, and the data notes their rows are in. */
   notes(): string[] {
     return [...this.known.keys()];
@@ -226,6 +237,7 @@ export class RowLines {
   }
 
   private async rowOf(home: RowHome, id: string): Promise<Row | undefined> {
+    if (this.deps.rowById) return this.deps.rowById(home.dataPath, home.list, id);
     return (await this.deps.rows(home.dataPath, home.list)).find((r) => rowIdOf(r) === id);
   }
 
@@ -249,7 +261,9 @@ export class RowLines {
     }
     if (!before) return out;
     const here = new Map(now.map((l) => [l.id, l]));
-    const read = (line: string) => readLine(line, this.deps.index(), (t) => this.homeOf(t), this.deps.now());
+    const index = this.deps.index();
+    const nowDate = this.deps.now();
+    const read = (line: string) => readLine(line, index, (t) => this.homeOf(t), nowDate);
     for (const [id, was] of before) {
       const l = here.get(id);
       if (l && (l.line === was.line || !l.live)) continue;
@@ -285,10 +299,14 @@ export class RowLines {
    * whose rows changed; lines of other rows are left.
    */
   async rewritten(path: string, text: string, only?: ReadonlySet<string>): Promise<string | undefined> {
+    const rowLines = rowLinesIn(text);
+    if (!rowLines.length) return undefined;
     const lines = text.split("\n");
+    const index = this.deps.index();
+    const nowDate = this.deps.now();
     let changed = false;
-    for (const l of rowLinesIn(text)) {
-      const r = readLine(l.line, this.deps.index(), (t) => this.homeOf(t), this.deps.now());
+    for (const l of rowLines) {
+      const r = readLine(l.line, index, (t) => this.homeOf(t), nowDate);
       if (!r.ok) continue;
       const home = this.homeOf(r.target);
       if (!home || (only && !only.has(home.dataPath))) continue;

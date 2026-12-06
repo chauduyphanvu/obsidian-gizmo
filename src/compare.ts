@@ -1,5 +1,5 @@
-import { getPath } from "./data.ts";
-import { dateWindow, daysInMonth, periodStart, shiftPeriod, stampParts, wallTime } from "./time.ts";
+import { compilePath } from "./data.ts";
+import { dateWindow, daysInMonth, periodStart, shiftPeriod, stampDate, wallTime } from "./time.ts";
 import type { Panel } from "./spec.ts";
 
 const DAY = 86_400_000;
@@ -72,7 +72,7 @@ export function compareWindows(where: Panel["where"], now: Date): Windows | unde
  */
 export function widenForCompare(where: NonNullable<Panel["where"]>, compare: string | undefined, now: Date): NonNullable<Panel["where"]> {
   const windows = compare ? compareWindows(where, now) : undefined;
-  return windows ? { ...where, [windows.field]: `>= ${stampParts(new Date(windows.previous[0])).date}` } : where;
+  return windows ? { ...where, [windows.field]: `>= ${stampDate(new Date(windows.previous[0]))}` } : where;
 }
 
 /**
@@ -83,9 +83,17 @@ export function widenForCompare(where: NonNullable<Panel["where"]>, compare: str
 export function splitByWindow(p: Pick<Panel, "where" | "compare">, data: unknown, now: Date): { current: unknown; previous?: unknown[] } {
   const windows = p.compare && Array.isArray(data) ? compareWindows(p.where, now) : undefined;
   if (!windows || !Array.isArray(data)) return { current: data };
-  const within = ([from, to]: [number, number]) => (row: unknown) => {
-    const t = wallTime(getPath(row, windows.field));
-    return t !== undefined && t >= from && t < to;
-  };
-  return { current: data.filter(within(windows.current)), previous: data.filter(within(windows.previous)) };
+  const get = compilePath(windows.field);
+  const [cFrom, cTo] = windows.current;
+  const [pFrom, pTo] = windows.previous;
+  const current: unknown[] = [];
+  const previous: unknown[] = [];
+  for (let i = 0; i < data.length; i++) {
+    const row: unknown = data[i];
+    const t = wallTime(get(row));
+    if (t === undefined) continue;
+    if (t >= cFrom && t < cTo) current.push(row);
+    if (t >= pFrom && t < pTo) previous.push(row);
+  }
+  return { current, previous };
 }

@@ -3,13 +3,17 @@ import { builtinModules } from "node:module";
 
 const prod = process.argv[2] === "production";
 
-/** scripts/gallery-notes.ts reads gallery/ from disk, which a plugin can't; its list is written into the bundle instead. */
+/** scripts/gallery-notes.ts reads gallery/ from disk, which a plugin can't; its list is written into the bundle instead, parsed lazily on first use. */
 const galleryNotes = {
   name: "gallery-notes",
   setup(build) {
     build.onLoad({ filter: /scripts[\\/]gallery-notes\.ts$/ }, async () => {
       const { default: notes } = await import(`./scripts/gallery-notes.ts?${Date.now()}`);
-      return { contents: `export default ${JSON.stringify(notes)};`, loader: "js" };
+      const json = JSON.stringify(JSON.stringify(notes));
+      return {
+        contents: `let cached;\nexport function getGalleryNotes() { return (cached ??= JSON.parse(${json})); }\nexport default new Proxy([], { get(_, prop) { return Reflect.get(getGalleryNotes(), prop); } });`,
+        loader: "js",
+      };
     });
   },
 };

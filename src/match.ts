@@ -1,5 +1,5 @@
-import { toNumber, type Row } from "./data.ts";
-import { asWritten, guess } from "./guess.ts";
+import { extent, toNumber, type Row } from "./data.ts";
+import { asWritten, buildGuesser } from "./guess.ts";
 import { isPlainObject, readFields } from "./keys.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { lineOf } from "./kind.ts";
@@ -166,6 +166,152 @@ function reachOf(rule: MatchRule): { field: string; days: number } | undefined {
 
 const idOf = (r: Row) => rowIdOf(r) ?? "";
 
+interface CompiledSet {
+  entries: [string, FieldRule][];
+  daysFields: string[];
+  exactField?: string;
+  daysRule?: { field: string; days: number };
+}
+
+function compileRuleSets(rule: MatchRule): CompiledSet[] {
+  const raw = alternatives(rule);
+  const out: CompiledSet[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entries = Object.entries(raw[i]);
+    const daysFields: string[] = [];
+    let exactField: string | undefined;
+    let daysRule: { field: string; days: number } | undefined;
+    for (let j = 0; j < entries.length; j++) {
+      const [field, how] = entries[j];
+      if (how.kind === "days") {
+        daysFields.push(field);
+        if (!daysRule || how.days < daysRule.days) daysRule = { field, days: how.days };
+      } else if (how.kind === "exact" && exactField === undefined) {
+        exactField = field;
+      }
+    }
+    out.push({ entries, daysFields, exactField, daysRule });
+  }
+  return out;
+}
+
+interface RowCache {
+  num: Map<string, (number | undefined)[]>;
+  str: Map<string, string[]>;
+  fold: Map<string, string[]>;
+  day: Map<string, (number | undefined)[]>;
+  wall: Map<string, number[]>;
+  ids: string[];
+}
+
+function buildRowCache(rows: readonly Row[], sets: readonly CompiledSet[]): RowCache {
+  const n = rows.length;
+  const needNum = new Set<string>();
+  const needStr = new Set<string>();
+  const needFold = new Set<string>();
+  const needDay = new Set<string>();
+  for (let s = 0; s < sets.length; s++) {
+    const entries = sets[s].entries;
+    for (let j = 0; j < entries.length; j++) {
+      const [field, how] = entries[j];
+      if (how.kind === "exact") { needNum.add(field); needStr.add(field); }
+      else if (how.kind === "near" || how.kind === "percent") needNum.add(field);
+      else if (how.kind === "contains") needFold.add(field);
+      else needDay.add(field);
+    }
+  }
+  const num = new Map<string, (number | undefined)[]>();
+  for (const f of needNum) {
+    const arr = new Array<number | undefined>(n);
+    for (let i = 0; i < n; i++) arr[i] = toNumber(rows[i][f]);
+    num.set(f, arr);
+  }
+  const str = new Map<string, string[]>();
+  for (const f of needStr) {
+    const arr = new Array<string>(n);
+    for (let i = 0; i < n; i++) {
+      const v = rows[i][f];
+      arr[i] = v === undefined || v === null ? "" : textOf(v);
+    }
+    str.set(f, arr);
+  }
+  const fold = new Map<string, string[]>();
+  for (const f of needFold) {
+    const arr = new Array<string>(n);
+    for (let i = 0; i < n; i++) arr[i] = folded(rows[i][f]);
+    fold.set(f, arr);
+  }
+  const day = new Map<string, (number | undefined)[]>();
+  const wall = new Map<string, number[]>();
+  for (const f of needDay) {
+    const dArr = new Array<number | undefined>(n);
+    const wArr = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      const t = wallTime(rows[i][f]);
+      if (t === undefined) {
+        dArr[i] = undefined;
+        wArr[i] = 0;
+      } else {
+        wArr[i] = t;
+        const d = new Date(t);
+        dArr[i] = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY;
+      }
+    }
+    day.set(f, dArr);
+    wall.set(f, wArr);
+  }
+  const ids = new Array<string>(n);
+  for (let i = 0; i < n; i++) ids[i] = idOf(rows[i]);
+  return { num, str, fold, day, wall, ids };
+}
+
+function fitsCached(ai: number, li: number, aCache: RowCache, lCache: RowCache, aRow: Row, lRow: Row, entries: [string, FieldRule][]): boolean {
+  if (entries.length === 0) return false;
+  for (let j = 0; j < entries.length; j++) {
+    const [field, how] = entries[j];
+    if (how.kind === "exact") {
+      const x = aCache.num.get(field)![ai], y = lCache.num.get(field)![li];
+      if (x !== undefined && y !== undefined) {
+        if (x !== y) return false;
+      } else if ((aRow[field] ?? "") !== (lRow[field] ?? "") && aCache.str.get(field)![ai] !== lCache.str.get(field)![li]) {
+        return false;
+      }
+    } else if (how.kind === "contains") {
+      const x = aCache.fold.get(field)![ai], y = lCache.fold.get(field)![li];
+      if (!x || !y) { if (x !== y) return false; }
+      else if (!x.includes(y) && !y.includes(x)) return false;
+    } else if (how.kind === "near" || how.kind === "percent") {
+      const x = aCache.num.get(field)![ai], y = lCache.num.get(field)![li];
+      if (x === undefined || y === undefined) return false;
+      const by = how.kind === "near" ? how.by : (Math.abs(y) * how.pct) / 100;
+      if (Math.abs(x - y) > by + 1e-9) return false;
+    } else {
+      const x = aCache.day.get(field)![ai], y = lCache.day.get(field)![li];
+      if (x === undefined || y === undefined || Math.abs(x - y) > how.days) return false;
+    }
+  }
+  return true;
+}
+
+function apartCached(ai: number, li: number, aCache: RowCache, lCache: RowCache, daysFields: string[]): number {
+  let d = 0;
+  for (let j = 0; j < daysFields.length; j++) {
+    const f = daysFields[j];
+    d += Math.abs(aCache.wall.get(f)![ai] - lCache.wall.get(f)![li]);
+  }
+  return d;
+}
+
+function lowerBound(arr: readonly number[], target: number): number {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** What pairing a kind's imported rows with its logged rows found. */
 export interface Matched {
   pairs: { attested: Row; logged: Row }[];
@@ -187,48 +333,206 @@ export interface Matched {
  * days the imported rows cover are no part of it; with no rule, no logged row is.
  */
 export function matchRows(attested: readonly Row[], logged: readonly Row[], rule: MatchRule): Matched {
-  const taken = new Set(attested.flatMap((r) => (typeof r.matched === "string" ? [r.matched] : [])));
-  const open = attested.filter((r) => lineOf(r) === "attested" && (r.matched === undefined || r.matched === null || r.matched === ""));
+  const taken = new Set<string>();
+  const open: Row[] = [];
+  for (let i = 0; i < attested.length; i++) {
+    const r = attested[i];
+    if (typeof r.matched === "string") taken.add(r.matched);
+    if (lineOf(r) === "attested" && (r.matched === undefined || r.matched === null || r.matched === "")) open.push(r);
+  }
   const reach = reachOf(rule);
-  const days = open.map((r) => (reach ? dayOf(r[reach.field]) : undefined)).filter((d): d is number => d !== undefined);
-  const within = (r: Row) => {
-    if (!reach || !days.length) return true;
-    const d = dayOf(r[reach.field]);
-    return d !== undefined && d >= Math.min(...days) - reach.days && d <= Math.max(...days) + reach.days;
-  };
-  const ruled = hasRule(rule);
-  const byHand = (r: Row) => r.imported === undefined || r.imported === null || r.imported === "";
-  const free = logged.filter((r) => ruled && lineOf(r) === "logged" && byHand(r) && !taken.has(idOf(r)) && within(r));
-  const sets = alternatives(rule);
-  const candidates: { a: Row; l: Row; k: number; d: number }[] = [];
-  for (const a of open) {
-    for (const l of free) {
-      const k = fitting(a, l, rule);
-      if (k !== undefined) candidates.push({ a, l, k, d: apart(a, l, sets[k]) });
+  let hasBounds = false, minBound = 0, maxBound = 0;
+  if (reach && open.length) {
+    const days: number[] = [];
+    for (let i = 0; i < open.length; i++) {
+      const d = dayOf(open[i][reach.field]);
+      if (d !== undefined) days.push(d);
+    }
+    if (days.length) {
+      const [lo, hi] = extent(days);
+      minBound = lo - reach.days;
+      maxBound = hi + reach.days;
+      hasBounds = true;
     }
   }
-  candidates.sort((x, y) => x.k - y.k || x.d - y.d || cmp(idOf(x.a), idOf(y.a)) || cmp(idOf(x.l), idOf(y.l)));
+  const ruled = hasRule(rule);
+  const free: Row[] = [];
+  if (ruled) {
+    for (let i = 0; i < logged.length; i++) {
+      const r = logged[i];
+      if (lineOf(r) !== "logged") continue;
+      if (r.imported !== undefined && r.imported !== null && r.imported !== "") continue;
+      if (taken.has(idOf(r))) continue;
+      if (hasBounds) {
+        const d = dayOf(r[reach!.field]);
+        if (d === undefined || d < minBound || d > maxBound) continue;
+      }
+      free.push(r);
+    }
+  }
+
+  const sets = compileRuleSets(rule);
+  const candidates: { a: Row; l: Row; k: number; d: number; idA: string; idL: string }[] = [];
+
+  if (open.length > 0 && free.length > 0 && sets.length > 0) {
+    const aCache = buildRowCache(open, sets);
+    const lCache = buildRowCache(free, sets);
+
+    // Build per-set index over `free` (exact hash bucket when available, else sorted day range).
+    type SetIndex =
+      | { kind: "exact"; field: string; byNum: Map<number, number[]>; byStr: Map<string, number[]> }
+      | { kind: "days"; field: string; days: number; sortedDays: number[]; sortedIdx: number[] }
+      | { kind: "scan" };
+
+    const indexes: SetIndex[] = sets.map((s) => {
+      if (s.entries.length === 0) return { kind: "scan" };
+      if (s.exactField !== undefined) {
+        const f = s.exactField;
+        const nums = lCache.num.get(f)!;
+        const strs = lCache.str.get(f)!;
+        const byNum = new Map<number, number[]>();
+        const byStr = new Map<string, number[]>();
+        for (let li = 0; li < free.length; li++) {
+          const nv = nums[li];
+          if (nv !== undefined) {
+            let bucket = byNum.get(nv);
+            if (!bucket) byNum.set(nv, (bucket = []));
+            bucket.push(li);
+          }
+          const sv = strs[li];
+          let sBucket = byStr.get(sv);
+          if (!sBucket) byStr.set(sv, (sBucket = []));
+          sBucket.push(li);
+        }
+        return { kind: "exact", field: f, byNum, byStr };
+      }
+      if (s.daysRule !== undefined) {
+        const f = s.daysRule.field;
+        const dArr = lCache.day.get(f)!;
+        const pairs: { day: number; li: number }[] = [];
+        for (let li = 0; li < free.length; li++) {
+          const d = dArr[li];
+          if (d !== undefined) pairs.push({ day: d, li });
+        }
+        pairs.sort((x, y) => x.day - y.day);
+        const sortedDays = new Array<number>(pairs.length);
+        const sortedIdx = new Array<number>(pairs.length);
+        for (let i = 0; i < pairs.length; i++) { sortedDays[i] = pairs[i].day; sortedIdx[i] = pairs[i].li; }
+        return { kind: "days", field: f, days: s.daysRule.days, sortedDays, sortedIdx };
+      }
+      return { kind: "scan" };
+    });
+
+    // For multi-set rules, keep the earliest matching set k per (ai, li).
+    const multi = sets.length > 1;
+    const seenLi = multi ? new Int32Array(free.length) : undefined;
+    const exactSeen = new Int32Array(free.length);
+    let exactGen = 0;
+
+    for (let ai = 0; ai < open.length; ai++) {
+      const a = open[ai];
+      const idA = aCache.ids[ai];
+      const gen = ai + 1;
+      for (let k = 0; k < sets.length; k++) {
+        const s = sets[k];
+        if (s.entries.length === 0) continue;
+        const idx = indexes[k];
+
+        const testLi = (li: number) => {
+          if (multi && seenLi![li] === gen) return;
+          if (fitsCached(ai, li, aCache, lCache, a, free[li], s.entries)) {
+            if (multi) seenLi![li] = gen;
+            candidates.push({ a, l: free[li], k, d: apartCached(ai, li, aCache, lCache, s.daysFields), idA, idL: lCache.ids[li] });
+          }
+        };
+
+        if (idx.kind === "exact") {
+          const nv = aCache.num.get(idx.field)![ai];
+          const sv = aCache.str.get(idx.field)![ai];
+          const nb = nv !== undefined ? idx.byNum.get(nv) : undefined;
+          const sb = idx.byStr.get(sv);
+          if (nb && sb && nb !== sb) {
+            exactGen++;
+            for (let j = 0; j < nb.length; j++) {
+              const li = nb[j];
+              exactSeen[li] = exactGen;
+              testLi(li);
+            }
+            for (let j = 0; j < sb.length; j++) {
+              const li = sb[j];
+              if (exactSeen[li] !== exactGen) testLi(li);
+            }
+          } else {
+            const list = nb ?? sb;
+            if (list) for (let j = 0; j < list.length; j++) testLi(list[j]);
+          }
+        } else if (idx.kind === "days") {
+          const ad = aCache.day.get(idx.field)![ai];
+          if (ad === undefined) continue;
+          const lo = lowerBound(idx.sortedDays, ad - idx.days);
+          const hiVal = ad + idx.days;
+          for (let j = lo; j < idx.sortedDays.length && idx.sortedDays[j] <= hiVal; j++) {
+            testLi(idx.sortedIdx[j]);
+          }
+        } else {
+          for (let li = 0; li < free.length; li++) testLi(li);
+        }
+      }
+    }
+  }
+
+  candidates.sort((x, y) => x.k - y.k || x.d - y.d || cmp(x.idA, y.idA) || cmp(x.idL, y.idL));
   const usedA = new Set<Row>();
   const usedL = new Set<Row>();
   const pairs: Matched["pairs"] = [];
-  for (const { a, l } of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const { a, l } = candidates[i];
     if (usedA.has(a) || usedL.has(l)) continue;
     usedA.add(a);
     usedL.add(l);
     pairs.push({ attested: a, logged: l });
   }
-  const paired = pairs.map((p) => p.attested);
-  const left = free.filter((l) => !usedL.has(l));
-  const twice = left.filter((l) => paired.some((a) => fitting(a, l, rule) !== undefined));
-  return {
-    pairs,
-    attestedOnly: open.filter((a) => !usedA.has(a)),
-    loggedOnly: left.filter((l) => !twice.includes(l)),
-    loggedTwice: twice,
-  };
+  const twiceSet = new Set<Row>();
+  for (let i = 0; i < candidates.length; i++) {
+    const { a, l } = candidates[i];
+    if (!usedL.has(l) && usedA.has(a)) twiceSet.add(l);
+  }
+  const attestedOnly: Row[] = [];
+  for (let i = 0; i < open.length; i++) if (!usedA.has(open[i])) attestedOnly.push(open[i]);
+  const loggedOnly: Row[] = [];
+  const loggedTwice: Row[] = [];
+  for (let i = 0; i < free.length; i++) {
+    const l = free[i];
+    if (usedL.has(l)) continue;
+    if (twiceSet.has(l)) loggedTwice.push(l);
+    else loggedOnly.push(l);
+  }
+  return { pairs, attestedOnly, loggedOnly, loggedTwice };
 }
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function bestPlanned(row: Row, planned: readonly Row[], sets: readonly FieldRules[], rule: MatchRule, exclude?: ReadonlySet<Row>): Row | undefined {
+  let best: Row | undefined;
+  let bestK = Infinity;
+  let bestD = Infinity;
+  let bestId = "";
+  for (let i = 0; i < planned.length; i++) {
+    const r = planned[i];
+    if (exclude?.has(r)) continue;
+    const k = fitting(row, r, rule);
+    if (k === undefined || k > bestK) continue;
+    const d = apart(r, row, sets[k]);
+    if (k === bestK && d > bestD) continue;
+    const id = idOf(r);
+    if (k === bestK && d === bestD && best !== undefined && cmp(id, bestId) >= 0) continue;
+    best = r;
+    bestK = k;
+    bestD = d;
+    bestId = id;
+  }
+  return best;
+}
 
 /**
  * The planned row a newly logged row settles under `rule`: one not settled yet, by the first of the
@@ -237,11 +541,12 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  */
 export function settledBy(row: Row, rows: readonly Row[], rule: MatchRule): Row | undefined {
   const sets = alternatives(rule);
-  const open = rows.flatMap((r) => {
-    const k = lineOf(r) === "planned" && (r.matched === undefined || r.matched === null || r.matched === "") ? fitting(row, r, rule) : undefined;
-    return k === undefined ? [] : [{ r, k, d: apart(r, row, sets[k]) }];
-  });
-  return open.sort((x, y) => x.k - y.k || x.d - y.d || cmp(idOf(x.r), idOf(y.r)))[0]?.r;
+  const open: Row[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (lineOf(r) === "planned" && (r.matched === undefined || r.matched === null || r.matched === "")) open.push(r);
+  }
+  return bestPlanned(row, open, sets, rule);
 }
 
 /**
@@ -252,10 +557,13 @@ export function settledBy(row: Row, rows: readonly Row[], rule: MatchRule): Row 
  */
 export function settlements(logged: readonly { id: string; row: Row }[], rows: readonly Row[], rule: MatchRule): { plan: Row; id: string }[] {
   if (!hasRule(rule)) return [];
+  const sets = alternatives(rule);
+  const openPlanned = rows.filter((r) => lineOf(r) === "planned" && (r.matched === undefined || r.matched === null || r.matched === ""));
+  if (!openPlanned.length) return [];
   const taken = new Set<Row>();
   const out: { plan: Row; id: string }[] = [];
   for (const { id, row } of [...logged].sort((a, b) => cmp(a.id, b.id))) {
-    const plan = settledBy({ ...row, line: undefined }, rows.filter((r) => !taken.has(r)), rule);
+    const plan = bestPlanned({ ...row, line: undefined }, openPlanned, sets, rule, taken);
     if (!plan || rowIdOf(plan) === undefined) continue;
     taken.add(plan);
     out.push({ plan, id });
@@ -290,26 +598,128 @@ function choicesOf(only: readonly Row[], rows: readonly Row[], fields: Record<st
   const out = new Map<Row, Record<string, Chosen>>();
   const all = Object.entries(fields);
   const choices = all.filter(([, type]) => Array.isArray(type));
-  if (!choices.length) return out;
-  const logged = rows.filter((r) => lineOf(r) === "logged");
-  const taken = new Set<Row>();
-  for (const row of only) {
-    const plan = hasRule(rule) ? settledBy({ ...row, line: undefined }, rows.filter((r) => !taken.has(r)), rule) : undefined;
-    if (plan) taken.add(plan);
-    const set: Record<string, Chosen> = {};
-    for (const field of choices) {
-      const [name, type] = field;
+  if (!choices.length || !only.length) return out;
+  const logged: Row[] = [];
+  const openPlanned: Row[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const line = lineOf(r);
+    if (line === "logged") logged.push(r);
+    else if (line === "planned" && empty(r.matched)) openPlanned.push(r);
+  }
+  const guesser = buildGuesser(logged, all);
+  const ruled = hasRule(rule) && openPlanned.length > 0;
+  const csets = ruled ? compileRuleSets(rule) : [];
+  const needCleanLine = csets.some((s) => s.entries.some(([f]) => f === "line"));
+  const onlyForMatch = ruled ? (needCleanLine ? only.map((r) => ({ ...r, line: undefined })) : only) : [];
+  const oCache = ruled ? buildRowCache(onlyForMatch, csets) : undefined;
+  const pCache = ruled ? buildRowCache(openPlanned, csets) : undefined;
+  // Per rule-set index over openPlanned (exact hash or sorted day array) for fast best-plan lookup.
+  const planIndexes = ruled ? csets.map((set) => {
+    const pLen = openPlanned.length;
+    if (set.exactField !== undefined) {
+      const f = set.exactField;
+      const numArr = pCache!.num.get(f)!;
+      const strArr = pCache!.str.get(f)!;
+      const byNum = new Map<number, number[]>();
+      const byStr = new Map<string, number[]>();
+      for (let pi = 0; pi < pLen; pi++) {
+        const nv = numArr[pi];
+        if (nv !== undefined) {
+          let list = byNum.get(nv);
+          if (!list) byNum.set(nv, (list = []));
+          list.push(pi);
+        }
+        const sv = strArr[pi];
+        let slist = byStr.get(sv);
+        if (!slist) byStr.set(sv, (slist = []));
+        slist.push(pi);
+      }
+      return { kind: "exact" as const, field: f, byNum, byStr };
+    }
+    if (set.daysRule !== undefined) {
+      const f = set.daysRule.field, maxDays = set.daysRule.days;
+      const dayArr = pCache!.day.get(f)!;
+      const order: number[] = [];
+      for (let pi = 0; pi < pLen; pi++) if (dayArr[pi] !== undefined) order.push(pi);
+      order.sort((a, b) => dayArr[a]! - dayArr[b]!);
+      const sortedDays = order.map((pi) => dayArr[pi]!);
+      return { kind: "day" as const, field: f, maxDays, order, sortedDays };
+    }
+    return { kind: "scan" as const };
+  }) : [];
+  const choiceMaps = choices.map(([, type]) => {
+    const map = new Map<string, string>();
+    for (const o of type as string[]) {
+      const s = String(o);
+      if (!map.has(s)) map.set(s, o);
+    }
+    return map;
+  });
+  const takenIdx = new Uint8Array(openPlanned.length);
+  const findBestPlan = (oi: number): Row | undefined => {
+    const aRow = onlyForMatch[oi];
+    for (let s = 0; s < csets.length; s++) {
+      const set = csets[s];
+      const idx = planIndexes[s];
+      let bestPi = -1;
+      let bestGap = Infinity;
+      let bestId = "";
+      const consider = (pi: number) => {
+        if (takenIdx[pi]) return;
+        if (!fitsCached(oi, pi, oCache!, pCache!, aRow, openPlanned[pi], set.entries)) return;
+        const g = apartCached(oi, pi, oCache!, pCache!, set.daysFields);
+        const pid = pCache!.ids[pi];
+        if (bestPi < 0 || g < bestGap || (g === bestGap && cmp(pid, bestId) < 0)) {
+          bestPi = pi;
+          bestGap = g;
+          bestId = pid;
+        }
+      };
+      if (idx.kind === "exact") {
+        const nv = oCache!.num.get(idx.field)![oi];
+        if (nv !== undefined) {
+          const list = idx.byNum.get(nv);
+          if (list) for (let k = 0; k < list.length; k++) consider(list[k]);
+        } else {
+          const list = idx.byStr.get(oCache!.str.get(idx.field)![oi]);
+          if (list) for (let k = 0; k < list.length; k++) consider(list[k]);
+        }
+      } else if (idx.kind === "day") {
+        const d = oCache!.day.get(idx.field)![oi];
+        if (d !== undefined) {
+          const lo = lowerBound(idx.sortedDays, d - idx.maxDays);
+          const hi = d + idx.maxDays;
+          for (let k = lo; k < idx.sortedDays.length && idx.sortedDays[k] <= hi; k++) consider(idx.order[k]);
+        }
+      } else {
+        for (let pi = 0; pi < openPlanned.length; pi++) consider(pi);
+      }
+      if (bestPi >= 0) {
+        takenIdx[bestPi] = 1;
+        return openPlanned[bestPi];
+      }
+    }
+    return undefined;
+  };
+  for (let i = 0; i < only.length; i++) {
+    const row = only[i];
+    const plan = ruled ? findBestPlan(i) : undefined;
+    let set: Record<string, Chosen> | undefined;
+    for (let c = 0; c < choices.length; c++) {
+      const field = choices[c];
+      const [name] = field;
       if (!empty(row[name])) continue;
-      const choiceOf = (v: unknown) => (type as string[]).find((o) => String(o) === String(v));
-      const planned = plan && choiceOf(plan[name]);
+      const cmap = choiceMaps[c];
+      const planned = plan !== undefined ? cmap.get(String(plan[name])) : undefined;
       if (planned !== undefined) {
-        set[name] = { value: planned, how: "planned" };
+        (set ??= {})[name] = { value: planned, how: "planned" };
         continue;
       }
-      const guessed = guess(logged, all, field, row);
-      if (guessed) set[name] = { value: choiceOf(guessed.value)!, how: "guessed", from: asWritten(all, row, guessed.from) };
+      const guessed = guesser.guess(field, row);
+      if (guessed) (set ??= {})[name] = { value: cmap.get(guessed.value)!, how: "guessed", from: asWritten(all, row, guessed.from) };
     }
-    if (Object.keys(set).length) out.set(row, set);
+    if (set) out.set(row, set);
   }
   return out;
 }
@@ -321,13 +731,40 @@ function choicesOf(only: readonly Row[], rows: readonly Row[], fields: Record<st
  */
 export function reconcileOf(rows: readonly Row[], rule: MatchRule, fields: Record<string, string | string[]> = {}): Reconcile | undefined {
   // Rows from a writer of another vault, waiting for it to be accepted, are asked about with that writer, not here.
-  const m = matchRows(rows.filter((r) => lineOf(r) === "attested" && r.writer === undefined), rows.filter((r) => lineOf(r) === "logged"), rule);
-  const pairOf = new Map(m.pairs.map((p) => [p.attested, p.logged]));
-  const open = [...m.pairs.map((p) => p.attested), ...m.attestedOnly].sort((a, b) => (wallTime(a.at) ?? 0) - (wallTime(b.at) ?? 0) || cmp(idOf(a), idOf(b)));
-  if (!open.length) return undefined;
-  const sets = choicesOf(open.filter((row) => !pairOf.has(row)), rows, fields, rule);
+  const attested: Row[] = [];
+  const logged: Row[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const line = lineOf(r);
+    if (line === "attested" && r.writer === undefined) attested.push(r);
+    else if (line === "logged") logged.push(r);
+  }
+  const m = matchRows(attested, logged, rule);
+  const pairOf = new Map<Row, Row>();
+  const keyed: { row: Row; t: number; id: string }[] = [];
+  for (let i = 0; i < m.pairs.length; i++) {
+    const p = m.pairs[i];
+    pairOf.set(p.attested, p.logged);
+    keyed.push({ row: p.attested, t: wallTime(p.attested.at) ?? 0, id: idOf(p.attested) });
+  }
+  for (let i = 0; i < m.attestedOnly.length; i++) {
+    const row = m.attestedOnly[i];
+    keyed.push({ row, t: wallTime(row.at) ?? 0, id: idOf(row) });
+  }
+  if (!keyed.length) return undefined;
+  keyed.sort((a, b) => a.t - b.t || cmp(a.id, b.id));
+  const open = keyed.map((k) => k.row);
+  const only = open.filter((row) => !pairOf.has(row));
+  const sets = choicesOf(only, rows, fields, rule);
   return {
     counts: { pairs: m.pairs.length, attestedOnly: m.attestedOnly.length, loggedOnly: m.loggedOnly.length, loggedTwice: m.loggedTwice.length },
-    open: open.map((row) => ({ row, ...(pairOf.has(row) && { pair: pairOf.get(row)! }), ...(sets.has(row) && { set: sets.get(row)! }) })),
+    open: open.map((row) => {
+      const pair = pairOf.get(row);
+      const set = sets.get(row);
+      return pair !== undefined && set !== undefined ? { row, pair, set }
+        : pair !== undefined ? { row, pair }
+          : set !== undefined ? { row, set }
+            : { row };
+    }),
   };
 }

@@ -1,4 +1,4 @@
-import { extent, fillWith, formatValue, getPath, rowsOf, toNumber, type Row } from "../data.ts";
+import { compilePath, fillWith, formatValue, rowsOf, toNumber, type Row } from "../data.ts";
 import { toTime } from "../time.ts";
 import { display, formatErrors, formatFor, formatWith, labelOf, mapped } from "../format.ts";
 import { rowsFromArrays } from "../group.ts";
@@ -9,6 +9,7 @@ import { LEFT_RIGHT, describeChart, emptyText, heading, picks, rove, roving, sel
 import { DATA_KEYS } from "../keys.ts";
 import type { PanelCtx, PanelHandle, ViewDef } from "./registry.ts";
 
+const NS = "http://www.w3.org/2000/svg";
 const RADIUS = 3.5;
 /** Most dots drawn; a few thousand are as much as a person can read, and as many as a panel can hold. */
 export const MAX_DOTS = 2000;
@@ -23,64 +24,126 @@ interface Dot { row: Row; x: number; y: number }
 function dotsOf(p: Panel, data: unknown): { dots: Dot[]; isTime: boolean } {
   const y = seriesNames(p)[0];
   const rows = Array.isArray(data) ? rowsOf(data) : rowsFromArrays(data, [p.x!, y]) ?? rowsOf(data);
-  const found = rows.flatMap((row) => {
-    const yv = toNumber(getPath(row, y));
-    return yv === undefined ? [] : [{ row, xv: getPath(row, p.x), y: yv }];
-  });
-  const times = found.filter((f) => toTime(f.xv) !== undefined).length;
-  const isTime = times > 0 && times >= found.filter((f) => toNumber(f.xv) !== undefined).length;
-  const dots = found.flatMap((f) => {
-    const x = isTime ? toTime(f.xv) : toNumber(f.xv);
-    return x === undefined ? [] : [{ row: f.row, x, y: f.y }];
-  });
+  const getX = compilePath(p.x);
+  const getY = compilePath(y);
+  const candRows: Row[] = [];
+  const candY: number[] = [];
+  const candTime: (number | undefined)[] = [];
+  const candNum: (number | undefined)[] = [];
+  let times = 0;
+  let nums = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const yv = toNumber(getY(row));
+    if (yv === undefined) continue;
+    const xv = getX(row);
+    const tv = toTime(xv);
+    const nv = toNumber(xv);
+    if (tv !== undefined) times++;
+    if (nv !== undefined) nums++;
+    candRows.push(row);
+    candY.push(yv);
+    candTime.push(tv);
+    candNum.push(nv);
+  }
+  const isTime = times > 0 && times >= nums;
+  const xs = isTime ? candTime : candNum;
+  const dots: Dot[] = [];
+  for (let i = 0; i < candRows.length; i++) {
+    const x = xs[i];
+    if (x !== undefined) dots.push({ row: candRows[i], x, y: candY[i] });
+  }
   return { dots, isTime };
 }
 
-function drawScatter(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, width: number): void {
+interface ScatterDrawn {
+  resize(width: number): void;
+}
+
+function drawScatter(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, width: number): ScatterDrawn | undefined {
   const { dots, isTime } = dotsOf(p, data);
   if (dots.length === 0) {
     whyEmpty(el, p, ctx, el.createDiv({ cls: "gz-empty", text: rowsOf(data).length ? "No data to chart yet." : emptyText(p, ctx.now, "No data to chart yet.") }));
-    return;
+    return undefined;
   }
-  const W = Math.max(280, Math.round(width));
+  let W = Math.max(280, Math.round(width));
   // Left to right, so the arrow keys step through the dots in the order they are seen.
   const shown = dots.slice(0, MAX_DOTS).sort((a, b) => a.x - b.x);
-  const [xMin, xMax] = pad(extent(shown.map((d) => d.x)), isTime ? DAY / 2 : 1, 0.04);
-  const [yMin, yMax] = pad(extent(shown.map((d) => d.y)), 1, 0.08);
-  const sx = (x: number) => L + ((x - xMin) / (xMax - xMin)) * (W - L - R);
-  const sy = (y: number) => T + (1 - (y - yMin) / (yMax - yMin)) * (H - T - B);
+  const rawXMin = shown[0].x;
+  const rawXMax = shown[shown.length - 1].x;
+  let rawYMin = Infinity, rawYMax = -Infinity;
+  for (let i = 0; i < shown.length; i++) {
+    const y = shown[i].y;
+    if (y < rawYMin) rawYMin = y;
+    if (y > rawYMax) rawYMax = y;
+  }
+  const [xMin, xMax] = pad([rawXMin, rawXMax], isTime ? DAY / 2 : 1, 0.04);
+  const [yMin, yMax] = pad([rawYMin, rawYMax], 1, 0.08);
+  const xSpan = xMax - xMin;
+  const ySpan = yMax - yMin;
+  const sx = (x: number) => L + ((x - xMin) / xSpan) * (W - L - R);
+  const sy = (y: number) => T + (1 - (y - yMin) / ySpan) * (H - T - B);
   const [xName, yName] = [p.x!, seriesNames(p)[0]];
-  /** A value of an axis field as its `format` says; plain when the field has none. */
-  const formatted = (field: string, v: unknown, plain: () => string) => {
-    const f = formatFor(p, field);
-    return f === undefined ? plain() : formatWith(v, f, ctx.now);
-  };
-  const tick = (field: string, v: number) => formatted(field, v, () => formatValue(v));
-  const fmtY = (v: number) => mapped(p, yName, v) ?? formatted(yName, v, () => formatValue(v, p.decimals) + (p.unit ? ` ${p.unit}` : ""));
-  const fmtX = (v: unknown) => mapped(p, xName, v) ?? formatted(xName, v, () => formatValue(v));
+  const getX = compilePath(xName);
+  const xFmt = formatFor(p, xName);
+  const yFmt = formatFor(p, yName);
+  const tickX = (v: number) => (xFmt === undefined ? formatValue(v) : formatWith(v, xFmt, ctx.now));
+  const tickY = (v: number) => (yFmt === undefined ? formatValue(v) : formatWith(v, yFmt, ctx.now));
+  const fmtY = (v: number) => mapped(p, yName, v) ?? (yFmt === undefined ? formatValue(v, p.decimals) + (p.unit ? ` ${p.unit}` : "") : formatWith(v, yFmt, ctx.now));
+  const fmtX = (v: unknown) => mapped(p, xName, v) ?? (xFmt === undefined ? formatValue(v) : formatWith(v, xFmt, ctx.now));
 
+  const doc = el.ownerDocument;
   const wrap = el.createDiv({ cls: "gz-chart" });
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "gz-chart-svg" }, wrap);
   roving(wrap, LEFT_RIGHT);
+  const gridlines: SVGLineElement[] = [];
   for (const t of niceTicks(yMin, yMax)) {
-    svg("line", { x1: L, x2: W - R, y1: sy(t), y2: sy(t), class: "gz-gridline" }, root);
-    svg("text", { x: L - 8, y: sy(t) + 4, class: "gz-axis", "text-anchor": "end" }, root).textContent = tick(yName, t);
+    const yPos = sy(t);
+    gridlines.push(svg("line", { x1: L, x2: W - R, y1: yPos, y2: yPos, class: "gz-gridline" }, root));
+    svg("text", { x: L - 8, y: yPos + 4, class: "gz-axis", "text-anchor": "end" }, root).textContent = tickY(t);
   }
-  const xTicks = isTime
-    ? timeTicks(xMin, xMax, Math.max(2, Math.floor((W - L - R) / 80)))
-    : niceTicks(xMin, xMax, Math.max(2, Math.floor((W - L - R) / 80))).map((at) => ({ at, label: tick(xName, at) }));
-  for (const t of xTicks) svg("text", { x: sx(t.at), y: H - 6, class: "gz-axis", "text-anchor": "middle" }, root).textContent = t.label;
+  const drawXTicks = (): SVGTextElement[] => {
+    const xTicks = isTime
+      ? timeTicks(xMin, xMax, Math.max(2, Math.floor((W - L - R) / 80)))
+      : niceTicks(xMin, xMax, Math.max(2, Math.floor((W - L - R) / 80))).map((at) => ({ at, label: tickX(at) }));
+    const out: SVGTextElement[] = [];
+    for (const t of xTicks) {
+      const elTick = doc.createElementNS(NS, "text");
+      elTick.setAttribute("x", String(sx(t.at)));
+      elTick.setAttribute("y", String(H - 6));
+      elTick.setAttribute("class", "gz-axis");
+      elTick.setAttribute("text-anchor", "middle");
+      elTick.setAttribute("aria-hidden", "true");
+      elTick.textContent = t.label;
+      out.push(elTick);
+    }
+    return out;
+  };
+  let xTickEls = drawXTicks();
+  for (let i = 0; i < xTickEls.length; i++) root.appendChild(xTickEls[i]);
 
   const readout = wrap.createDiv({ cls: "gz-readout" });
   const axes = `x: ${labelOf(p, xName)} · y: ${labelOf(p, yName)}`;
   readout.setText(axes);
   const texts = new WeakMap<Element, string>();
-  for (const d of shown) {
-    const text = p.item ? fillWith(p.item, d.row, (path, v) => display(p, path, v, ctx.now, "text")) : `${fmtX(getPath(d.row, xName))}, ${fmtY(d.y)}`;
-    const dot = svg("circle", { cx: sx(d.x), cy: sy(d.y), r: RADIUS, class: "gz-scatter-dot" }, root);
-    svg("title", {}, dot).textContent = text;
+  const canPick = picks(p);
+  const rStr = String(RADIUS);
+  const circles = new Array<SVGCircleElement>(shown.length);
+  for (let i = 0; i < shown.length; i++) {
+    const d = shown[i];
+    const text = p.item ? fillWith(p.item, d.row, (path, v) => display(p, path, v, ctx.now, "text")) : `${fmtX(getX(d.row))}, ${fmtY(d.y)}`;
+    const dot = doc.createElementNS(NS, "circle");
+    dot.setAttribute("cx", String(sx(d.x)));
+    dot.setAttribute("cy", String(sy(d.y)));
+    dot.setAttribute("r", rStr);
+    dot.setAttribute("class", "gz-scatter-dot");
+    const titleEl = doc.createElementNS(NS, "title");
+    titleEl.textContent = text;
+    dot.appendChild(titleEl);
+    root.appendChild(dot);
+    circles[i] = dot;
     texts.set(dot, text);
-    if (picks(p)) {
+    if (canPick) {
       selectable(dot, p, ctx, d.row, text);
     } else {
       dot.setAttribute("role", "img");
@@ -88,13 +151,13 @@ function drawScatter(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, wi
       rove(dot);
     }
   }
+  const firstDot = circles[0];
   // The dots are named one by one, so the summary says only what they add up to.
   const range = (field: string, lo: string, hi: string) => (lo === hi ? `${labelOf(p, field)} ${lo}` : `${labelOf(p, field)} from ${lo} to ${hi}`);
-  const byY = shown.map((d) => d.y);
   const count = dots.length === 1 ? "1 point" : `${dots.length.toLocaleString()} points${dots.length > shown.length ? `, ${shown.length.toLocaleString()} drawn` : ""}`;
   describeChart(root, `${p.title ?? p.label ?? `${labelOf(p, yName)} by ${labelOf(p, xName)}`}: ${count}, ${[
-    range(xName, fmtX(getPath(shown[0].row, xName)), fmtX(getPath(shown[shown.length - 1].row, xName))),
-    range(yName, fmtY(Math.min(...byY)), fmtY(Math.max(...byY))),
+    range(xName, fmtX(getX(shown[0].row)), fmtX(getX(shown[shown.length - 1].row))),
+    range(yName, fmtY(rawYMin), fmtY(rawYMax)),
   ].join(", ")}`);
   // One listener each rather than a pair per dot: what the pointer or focus is on is read out. The focus
   // is listened for around the chart: Chromium puts an SVG element that listens for it in the Tab order.
@@ -107,6 +170,20 @@ function drawScatter(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, wi
   if (dots.length > shown.length) {
     el.createDiv({ cls: "gz-label", text: `Showing ${shown.length.toLocaleString()} of ${dots.length.toLocaleString()}` });
   }
+  return {
+    resize(nextWidth: number) {
+      const nextW = Math.max(280, Math.round(nextWidth));
+      if (nextW === W) return;
+      W = nextW;
+      root.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      const x2Str = String(W - R);
+      for (let i = 0; i < gridlines.length; i++) gridlines[i].setAttribute("x2", x2Str);
+      for (let i = 0; i < xTickEls.length; i++) xTickEls[i].remove();
+      xTickEls = drawXTicks();
+      for (let i = 0; i < xTickEls.length; i++) root.insertBefore(xTickEls[i], firstDot);
+      for (let i = 0; i < circles.length; i++) circles[i].setAttribute("cx", String(sx(shown[i].x)));
+    },
+  };
 }
 
 /** A min and max with a margin of `by` of their range (or `flat` either side when they're equal). */
@@ -138,14 +215,19 @@ export const scatter: ViewDef = {
   mount(el, p, ctx, key): PanelHandle {
     let last: unknown;
     let width: number | undefined;
+    let drawn: ScatterDrawn | undefined;
     const draw = () => {
       el.empty();
       heading(el, p, p.label);
-      drawScatter(el, p, ctx, last, width ?? ctx.width(key));
+      drawn = drawScatter(el, p, ctx, last, width ?? ctx.width(key));
     };
     return {
       update(data) { last = data; draw(); },
-      resize(w) { width = w; draw(); },
+      resize(w) {
+        width = w;
+        if (drawn) drawn.resize(w);
+        else draw();
+      },
     };
   },
 };

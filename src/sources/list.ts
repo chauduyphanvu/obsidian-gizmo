@@ -30,22 +30,41 @@ const filled = (v: unknown) => v !== undefined && v !== null && v !== "";
 function onLines(rows: readonly unknown[], lines: string | string[] | undefined, at?: number): unknown[] {
   const kept = keptLines(lines);
   const withLogged = kept !== undefined && [lines ?? "logged"].flat().includes("logged");
-  const logged = new Map<string, Row>();
-  for (const r of rows) {
-    const id = isPlainObject(r) && lineOf(r) === "logged" ? rowIdOf(r) : undefined;
-    if (id !== undefined) logged.set(id, r as Row);
-  }
-  return rows.flatMap((r) => {
-    if (!isPlainObject(r)) return kept ? [] : [r];
-    if (kept && !kept.keeps(r, at)) return [];
+  let logged: Map<string, Row> | undefined;
+  const out: unknown[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!isPlainObject(r)) {
+      if (!kept) out.push(r);
+      continue;
+    }
+    if (kept && !kept.keeps(r, at)) continue;
     const line = lineOf(r);
-    if (line === "logged" || !filled(r.matched)) return [r];
-    if (withLogged) return [];
-    const by = line === "planned" ? logged.get(String(r.matched)) : undefined;
-    if (!by) return [r];
-    const settled = Object.fromEntries(Object.entries(by).filter(([k]) => !ROW_FIELDS.includes(k)));
-    return [Object.assign(copyRow(r), { settled })];
-  });
+    if (line === "logged" || !filled(r.matched)) {
+      out.push(r);
+      continue;
+    }
+    if (withLogged) continue;
+    if (line === "planned") {
+      if (!logged) {
+        logged = new Map<string, Row>();
+        for (let j = 0; j < rows.length; j++) {
+          const item = rows[j];
+          const id = isPlainObject(item) && lineOf(item) === "logged" ? rowIdOf(item) : undefined;
+          if (id !== undefined) logged.set(id, item as Row);
+        }
+      }
+      const by = logged.get(String(r.matched));
+      if (by) {
+        const settled: Row = {};
+        for (const [k, v] of Object.entries(by)) if (!ROW_FIELDS.includes(k)) settled[k] = v;
+        out.push(Object.assign(copyRow(r), { settled }));
+        continue;
+      }
+    }
+    out.push(r);
+  }
+  return out;
 }
 
 /**

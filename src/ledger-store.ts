@@ -7,7 +7,7 @@ import { isSealsFile } from "./seal.ts";
 import type { Row } from "./data.ts";
 import { toTime } from "./time.ts";
 import {
-  Clock, Folder, baseIds, compareEvents, eventId, eventLine, eventsAt, fold, foldOnto, logFile, logFileParts, logFolder, newRowId, parseLog, parseStamp, undoneEvents,
+  Clock, Folder, baseIds, compareEvents, eventId, eventLine, eventStamp, fold, foldOnto, logFile, logFileParts, logFolder, newRowId, parseLog, parseStamp, undoneEvents,
   type Conflict, type FoldBase, type FolderState, type LedgerEvent, type Op,
 } from "./ledger.ts";
 import { isPlainObject } from "./keys.ts";
@@ -114,12 +114,34 @@ interface LogFile {
   events: LedgerEvent[];
   /** The newest event's time (ms); 0 for none. */
   newest: number;
+  /** Expected byte size of the next self-triggered modify echo after our own append, consumed once. */
+  selfEcho?: number;
 }
 
 const encoder = new TextEncoder();
 const bytesOf = (text: string) => encoder.encode(text).length;
-const wallOf = (e: LedgerEvent) => parseStamp(e.t)!.wall;
+const wallOf = (e: LedgerEvent) => eventStamp(e).wall;
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+
+const appListsHashCache = new WeakMap<Record<string, unknown>, string>();
+function cachedAppListsHash(appFm: Record<string, unknown>): string {
+  let h = appListsHashCache.get(appFm);
+  if (h === undefined) {
+    h = listsHash(appLists(appFm));
+    appListsHashCache.set(appFm, h);
+  }
+  return h;
+}
+
+const deviceHashCache = new WeakMap<Record<string, unknown>, string>();
+function cachedListsHash(fm: Record<string, unknown>): string {
+  let h = deviceHashCache.get(fm);
+  if (h === undefined) {
+    h = listsHash(fm);
+    deviceHashCache.set(fm, h);
+  }
+  return h;
+}
 
 /**
  * Every event up to a settled time, folded, kept beside the logs in a file of the device that wrote
@@ -198,6 +220,16 @@ interface NoteLog {
   devices?: Record<string, unknown>[];
   /** Each row as handed out, with its id: made again only for rows an event changed. */
   out: Map<string, Row>;
+  /** Events newly written or read since last incremental apply (avoids scanning all E events). */
+  pending: LedgerEvent[];
+  /** Cached undone set maintained incrementally alongside folder. */
+  undone: Set<string>;
+  /** Replay mode: last `until` folded and cached deduplicated sorted events + cursor. */
+  foldedUntil?: number;
+  sortedEvents?: LedgerEvent[];
+  replayCursor: number;
+  /** Cached serialized caps fingerprint. */
+  capsKey: string;
 }
 
 /** Where a saved row came from: when its add was written (ms), on which device, and how many sets of its fields followed. */
@@ -216,6 +248,8 @@ export interface LedgerState {
   handEdited: boolean;
   /** Whether a row stays out of a list whatever add of it comes: it was deleted, or the add of it undone. */
   gone(list: string, id: string): boolean;
+  /** O(1) row lookup by list name and row id. */
+  rowById(list: string, id: string): Row | undefined;
 }
 
 /**
@@ -272,7 +306,10 @@ export class Ledger {
   private log(dataPath: string): NoteLog {
     let n = this.notes.get(dataPath);
     if (!n) {
-      n = { files: new Map(), reading: new Map(), skipped: new Set(), dirty: new Set(), seen: new Set(), reset: true, version: 0, caps: {}, out: new Map() };
+      n = {
+        files: new Map(), reading: new Map(), skipped: new Set(), dirty: new Set(), seen: new Set(),
+        reset: true, version: 0, caps: {}, out: new Map(), pending: [], undone: new Set(), replayCursor: 0, capsKey: "{}",
+      };
       this.notes.set(dataPath, n);
     }
     return n;
@@ -288,10 +325,24 @@ export class Ledger {
     }
     const n = this.notes.get(dataPath);
     if (!n) return dataPath;
+    const had = n.files.get(path);
+    // Skip redundant full-file re-read + hash on the immediate modify echo of our own append.
+    if (had && had.selfEcho !== undefined && this.io.size?.(path) === had.selfEcho) {
+      had.selfEcho = undefined;
+      return dataPath;
+    }
+    if (had) had.selfEcho = undefined;
     n.dirty.add(path);
-    n.state = undefined;
     n.version++;
     return dataPath;
+  }
+
+  /** Releases cached state when a note or log file is deleted. */
+  fileDeleted(path: string): void {
+    this.versions.delete(path);
+    this.noteLists.delete(path);
+    this.readCache.delete(path);
+    this.notes.delete(path);
   }
 
   /**
@@ -303,13 +354,16 @@ export class Ledger {
     const n = this.log(dataPath);
     const branch = this.branchFile(dataPath);
     const present = this.io.filesIn(logFolder(dataPath)).filter((p) => logFileParts(p) || p === branch);
-    for (const p of [...n.files.keys(), ...n.skipped]) if (!present.includes(p)) {
+    const presentSet = new Set(present);
+    for (const p of [...n.files.keys(), ...n.skipped]) if (!presentSet.has(p)) {
       n.files.delete(p);
       n.skipped.delete(p);
       n.reset = true;
       n.state = undefined;
+      n.sortedEvents = undefined;
     }
-    for (const p of present) {
+    for (let i = 0; i < present.length; i++) {
+      const p = present[i];
       const read = n.files.has(p);
       if (read && !n.dirty.has(p)) continue;
       // A log is only appended to: one the same size as the checkpoint read it hasn't changed.
@@ -343,25 +397,40 @@ export class Ledger {
     const had = n.files.get(p);
     // Only complete lines: a line still being written is read when it ends.
     const end = text.lastIndexOf("\n") + 1;
-    if (had && end >= had.chars && fnv1a(text.slice(0, had.chars)) === had.hash) {
+    if (had && end >= had.chars && fnv1a(text, 0x811c9dc5, 0, had.chars) === had.hash) {
       if (end > had.chars) {
         const more = text.slice(had.chars, end);
         const events = parseLog(more).events;
-        had.events.push(...events);
-        for (const e of events) had.newest = Math.max(had.newest, wallOf(e));
+        for (let i = 0; i < events.length; i++) {
+          const e = events[i];
+          had.events.push(e);
+          n.pending.push(e);
+          const w = wallOf(e);
+          if (w > had.newest) had.newest = w;
+        }
         had.hash = fnv1a(more, had.hash);
         had.chars = end;
         had.bytes += bytesOf(more);
+        n.state = undefined;
+        n.sortedEvents = undefined;
       }
-    } else {
-      const whole = text.slice(0, end);
-      const events = parseLog(whole).events;
-      n.files.set(p, { chars: end, hash: fnv1a(whole), bytes: bytesOf(whole), events, newest: events.reduce((m, e) => Math.max(m, wallOf(e)), 0) });
-      // A file read for the first time only adds events; one that changed otherwise needs a new fold.
-      if (had) n.reset = true;
+      n.dirty.delete(p);
+      return;
     }
+    const whole = text.slice(0, end);
+    const events = parseLog(whole).events;
+    let newest = 0;
+    for (let i = 0; i < events.length; i++) {
+      const w = wallOf(events[i]);
+      if (w > newest) newest = w;
+    }
+    n.files.set(p, { chars: end, hash: fnv1a(whole), bytes: bytesOf(whole), events, newest });
+    // A file read for the first time only adds events; one that changed otherwise needs a new fold.
+    if (had) n.reset = true;
+    else for (let i = 0; i < events.length; i++) n.pending.push(events[i]);
     n.dirty.delete(p);
     n.state = undefined;
+    n.sortedEvents = undefined;
   }
 
   /** Every event read of a data note's logs. */
@@ -400,8 +469,10 @@ export class Ledger {
   /** Keeps only the newest `cap` rows of these lists of a data note (what an app records on its own). */
   setCaps(dataPath: string, caps: Record<string, number>): void {
     const n = this.log(dataPath);
-    if (JSON.stringify(n.caps) === JSON.stringify(caps)) return;
+    const nextKey = stableJson(caps);
+    if (n.capsKey === nextKey) return;
     n.caps = caps;
+    n.capsKey = nextKey;
     n.reset = true;
     n.state = undefined;
   }
@@ -492,82 +563,222 @@ export class Ledger {
     const live = this.until === undefined;
     // Once a note has a snapshot, folds start from base.json or a checkpoint, not the note: a new snapshot needn't fold again.
     const sealed = this.sealed(dataPath);
-    const from = `${this.until ?? ""}\n${sealed ? "sealed\n" : ""}${marked ? "marked" : `${note.id}\n${devices.map(listsHash).join(",")}`}\n${listsHash(appLists(appFm))}\n${stableJson(n.caps)}`;
-    if (n.foldedFrom !== from) n.reset = true;
+    const baseFrom = `${live ? "live" : "replay"}\n${sealed ? "sealed\n" : ""}${marked ? "marked" : `${note.id}\n${devices.map(cachedListsHash).join(",")}`}\n${cachedAppListsHash(appFm)}\n${n.capsKey}`;
+    if (n.foldedFrom !== baseFrom) n.reset = true;
     if (n.noteId !== note.id) {
       n.noteId = note.id;
       n.state = undefined;
     }
     // A fold from a checkpoint reads only the logs it needs, once it knows which.
     if (!((n.reset || !n.folder) && marked && live)) await this.refresh(dataPath, !live);
-    if (!n.reset && n.state) return n.state;
-    const visible = () => (live ? this.events(n) : eventsAt(this.events(n), this.until!));
-    if (!n.reset && n.folder) {
-      // Events a save or a sync added since: applied on top when they come after all the rest and undo nothing.
-      const fresh = [...new Map(visible().filter((e) => !n.seen.has(eventId(e))).map((e) => [eventId(e), e])).values()].sort(compareEvents);
-      if (fresh.every((e) => e.op !== "undo" && e.op !== "redo") && (!fresh.length || n.folder.follows(fresh[0]))) {
-        for (const e of fresh) {
+    if (!n.reset && n.state && (live || n.foldedUntil === this.until)) return n.state;
+
+    // Monotonic forward replay stepping: apply only events in (foldedUntil, this.until] in O(delta).
+    if (!live && !n.reset && n.folder && n.foldedUntil !== undefined && n.sortedEvents !== undefined) {
+      const target = this.until!;
+      if (target >= n.foldedUntil) {
+        const sorted = n.sortedEvents;
+        let cur = n.replayCursor;
+        let canAdvance = true;
+        let endIdx = cur;
+        while (endIdx < sorted.length && wallOf(sorted[endIdx]) <= target) {
+          const op = sorted[endIdx].op;
+          if (op === "undo" || op === "redo") { canAdvance = false; break; }
+          endIdx++;
+        }
+        if (canAdvance) {
+          for (let i = cur; i < endIdx; i++) {
+            const e = sorted[i];
+            this.clock.seen(e.t);
+            n.folder.apply(e);
+            n.seen.add(eventId(e));
+          }
+          n.replayCursor = endIdx;
+          n.foldedUntil = target;
+          for (const id of n.folder.takeTouched()) n.out.delete(id);
+        } else {
+          n.reset = true;
+        }
+      } else {
+        n.reset = true;
+      }
+    } else if (live && !n.reset && n.folder) {
+      // Events a save or a sync added since: inspect only `n.pending` (O(delta) instead of O(E)).
+      const pending = n.pending;
+      n.pending = [];
+      let fresh: LedgerEvent[] = [];
+      if (pending.length === 1) {
+        const e = pending[0];
+        if (!n.seen.has(eventId(e))) fresh = [e];
+      } else if (pending.length > 1) {
+        const uniq = new Map<string, LedgerEvent>();
+        for (let i = 0; i < pending.length; i++) {
+          const e = pending[i];
+          const eid = eventId(e);
+          if (!n.seen.has(eid) && !uniq.has(eid)) uniq.set(eid, e);
+        }
+        fresh = [...uniq.values()].sort(compareEvents);
+      }
+      let canApply = fresh.length === 0 || n.folder.follows(fresh[0]);
+      if (canApply) {
+        for (let i = 0; i < fresh.length; i++) {
+          if (fresh[i].op === "undo" || fresh[i].op === "redo") { canApply = false; break; }
+        }
+      }
+      if (canApply) {
+        for (let i = 0; i < fresh.length; i++) {
+          const e = fresh[i];
           this.clock.seen(e.t);
           n.folder.apply(e);
           n.seen.add(eventId(e));
         }
         for (const id of n.folder.takeTouched()) n.out.delete(id);
-      } else n.reset = true;
+      } else {
+        n.reset = true;
+      }
     }
+
     if (n.reset || !n.folder) {
-      n.foldedFrom = from;
+      n.foldedFrom = baseFrom;
+      n.pending = [];
       n.folder = marked && live && !sealed ? await this.foldMarked(dataPath, n, appFm) : undefined;
       if (!n.folder) {
         n.checkpoint = undefined;
         await this.refresh(dataPath, true);
         const base = marked ? await this.base(dataPath) : withDevices(note.lists, devices);
-        n.folder = fold(visible(), withApp(base, appFm), n.caps).folder;
+        if (live) {
+          const vis = this.events(n);
+          n.folder = fold(vis, withApp(base, appFm), n.caps).folder;
+          for (let i = 0; i < vis.length; i++) this.clock.seen(vis[i].t);
+          n.seen = new Set(vis.map(eventId));
+          const settled = -Infinity;
+          n.undone = undoneEvents(vis.filter((e) => wallOf(e) > settled));
+          n.sortedEvents = undefined;
+          n.foldedUntil = undefined;
+          n.replayCursor = 0;
+        } else {
+          // Cache deduplicated sorted events once for monotonic forward replay.
+          if (!n.sortedEvents) {
+            const allEv = this.events(n);
+            const uniq = new Map<string, LedgerEvent>();
+            for (let i = 0; i < allEv.length; i++) {
+              const e = allEv[i];
+              const eid = eventId(e);
+              if (!uniq.has(eid)) uniq.set(eid, e);
+            }
+            n.sortedEvents = [...uniq.values()].sort(compareEvents);
+          }
+          const target = this.until!;
+          const sorted = n.sortedEvents;
+          let cut = 0;
+          while (cut < sorted.length && wallOf(sorted[cut]) <= target) cut++;
+          const vis = sorted.slice(0, cut);
+          n.folder = fold(vis, withApp(base, appFm), n.caps).folder;
+          for (let i = 0; i < vis.length; i++) this.clock.seen(vis[i].t);
+          n.seen = new Set(vis.map(eventId));
+          n.undone = undoneEvents(vis);
+          n.foldedUntil = target;
+          n.replayCursor = cut;
+        }
+      } else {
+        const vis = this.events(n);
+        for (let i = 0; i < vis.length; i++) this.clock.seen(vis[i].t);
+        n.seen = new Set(vis.map(eventId));
+        const settled = n.checkpoint?.settled ?? -Infinity;
+        n.undone = undoneEvents(vis.filter((e) => wallOf(e) > settled), n.checkpoint?.undone);
       }
-      for (const e of visible()) this.clock.seen(e.t);
-      n.seen = new Set(visible().map(eventId));
       n.out.clear();
       n.reset = false;
     }
+
     const lists = new Map<string, { rows: Row[]; conflicts: Conflict[] }>();
+    let byListId: Map<string, Map<string, Row>> | undefined;
     const branch = this.branchFile(dataPath);
-    const whatIf = new Set(branch ? n.files.get(branch)?.events.flatMap((e) => (e.op === "add" ? [e.row] : [])) : []);
+    const whatIf = new Set<string>();
+    if (branch) {
+      const bEv = n.files.get(branch)?.events;
+      if (bEv) for (let i = 0; i < bEv.length; i++) if (bEv[i].op === "add") whatIf.add((bEv[i] as { row: string }).row);
+    }
     const kind = kindName(appFm);
     const folded = n.folder;
+    const hasCaps = n.capsKey !== "{}";
+    let activeTotal = 0;
+    const activeIds = hasCaps && n.out.size > 0 ? new Set<string>() : undefined;
     for (const [name, l] of folded.lists_()) {
-      const byRow = new Map<string, { field: string; value: unknown; by: string }[]>();
-      for (const c of l.conflicts) byRow.set(c.row, [...(byRow.get(c.row) ?? []), { field: c.field, value: c.value, by: c.by }]);
+      const byRow = l.conflicts.length > 0 ? new Map<string, { field: string; value: unknown; by: string }[]>() : undefined;
+      if (byRow) {
+        for (let i = 0; i < l.conflicts.length; i++) {
+          const c = l.conflicts[i];
+          let arr = byRow.get(c.row);
+          if (!arr) byRow.set(c.row, (arr = []));
+          arr.push({ field: c.field, value: c.value, by: c.by });
+        }
+      }
       // A kind's row is settled (or paired) only while the row its `matched` names is there and
       // logged, worked out here so an undo, a take-back from another vault and every device agree.
-      const logged = name === kind ? new Set(l.rows.flatMap((r, i) => (lineOf(r) === "logged" ? [l.ids[i]] : []))) : undefined;
-      lists.set(name, {
-        rows: l.rows.map((r, i) => {
-          const id = l.ids[i];
-          const stale = logged !== undefined && filled(r.matched) && !logged.has(String(r.matched));
-          const kept = n.out.get(id);
-          // A row keeps its place among the rows as handed out; one whose place changed is made again,
-          // and so is one a what-if's add of its id came to name or stopped naming, or whose `matched` came to name a row gone.
-          if (kept && (kept as Record<symbol, unknown>)[ROW_INDEX] === i && isWhatIf(kept) === whatIf.has(id) && ((kept as Record<symbol, unknown>)[STALE_MATCH] === true) === stale) return kept;
-          // Its id, and its place in the list for what still finds rows that way.
-          const row = { ...r };
-          if (stale) delete row.matched;
-          Object.defineProperty(row, ROW_ID, { value: id });
-          Object.defineProperty(row, ROW_INDEX, { value: i });
-          const conflicts = byRow.get(id);
-          if (conflicts) Object.defineProperty(row, ROW_CONFLICTS, { value: conflicts });
-          if (whatIf.has(id)) Object.defineProperty(row, WHAT_IF, { value: true });
-          if (stale) Object.defineProperty(row, STALE_MATCH, { value: true });
-          if (name === kind && lineOf(r) === "dismissed" && folded.setFrom(name, id, "line") === "planned") Object.defineProperty(row, ASIDE_PLAN, { value: true });
-          n.out.set(id, row);
-          return row;
-        }),
-        conflicts: l.conflicts,
-      });
+      let logged: Set<string> | undefined;
+      if (name === kind) {
+        logged = new Set<string>();
+        for (let i = 0; i < l.rows.length; i++) if (lineOf(l.rows[i]) === "logged") logged.add(l.ids[i]);
+      }
+      const len = l.rows.length;
+      activeTotal += len;
+      const outRows = new Array<Row>(len);
+      for (let i = 0; i < len; i++) {
+        const r = l.rows[i];
+        const id = l.ids[i];
+        if (activeIds) activeIds.add(id);
+        const stale = logged !== undefined && filled(r.matched) && !logged.has(String(r.matched));
+        const kept = n.out.get(id);
+        // A row keeps its place among the rows as handed out; one whose place changed is made again,
+        // and so is one a what-if's add of its id came to name or stopped naming, or whose `matched` came to name a row gone.
+        if (kept && (kept as Record<symbol, unknown>)[ROW_INDEX] === i && isWhatIf(kept) === whatIf.has(id) && ((kept as Record<symbol, unknown>)[STALE_MATCH] === true) === stale) {
+          outRows[i] = kept;
+          continue;
+        }
+        // Its id, and its place in the list for what still finds rows that way.
+        const row = { ...r };
+        if (stale) delete row.matched;
+        Object.defineProperty(row, ROW_ID, { value: id });
+        Object.defineProperty(row, ROW_INDEX, { value: i });
+        const conflicts = byRow?.get(id);
+        if (conflicts) Object.defineProperty(row, ROW_CONFLICTS, { value: conflicts });
+        if (whatIf.has(id)) Object.defineProperty(row, WHAT_IF, { value: true });
+        if (stale) Object.defineProperty(row, STALE_MATCH, { value: true });
+        if (name === kind && lineOf(r) === "dismissed" && folded.setFrom(name, id, "line") === "planned") Object.defineProperty(row, ASIDE_PLAN, { value: true });
+        n.out.set(id, row);
+        outRows[i] = row;
+      }
+      lists.set(name, { rows: outRows, conflicts: l.conflicts });
     }
-    // From every event, not only those the fold started past: an undo a checkpoint holds still counts.
-    const settled = n.checkpoint?.settled ?? -Infinity;
-    const undone = undoneEvents(visible().filter((e) => wallOf(e) > settled), n.checkpoint?.undone);
+    // Prune capped-out rows from n.out so recorded lists don't leak memory.
+    if (activeIds && n.out.size > activeTotal + 256) {
+      for (const id of n.out.keys()) if (!activeIds.has(id)) n.out.delete(id);
+    }
     const folder = n.folder;
-    n.state = { lists, ticked: new Map(folder.ticked), undone, handEdited: handEdited && live, gone: (list, id) => folder.isGone(list, id) };
+    n.state = {
+      lists,
+      ticked: folder.ticked,
+      undone: n.undone,
+      handEdited: handEdited && live,
+      gone: (list, id) => folder.isGone(list, id),
+      rowById: (list, id) => {
+        if (!byListId) byListId = new Map();
+        let idMap = byListId.get(list);
+        if (!idMap) {
+          idMap = new Map();
+          const rows = lists.get(list)?.rows;
+          if (rows) {
+            for (let i = 0; i < rows.length; i++) {
+              const rid = rowIdOf(rows[i]);
+              if (rid !== undefined) idMap.set(rid, rows[i]);
+            }
+          }
+          byListId.set(list, idMap);
+        }
+        return idMap.get(id);
+      },
+    };
     return n.state;
   }
 
@@ -628,6 +839,8 @@ export class Ledger {
       } catch {
         entry.parsed = null;
       }
+      // Release raw multi-MB JSON string once parsed into entry.parsed.
+      entry.text = "";
     }
     return (entry.parsed as Checkpoint | null) ?? undefined;
   }
@@ -668,13 +881,16 @@ export class Ledger {
 
   /** What the data note held before its first snapshot, kept beside its logs. */
   private async base(dataPath: string): Promise<FoldBase> {
-    const { text } = await this.cached(`${logFolder(dataPath)}/base.json`);
-    try {
-      const b = JSON.parse(text) as FoldBase;
-      return isPlainObject(b.lists) && isPlainObject(b.ticked) ? b : { lists: {}, ticked: {} };
-    } catch {
-      return { lists: {}, ticked: {} };
+    const entry = await this.cached(`${logFolder(dataPath)}/base.json`);
+    if (entry.parsed === undefined) {
+      try {
+        const b = JSON.parse(entry.text) as FoldBase;
+        entry.parsed = isPlainObject(b.lists) && isPlainObject(b.ticked) ? b : { lists: {}, ticked: {} };
+      } catch {
+        entry.parsed = { lists: {}, ticked: {} };
+      }
     }
+    return entry.parsed as FoldBase;
   }
 
   /** Appends events this device makes; returns their ids. */
@@ -697,11 +913,18 @@ export class Ledger {
     f.hash = fnv1a(text, f.hash);
     f.chars += text.length;
     f.bytes += bytesOf(text);
-    f.events.push(...events);
-    for (const e of events) f.newest = Math.max(f.newest, wallOf(e));
+    f.selfEcho = f.bytes;
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      f.events.push(e);
+      n.pending.push(e);
+      const w = wallOf(e);
+      if (w > f.newest) f.newest = w;
+    }
     n.files.set(path, f);
     n.dirty.delete(path);
     n.state = undefined;
+    n.sortedEvents = undefined;
     n.version++;
     return events.map(eventId);
   }
@@ -809,21 +1032,29 @@ export class Ledger {
     const ops = lists.flatMap(([list, l]) => {
       const ids = written[list];
       const edited = Array.isArray(ids) && ids.length !== l.rows.length;
-      let left: string[] = [];
+      const leftCounts = new Map<string, number>();
       if (edited) {
         then ??= fold([...n.files].flatMap(([path, f]) => f.events.slice(0, mark?.files[nameOf(path)] ?? 0)), base, n.caps);
         const had = then.lists.get(list) ?? { rows: [], ids: [] };
         const wrote = new Set(ids.map(String));
-        left = had.ids.flatMap((id, i) => (wrote.has(id) ? [stableJson(had.rows[i])] : []));
-      }
-      return l.rows.flatMap((v, i): Op[] => {
-        const at = left.indexOf(stableJson(v));
-        if (at >= 0) {
-          left[at] = "\u0000";
-          return [];
+        for (let i = 0; i < had.ids.length; i++) {
+          if (wrote.has(had.ids[i])) {
+            const k = stableJson(had.rows[i]);
+            leftCounts.set(k, (leftCounts.get(k) ?? 0) + 1);
+          }
         }
-        return known.has(key(list, l.ids[i])) ? [] : [{ op: "add", l: list, row: l.ids[i], v }];
-      });
+      }
+      const listOps: Op[] = [];
+      for (let i = 0; i < l.rows.length; i++) {
+        const v = l.rows[i];
+        if (leftCounts.size > 0) {
+          const k = stableJson(v);
+          const rem = leftCounts.get(k) ?? 0;
+          if (rem > 0) { leftCounts.set(k, rem - 1); continue; }
+        }
+        if (!known.has(key(list, l.ids[i]))) listOps.push({ op: "add", l: list, row: l.ids[i], v });
+      }
+      return listOps;
     });
     return { ops, logged: lists.reduce((sum, [, l]) => sum + l.rows.length, 0) - ops.length };
   }
@@ -873,13 +1104,23 @@ export class Ledger {
         ops.push(...keptIds(name, rows, had, () => this.newRowId(), pointed));
         continue;
       }
-      const left = had.rows.map((r) => stableJson(r));
-      for (const r of rows) {
-        const i = left.indexOf(stableJson(r));
-        if (i >= 0) left[i] = "\u0000";
+      const leftMap = new Map<string, { idxs: number[]; pos: number }>();
+      for (let i = 0; i < had.rows.length; i++) {
+        const k = stableJson(had.rows[i]);
+        let q = leftMap.get(k);
+        if (!q) leftMap.set(k, (q = { idxs: [], pos: 0 }));
+        q.idxs.push(i);
+      }
+      const matched = new Uint8Array(had.rows.length);
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const q = leftMap.get(stableJson(r));
+        if (q && q.pos < q.idxs.length) matched[q.idxs[q.pos++]] = 1;
         else ops.push({ op: "add", l: name, row: this.newRowId(), v: r });
       }
-      left.forEach((k, i) => { if (k !== "\u0000") ops.push({ op: "del", l: name, row: had.ids[i] }); });
+      for (let i = 0; i < had.ids.length; i++) {
+        if (!matched[i]) ops.push({ op: "del", l: name, row: had.ids[i] });
+      }
     }
     for (const name of folded.lists.keys()) if (!note.lists[name] && Object.hasOwn(fm ?? {}, name)) for (const id of wrote(name).ids) ops.push({ op: "del", l: name, row: id });
     // A checklist emptied by hand is an empty list, which is neither kind: everything ticked is unticked.
@@ -906,28 +1147,53 @@ export class Ledger {
  * to one at the same time.
  */
 function keptIds(list: string, rows: Row[], had: { rows: Row[]; ids: string[] }, newId: () => string, pointed: ReadonlySet<string>): Op[] {
-  const left = had.rows.map((r) => stableJson(r));
+  const leftMap = new Map<string, { idxs: number[]; pos: number }>();
+  for (let i = 0; i < had.rows.length; i++) {
+    const k = stableJson(had.rows[i]);
+    let q = leftMap.get(k);
+    if (!q) leftMap.set(k, (q = { idxs: [], pos: 0 }));
+    q.idxs.push(i);
+  }
+  const matched = new Uint8Array(had.rows.length);
   const paired: [Row, number][] = [];
   const unpaired: Row[] = [];
-  for (const r of rows) {
-    const i = left.indexOf(stableJson(r));
-    if (i < 0) {
-      unpaired.push(r);
-      continue;
-    }
-    left[i] = "\u0000";
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const q = leftMap.get(stableJson(r));
+    if (q && q.pos < q.idxs.length) matched[q.idxs[q.pos++]] = 1;
+    else unpaired.push(r);
   }
-  const rest = left.flatMap((k, i) => (k === "\u0000" ? [] : [i]));
-  const same = (r: Row, i: number, f: string) => stableJson(r[f]) === stableJson(had.rows[i][f]);
-  const kept = (r: Row, i: number) => ROW_FIELDS.every((f) => same(r, i, f)) && (!pointed.has(had.ids[i]) || same(r, i, "at"));
+  const rest: number[] = [];
+  for (let i = 0; i < had.rows.length; i++) if (!matched[i]) rest.push(i);
+  const sigOf = (r: Row) => ROW_FIELDS.map((f) => stableJson(r[f])).join("\0");
+  const restSig = new Map<number, { sig: string; at?: string }>();
+  for (let k = 0; k < rest.length; k++) {
+    const idx = rest[k];
+    restSig.set(idx, { sig: sigOf(had.rows[idx]), at: pointed.has(had.ids[idx]) ? stableJson(had.rows[idx].at) : undefined });
+  }
   const taken = new Set<number>();
   const fresh: Row[] = [];
-  for (const r of unpaired) {
-    const i = rest.find((j) => !taken.has(j) && kept(r, j));
-    if (i === undefined) fresh.push(r);
+  for (let u = 0; u < unpaired.length; u++) {
+    const r = unpaired[u];
+    const rSig = sigOf(r);
+    let rAt: string | undefined;
+    let found: number | undefined;
+    for (let k = 0; k < rest.length; k++) {
+      const j = rest[k];
+      if (taken.has(j)) continue;
+      const info = restSig.get(j)!;
+      if (info.sig !== rSig) continue;
+      if (info.at !== undefined) {
+        rAt ??= stableJson(r.at);
+        if (info.at !== rAt) continue;
+      }
+      found = j;
+      break;
+    }
+    if (found === undefined) fresh.push(r);
     else {
-      taken.add(i);
-      paired.push([r, i]);
+      taken.add(found);
+      paired.push([r, found]);
     }
   }
   const ops: Op[] = [];
@@ -938,7 +1204,7 @@ function keptIds(list: string, rows: Row[], had: { rows: Row[]; ids: string[] },
     }
   }
   for (const r of fresh) ops.push({ op: "add", l: list, row: newId(), v: r });
-  for (const i of rest.filter((j) => !taken.has(j))) ops.push({ op: "del", l: list, row: had.ids[i] });
+  for (const i of rest) if (!taken.has(i)) ops.push({ op: "del", l: list, row: had.ids[i] });
   return ops;
 }
 
@@ -986,11 +1252,25 @@ function compareTimes(a: string, b: string): number {
 function withDevices(base: FoldBase, devices: Record<string, unknown>[]): FoldBase {
   if (!devices.length) return base;
   const lists: FoldBase["lists"] = {};
-  const names = new Set([...Object.keys(base.lists), ...devices.flatMap((d) => Object.keys(listsOf(d).lists))]);
+  const names = new Set<string>(Object.keys(base.lists));
+  const devRows = devices.map((d) => {
+    const map = new Map<string, Row[]>();
+    for (const [k, v] of Object.entries(d)) {
+      if (META_KEYS.includes(k) || !Array.isArray(v) || !v.length || !v.every((x) => isPlainObject(x))) continue;
+      names.add(k);
+      map.set(k, v);
+    }
+    return map;
+  });
   for (const name of names) {
-    const rows = [...(base.lists[name]?.rows ?? []), ...devices.flatMap((d) => listsOf(d).lists[name]?.rows ?? [])];
-    const savedAt = (r: Row) => toTime(r.at) ?? 0;
-    const sorted = rows.map((r, i) => [r, i] as const).sort(([a, i], [b, j]) => savedAt(a) - savedAt(b) || i - j).map(([r]) => r);
+    const rows: Row[] = [...(base.lists[name]?.rows ?? [])];
+    for (let d = 0; d < devRows.length; d++) {
+      const dr = devRows[d].get(name);
+      if (dr) for (let i = 0; i < dr.length; i++) rows.push(dr[i]);
+    }
+    const keyed = rows.map((r, i) => ({ r, t: toTime(r.at) ?? 0, i }));
+    keyed.sort((a, b) => a.t - b.t || a.i - b.i);
+    const sorted = keyed.map((x) => x.r);
     lists[name] = { rows: sorted, ids: baseIds(sorted) };
   }
   return { lists, ticked: base.ticked };

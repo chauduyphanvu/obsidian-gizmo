@@ -11,7 +11,7 @@ import { stampParts } from "../time.ts";
 import { svg } from "./chart.ts";
 import type { PanelCtx, PanelHandle, RunResult } from "./registry.ts";
 import { formFields } from "../panel.ts";
-import { guess, isText, type Field } from "../guess.ts";
+import { buildGuesser, isText, type Field } from "../guess.ts";
 
 /**
  * The composed layout's line to add things (rules 2 and 7): a form becomes one typed line that
@@ -225,25 +225,56 @@ function firstLine(el: HTMLElement): HTMLInputElement | undefined {
   return [...lines].find((i) => !i.closest(".gz-off"));
 }
 
+interface KeyListener {
+  el: HTMLElement;
+  said: Said;
+  input?: HTMLInputElement;
+}
+
+const docKeyListeners = new WeakMap<Document, { set: Set<KeyListener>; onKey: (e: KeyboardEvent) => void }>();
+
 /**
  * `/` focuses the first add line on screen, and ⌘Z (Ctrl Z) takes the latest Undo, while nothing
  * editable has focus; `input` is this panel's line, if it has one. Returns how to stop listening.
  */
 function listen(el: HTMLElement, said: Said, input?: HTMLInputElement): () => void {
   const doc = el.ownerDocument;
-  const onKey = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || editing(doc.activeElement) || !inActiveApp(el)) return;
-    if (input && e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      if (firstLine(el) !== input) return;
-      e.preventDefault();
-      input.focus();
-    } else if (e.key.toLowerCase() === "z" && (mac(el) ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey && said.undoable) {
-      e.preventDefault();
-      void said.undo();
+  let bucket = docKeyListeners.get(doc);
+  if (!bucket) {
+    const set = new Set<KeyListener>();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || editing(doc.activeElement)) return;
+      const isSlash = e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey;
+      const isUndo = !isSlash && e.key.toLowerCase() === "z" && !e.shiftKey && !e.altKey;
+      if (!isSlash && !isUndo) return;
+      for (const item of set) {
+        if (!inActiveApp(item.el)) continue;
+        if (isSlash && item.input) {
+          if (firstLine(item.el) !== item.input) continue;
+          e.preventDefault();
+          item.input.focus();
+          return;
+        }
+        if (isUndo && (mac(item.el) ? e.metaKey : e.ctrlKey) && item.said.undoable) {
+          e.preventDefault();
+          void item.said.undo();
+          return;
+        }
+      }
+    };
+    bucket = { set, onKey };
+    docKeyListeners.set(doc, bucket);
+    doc.addEventListener("keydown", onKey);
+  }
+  const entry: KeyListener = { el, said, input };
+  bucket.set.add(entry);
+  return () => {
+    bucket.set.delete(entry);
+    if (bucket.set.size === 0) {
+      doc.removeEventListener("keydown", bucket.onKey);
+      docKeyListeners.delete(doc);
     }
   };
-  doc.addEventListener("keydown", onKey);
-  return () => doc.removeEventListener("keydown", onKey);
 }
 
 // ---- What a line says, and saves ----------------------------------------------------------------
@@ -327,7 +358,7 @@ function numbersFor(p: Panel, name: string): string[] {
   return ["12", "3", "20"];
 }
 
-const WORDS: [RegExp, string[]][] = [
+const WORDS: [RegExp, RegExp, string[]][] = ([
   [/symbol|ticker/, ["VTI", "QQQ", "AAPL"]],
   [/upkeep|repair/, ["Replace the furnace filter", "Test the smoke alarms", "Car service"]],
   [/chore/, ["Vacuum the house", "Take the bins out", "Do the laundry"]],
@@ -337,7 +368,7 @@ const WORDS: [RegExp, string[]][] = [
   [/decision|decide/, ["Take the new job", "Move in March", "Sell the car"]],
   [/project|name|title/, ["Paint the shed", "Garden beds", "Photo book"]],
   [/item|thing/, ["Coffee", "Train ticket", "Ramen"]],
-];
+] as [RegExp, string[]][]).map(([re, list]) => [re, new RegExp(`\\b(?:${re.source})`), list]);
 
 /**
  * Three short texts for a field, from what it is called, else what its form is called (a field
@@ -347,7 +378,7 @@ function wordsFor(p: Panel, name: string, money: boolean): string[] {
   const called = `${name} ${labelOf(p, name)}`.toLowerCase();
   const title = (p.title ?? "").toLowerCase();
   // In a title, only a word that starts there counts: "Spent something" is not about a thing.
-  const found = WORDS.find(([re]) => re.test(called))?.[1] ?? WORDS.find(([re]) => new RegExp(`\\b(?:${re.source})`).test(title))?.[1];
+  const found = WORDS.find(([re]) => re.test(called))?.[2] ?? WORDS.find(([, bounded]) => bounded.test(title))?.[2];
   return found ?? (money ? ["lunch", "coffee", "groceries"] : ["morning", "felt good", "with Sam"]);
 }
 
@@ -417,9 +448,11 @@ export function addLine(el: HTMLElement, p: Panel, ctx: PanelCtx, other?: () => 
   // In a what-if, times typed are read from now, not from the time the app is shown at.
   const clock = () => ctx.whatIf ?? ctx.now;
   let rows: Row[] = [];
+  let guesser = buildGuesser(rows, fields);
   const picks = new Map<string, string>();
   let refused: string | undefined;
   let saving = false;
+  const fieldUnits = unitsOf(p.fieldInfo, fields);
 
   hiddenTitle(el, p);
   el.removeClass("gz-form-fields");
@@ -443,18 +476,20 @@ export function addLine(el: HTMLElement, p: Panel, ctx: PanelCtx, other?: () => 
 
   const read = () => {
     const now = clock();
-    const r: FieldValues = parseFields(input.value, fields, now, { name: verb, loose: true, ahead, units: unitsOf(p.fieldInfo, fields), picked: picks });
-    const values = new Map<string, Value>(fields.map((field) => {
+    const r: FieldValues = parseFields(input.value, fields, now, { name: verb, loose: true, ahead, units: fieldUnits, picked: picks });
+    const values = new Map<string, Value>();
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i];
       const [name] = field;
       const picked = picks.get(name);
-      if (picked !== undefined) return [name, { value: picked, how: "picked" }];
-      if (Object.hasOwn(r.params, name)) return [name, { value: r.params[name], how: "typed" }];
-      const guessed = guess(rows, fields, field, r.params);
-      if (guessed) return [name, { ...guessed, how: "guessed" }];
+      if (picked !== undefined) { values.set(name, { value: picked, how: "picked" }); continue; }
+      if (Object.hasOwn(r.params, name)) { values.set(name, { value: r.params[name], how: "typed" }); continue; }
+      const guessed = guesser.guess(field, r.params);
+      if (guessed) { values.set(name, { ...guessed, how: "guessed" }); continue; }
       // For a row logged for another day, a default of today means that day.
       const d = defaultOf(p, field, r.at ?? now);
-      return [name, d === undefined || d === "" ? { how: "missing" } : { value: d, how: "default" }];
-    }));
+      values.set(name, d === undefined || d === "" ? { how: "missing" } : { value: d, how: "default" });
+    }
     const first = fields.length ? values.get(fields[0][0])?.value : "";
     const savable = !saving && input.value.trim() !== "" && !r.errors.length && first !== undefined && first !== "";
     return { r, values, savable };
@@ -576,6 +611,7 @@ export function addLine(el: HTMLElement, p: Panel, ctx: PanelCtx, other?: () => 
   return {
     update(data) {
       rows = Array.isArray(data) ? data.filter(isPlainObject) : [];
+      guesser = buildGuesser(rows, fields);
       if (input.value !== "") render();
     },
     destroy() {

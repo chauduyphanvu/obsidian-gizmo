@@ -62,9 +62,8 @@ export interface AnswerGroups {
   meters: Map<number, number>;
 }
 
-/** Whether two panels show the same value: the same rows (source, where), field and aggregate. */
-function sameValue(a: ValueKeys, b: ValueKeys): boolean {
-  return a.source === b.source && a.field === b.field && a.agg === b.agg && stableJson(a.where) === stableJson(b.where);
+function valueKey(a: ValueKeys): string {
+  return `${a.source ?? ""}\0${a.field ?? ""}\0${a.agg ?? ""}\0${stableJson(a.where)}`;
 }
 
 /**
@@ -75,16 +74,34 @@ function sameValue(a: ValueKeys, b: ValueKeys): boolean {
 export function answerGroups(panels: readonly ValueKeys[]): AnswerGroups {
   const meters = new Map<number, number>();
   const metered = new Set<number>();
-  panels.forEach((p, i) => {
-    if (p.view !== "progress") return;
-    const n = panels.findIndex((q, j) => q.view === "number" && !meters.has(j) && sameValue(q, p));
-    if (n < 0) return;
+  // Index number panels by their ValueKeys signature in O(A) so each progress matches in O(1).
+  const byKey = new Map<string, { idxs: number[]; pos: number }>();
+  for (let i = 0; i < panels.length; i++) {
+    if (panels[i].view !== "number") continue;
+    const k = valueKey(panels[i]);
+    let q = byKey.get(k);
+    if (!q) byKey.set(k, (q = { idxs: [], pos: 0 }));
+    q.idxs.push(i);
+  }
+  for (let i = 0; i < panels.length; i++) {
+    if (panels[i].view !== "progress") continue;
+    const q = byKey.get(valueKey(panels[i]));
+    if (!q || q.pos >= q.idxs.length) continue;
+    const n = q.idxs[q.pos++];
     meters.set(n, i);
     metered.add(i);
-  });
-  const first = (view: string) => panels.findIndex((p, i) => p.view === view && !metered.has(i));
-  const lead = [first("number"), first("progress"), panels.length ? 0 : -1].find((i) => i >= 0);
-  const facts = panels.map((_, i) => i).filter((i) => i !== lead && !metered.has(i));
+  }
+  let leadNum = -1, leadProg = -1;
+  for (let i = 0; i < panels.length; i++) {
+    if (metered.has(i)) continue;
+    if (leadNum < 0 && panels[i].view === "number") { leadNum = i; break; }
+    if (leadProg < 0 && panels[i].view === "progress") leadProg = i;
+  }
+  const lead = leadNum >= 0 ? leadNum : leadProg >= 0 ? leadProg : panels.length ? 0 : undefined;
+  const facts: number[] = [];
+  for (let i = 0; i < panels.length; i++) {
+    if (i !== lead && !metered.has(i)) facts.push(i);
+  }
   return { headline: lead, facts, meters };
 }
 
@@ -109,25 +126,61 @@ export interface Composable {
  * panel is written, with every panel's placement. `selections` are the names the app's panels select.
  */
 export function compose(panels: readonly Composable[], selections: readonly string[]): { scopes: Scope[]; placements: Placement[] } {
-  const roles = panels.map((ps) => roleOf(ps.panel, ps.inputs.some((n) => selections.includes(n))));
-  const named = [...new Set(panels.map((ps) => ps.panel.tab).filter((t) => t !== undefined))];
-  const tabs = panels.some((ps) => ps.panel.tab === undefined) ? [undefined, ...named] : named;
-  const slotOf = (role: Role): Placement["slot"] => (role === "verb" ? "compose" : role === "attention" ? "attention" : role === "sheet" ? "sheet" : "flow");
-  const placements: Placement[] = roles.map((role) => ({ role, slot: slotOf(role) }));
+  const selSet = new Set(selections);
+  const n = panels.length;
+  const roles = new Array<Role>(n);
+  const placements = new Array<Placement>(n);
+  const byTab = new Map<string | undefined, number[]>();
+  const namedTabs: string[] = [];
+  let hasUntabbed = false;
+
+  for (let i = 0; i < n; i++) {
+    const ps = panels[i];
+    let readsSel = false;
+    for (let j = 0; j < ps.inputs.length; j++) {
+      if (selSet.has(ps.inputs[j])) { readsSel = true; break; }
+    }
+    const role = roleOf(ps.panel, readsSel);
+    roles[i] = role;
+    const slot: Placement["slot"] = role === "verb" ? "compose" : role === "attention" ? "attention" : role === "sheet" ? "sheet" : "flow";
+    placements[i] = { role, slot };
+    const tab = ps.panel.tab;
+    let list = byTab.get(tab);
+    if (!list) {
+      byTab.set(tab, (list = []));
+      if (tab === undefined) hasUntabbed = true;
+      else namedTabs.push(tab);
+    }
+    list.push(i);
+  }
+
+  const tabs: (string | undefined)[] = hasUntabbed ? [undefined, ...namedTabs] : namedTabs;
   const scopes = tabs.map((tab): Scope => {
-    const own = panels.map((_, i) => i).filter((i) => panels[i].panel.tab === tab);
-    const of = (...wanted: Role[]) => own.filter((i) => wanted.includes(roles[i]));
-    const answers = of("answer");
+    const own = byTab.get(tab)!;
+    const answers: number[] = [];
+    const composeList: number[] = [];
+    const attention: number[] = [];
+    const flow: number[] = [];
+    const sheet: number[] = [];
+    for (let k = 0; k < own.length; k++) {
+      const idx = own[k];
+      const r = roles[idx];
+      if (r === "answer") answers.push(idx);
+      else if (r === "verb") composeList.push(idx);
+      else if (r === "attention") attention.push(idx);
+      else if (r === "sheet") sheet.push(idx);
+      else flow.push(idx);
+    }
     const local = answerGroups(answers.map((i) => panels[i].panel));
     const answer: AnswerGroups = {
       headline: local.headline === undefined ? undefined : answers[local.headline],
       facts: local.facts.map((i) => answers[i]),
-      meters: new Map([...local.meters].map(([n, m]) => [answers[n], answers[m]])),
+      meters: new Map([...local.meters].map(([numIdx, mIdx]) => [answers[numIdx], answers[mIdx]])),
     };
     if (answer.headline !== undefined) placements[answer.headline].slot = "headline";
     for (const i of answer.facts) placements[i].slot = "fact";
     for (const i of answer.meters.values()) placements[i].slot = "meter";
-    return { tab, answer, compose: of("verb"), attention: of("attention"), flow: of("evidence", "workspace", "records"), sheet: of("sheet") };
+    return { tab, answer, compose: composeList, attention, flow, sheet };
   });
   return { scopes, placements };
 }

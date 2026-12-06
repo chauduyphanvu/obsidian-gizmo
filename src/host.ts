@@ -55,15 +55,16 @@ export async function pluginFolder(plugin: GizmoPlugin, name: string): Promise<{
   const folder = normalizePath(`${plugin.manifest.dir ?? ""}/${name}`);
   if (!(await adapter.exists(folder))) return [];
   const { files } = await adapter.list(folder);
-  const out: { name: string; text: string }[] = [];
-  for (const file of files.filter((f) => f.endsWith(".json"))) {
+  const jsonFiles = files.filter((f) => f.endsWith(".json"));
+  const read = await Promise.all(jsonFiles.map(async (file) => {
     try {
-      out.push({ name: file.slice(file.lastIndexOf("/") + 1, -".json".length), text: await adapter.read(file) });
+      return { name: file.slice(file.lastIndexOf("/") + 1, -".json".length), text: await adapter.read(file) };
     } catch {
       // Gone, or being written by a sync: read next time.
+      return undefined;
     }
-  }
-  return out;
+  }));
+  return read.filter((x): x is { name: string; text: string } => x !== undefined);
 }
 
 /** What Since you last looked reads in Obsidian (see since.ts). */

@@ -53,6 +53,7 @@ export class AppChecks {
   private aheadCard: AheadCard | undefined;
   private aheadChecks = 0;
   private aheadTimer: number | undefined;
+  private handEditChecks = 0;
 
   constructor(app: ChecksApp) {
     this.app = app;
@@ -74,6 +75,10 @@ export class AppChecks {
   stop(): void {
     window.clearTimeout(this.aheadTimer);
     this.aheadChecks++;
+    this.renameChecks++;
+    this.copyChecks++;
+    this.reconcileChecks++;
+    this.handEditChecks++;
   }
 
   /** Shown ahead, puts the what-if's card in the header just drawn; no card otherwise. */
@@ -235,11 +240,12 @@ export class AppChecks {
     const ledger = this.env.data.ledger;
     // Only where the app's lists are kept in the ledger; a lens keeps no data note of its own. A what-if changes no data note.
     if (!ledger || !this.env.store || this.hosting?.kind === "lens" || this.env.ahead) return;
+    const seq = ++this.handEditChecks;
     const dataPath = this.dataPath;
     const appFm = this.env.frontmatter(this.appPath) ?? {};
     const state = await ledger.state(dataPath, appFm);
     const ops = state.handEdited ? await ledger.importOps(dataPath, appFm) : [];
-    if (this.dataPath !== dataPath) return;
+    if (seq !== this.handEditChecks || this.dataPath !== dataPath) return;
     this.handEdit?.remove();
     this.handEdit = undefined;
     const header = this.shell.querySelector<HTMLElement>(".gz-header");

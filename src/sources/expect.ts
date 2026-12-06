@@ -29,8 +29,14 @@ export const expectSource: SourceDef = {
       rows.set(r.source, rowsOf(await layer.rawData(r.source, { view: "table", source: r.source }, files, opts)));
     }
     const now = opts.now.getTime();
-    const times = [...rows.values()].flat().map((r) => toTime(getPath(r, "at"))).filter((t): t is number => t !== undefined);
-    const from = Math.max(now - BACK_MS, times.length ? Math.min(...times) : now);
+    let minTime = Infinity;
+    for (const listRows of rows.values()) {
+      for (let i = 0; i < listRows.length; i++) {
+        const t = toTime(getPath(listRows[i], "at"));
+        if (t !== undefined && t < minTime) minTime = t;
+      }
+    }
+    const from = Math.max(now - BACK_MS, minTime < Infinity ? minTime : now);
     return expectRows(rules, (list) => rows.get(list) ?? [], from, opts.now);
   },
 };

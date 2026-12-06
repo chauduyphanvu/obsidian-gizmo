@@ -129,13 +129,15 @@ export function buildMap(apps: AppSummary[], grants: Record<string, string[]>, l
 
   const mapped = apps.map((a): MapApp => {
     const before = grantedOf(grants, a.path);
+    const beforeSet = before ? new Set(before) : undefined;
+    const coveredSet = a.verdict?.covered.length ? new Set(a.verdict.covered) : undefined;
     const asks = a.wanted.map((perm): Ask => ({
       perm,
       group: askGroup(perm),
       text: describePermission(perm),
       by: [...(a.askers.get(perm) ?? [])].filter((p) => p !== a.path).sort(),
-      isNew: before !== undefined && !before.includes(perm) && !a.verdict?.covered.includes(perm),
-      ...(a.verdict?.covered.includes(perm) && { covered: true }),
+      isNew: beforeSet !== undefined && !beforeSet.has(perm) && !coveredSet?.has(perm),
+      ...(coveredSet?.has(perm) && { covered: true }),
     }));
     const acts = [
       ...a.records.map((r) => `Records ${r.block} into ${r.list} ${everyWords(r.everyMs)}`),
@@ -203,9 +205,11 @@ export function dataLeftBehind(marked: Iterable<string>, logged: Iterable<string
  * each (Ledger.copiesOf): the app's own card offers to import and trash those.
  */
 export async function withoutSyncCopies(left: DataLeft[], kept: Iterable<string>, copiesOf: (dataPath: string, paths: readonly string[]) => Promise<{ path: string }[]>): Promise<DataLeft[]> {
+  if (!left.length) return [];
   const paths = left.map((d) => d.dataPath);
   const copies = new Set<string>();
-  for (const dataPath of kept) for (const c of await copiesOf(dataPath, paths)) copies.add(c.path);
+  const results = await Promise.all([...kept].map((dataPath) => copiesOf(dataPath, paths)));
+  for (const list of results) for (const c of list) copies.add(c.path);
   return left.filter((d) => !copies.has(d.dataPath));
 }
 

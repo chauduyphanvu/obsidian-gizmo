@@ -1,6 +1,7 @@
 import { storeOf } from "./actions.ts";
 import type { Actor } from "./activity.ts";
 import type { AppEntry, BackgroundEnv } from "./background.ts";
+import { textHash } from "./hash.ts";
 import { importable, importedText, runImport, type ImportMap, type Imported } from "./import.ts";
 import { basename } from "./store.ts";
 
@@ -17,6 +18,8 @@ export class Imports {
   private queue: Promise<unknown> = Promise.resolve();
   /** What each folder's file that couldn't be read last said, so a folder read again doesn't tell it again. */
   private failed = new Map<string, string>();
+  /** Hash of each folder file already imported for a given kind definition + map, to skip re-parsing unchanged files. */
+  private done = new Map<string, string>();
 
   constructor(env: BackgroundEnv, host: { granted: (entry: AppEntry) => boolean; say: (message: string) => void }) {
     this.env = env;
@@ -38,14 +41,23 @@ export class Imports {
       for (const map of kind.imports) {
         if (map.folder === undefined) continue;
         for (const path of (this.env.data.host.filesIn?.(map.folder) ?? []).filter(importable).sort()) {
-          const r = await this.read(entry, map, path, "import").catch((e: Error) => ({ error: e.message }));
           const key = `${entry.path}\n${map.name}\n${path}`;
+          const text = await this.env.data.host.readFile(path).catch((e: Error) => ({ error: e.message }));
+          if (typeof text !== "string") {
+            if (this.failed.get(key) !== text.error) this.say(`${entry.name}: couldn't import ${basename(path)}: ${text.error}`);
+            this.failed.set(key, text.error);
+            continue;
+          }
+          const sig = `${entry.definition.length}:${textHash(entry.definition)}:${textHash(text)}`;
+          if (this.done.get(key) === sig) continue;
+          const r = await this.readText(entry, map, path, text, "import").catch((e: Error) => ({ error: e.message }));
           if ("error" in r) {
             if (this.failed.get(key) !== r.error) this.say(`${entry.name}: couldn't import ${basename(path)}: ${r.error}`);
             this.failed.set(key, r.error);
             continue;
           }
           this.failed.delete(key);
+          this.done.set(key, sig);
           if (r.added) this.say(importedText(r, entry.name, basename(path)));
         }
       }
@@ -60,8 +72,12 @@ export class Imports {
   }
 
   private async read(entry: AppEntry, map: ImportMap, path: string, actor: Actor): Promise<Imported> {
-    const kind = entry.spec.kind!;
     const text = await this.env.data.host.readFile(path);
+    return this.readText(entry, map, path, text, actor);
+  }
+
+  private readText(entry: AppEntry, map: ImportMap, path: string, text: string, actor: Actor): Promise<Imported> {
+    const kind = entry.spec.kind!;
     const deps = this.env.actionDeps(entry.path, entry.dataPath, actor);
     return runImport({ store: storeOf(deps), now: () => this.env.now(), log: (what, changes) => deps.log?.(what, changes) }, kind, map, { path, text });
   }

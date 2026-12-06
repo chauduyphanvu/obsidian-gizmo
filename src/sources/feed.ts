@@ -14,6 +14,7 @@ const NAMED = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["
 
 /** Text with its XML entities decoded: the five named ones, `&nbsp;`, and numbered ones. */
 export function decode(text: string): string {
+  if (!text.includes("&")) return text;
   return text.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g, (all, dec?: string, hex?: string, name?: string) => {
     if (name) return NAMED.get(name) ?? all;
     const code = dec !== undefined ? Number(dec) : parseInt(hex!, 16);
@@ -21,7 +22,15 @@ export function decode(text: string): string {
   });
 }
 
-const isSpace = (ch: string | undefined) => ch !== undefined && /\s/.test(ch);
+function isSpaceCode(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 160;
+}
+
+const isSpace = (ch: string | undefined) => ch !== undefined && (isSpaceCode(ch.charCodeAt(0)) || /\s/.test(ch));
+
+function isWordCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+}
 
 /**
  * Text with A–Z in lower case and every other character as it was, so positions in it are
@@ -48,6 +57,7 @@ interface Element {
   /** What follows the name inside the start tag (from its first space), or undefined when nothing does. */
   attrs: string | undefined;
   content: string;
+  lowerContent: string;
 }
 
 /** Every element of these names in order, none inside another found before it; `lower` is `text` in lower case. */
@@ -66,24 +76,30 @@ function* elements(text: string, lower: string, names: string[]): Generator<Elem
       unended.add(name);
       continue;
     }
-    yield { start: at, end: close.end, attrs: gt > after ? text.slice(after, gt) : undefined, content: text.slice(gt + 1, close.start) };
+    yield {
+      start: at, end: close.end,
+      attrs: gt > after ? text.slice(after, gt) : undefined,
+      content: text.slice(gt + 1, close.start),
+      lowerContent: lower.slice(gt + 1, close.start),
+    };
     at = close.end - 1;
   }
 }
 
 /** Character data as text: CDATA is taken as written, anything else has its entities decoded. */
 function xmlText(raw: string): string {
+  if (!raw.includes("<![CDATA[")) return decode(raw);
   // The parts `raw.split(/(<!\[CDATA\[[\s\S]*?\]\]>)/)` gives: text, then each CDATA section whole.
   const parts: string[] = [];
   let from = 0;
   for (let at = raw.indexOf("<![CDATA["); at !== -1; at = raw.indexOf("<![CDATA[", from)) {
     const end = raw.indexOf("]]>", at + 9);
     if (end === -1) break;
-    parts.push(raw.slice(from, at), raw.slice(at, end + 3));
+    parts.push(decode(raw.slice(from, at)), raw.slice(at + 9, end));
     from = end + 3;
   }
-  parts.push(raw.slice(from));
-  return parts.map((part) => (part.startsWith("<![CDATA[") ? part.slice(9, -3) : decode(part))).join("");
+  parts.push(decode(raw.slice(from)));
+  return parts.join("");
 }
 
 const collapse = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -99,12 +115,14 @@ const BLOCK_TAGS = new Set(["p", "br", "div", "li", "ul", "ol", "h1", "h2", "h3"
  * next `>`. With none left after a start, nothing later is a tag either.
  */
 function replaceTags(text: string, named: (name: string, after: string | undefined) => boolean, by: string): string {
+  let at = text.indexOf("<");
+  if (at === -1) return text;
   let out = "";
   let from = 0;
-  for (let at = text.indexOf("<"); at !== -1; at = text.indexOf("<", at + 1)) {
-    const slash = text[at + 1] === "/" ? 1 : 0;
+  for (; at !== -1; at = text.indexOf("<", at + 1)) {
+    const slash = text.charCodeAt(at + 1) === 47 ? 1 : 0; // '/'
     let end = at + 1 + slash;
-    while (end < text.length && /\w/.test(text[end])) end++;
+    while (end < text.length && isWordCode(text.charCodeAt(end))) end++;
     if (!named(text.slice(at + 1 + slash, end), text[at + 1 + slash])) continue;
     const gt = text.indexOf(">", at + 1);
     if (gt === -1) break;
@@ -120,7 +138,9 @@ function replaceTags(text: string, named: (name: string, after: string | undefin
  * (`<script … />`) holds nothing; one with no end runs to the end of the text.
  */
 function withoutCode(text: string): string {
+  if (!text.includes("<")) return text;
   const lower = lowerAscii(text);
+  if (!lower.includes("<script") && !lower.includes("<style")) return text;
   let out = "";
   let from = 0;
   for (let at = lower.indexOf("<"); at !== -1; at = lower.indexOf("<", at + 1)) {
@@ -143,6 +163,7 @@ function withoutCode(text: string): string {
 
 /** A summary or description holds HTML: its scripts, styles and markup go, its entities are decoded a second time. */
 function summaryOf(raw: string): string {
+  if (!raw) return "";
   const blocks = replaceTags(withoutCode(xmlText(raw)), (name) => BLOCK_TAGS.has(name.toLowerCase()), " ");
   const text = collapse(decode(replaceTags(blocks, (_, first) => first !== undefined && /[A-Za-z!]/.test(first), "")));
   if (text.length <= SUMMARY_MAX) return text;
@@ -152,10 +173,10 @@ function summaryOf(raw: string): string {
   return `${text.slice(0, cut)}…`;
 }
 
-/** The content of the first `<name>` element in `body` (`name` may carry a prefix, like `dc:creator`). */
-function inner(body: string, name: string): string | undefined {
-  const lower = lowerAscii(body);
-  return elements(body, lower, [lowerAscii(name)]).next().value?.content;
+/** The content of the first `<name>` element in `body` (`name` must be lower-case ASCII). */
+function inner(body: string, lower: string, lowerName: string): { content: string; lowerContent: string } | undefined {
+  const r = elements(body, lower, [lowerName]).next();
+  return r.done ? undefined : r.value;
 }
 
 /** `name="value"` and `name='value'` pairs, names in lower case, values with entities decoded; the last of a name wins. */
@@ -192,9 +213,8 @@ function attributes(text: string): Record<string, string> {
 }
 
 /** RSS puts the address in the element, Atom in `href`; of several Atom links the page itself is preferred. */
-function linkOf(body: string): string {
+function linkOf(body: string, lower: string): string {
   let page: string | undefined, other: string | undefined, text: string | undefined;
-  const lower = lowerAscii(body);
   let unended = false;
   for (let at = lower.indexOf("<link"); at !== -1; at = lower.indexOf("<link", at + 1)) {
     const after = at + 5;
@@ -240,24 +260,30 @@ function dateOf(raw: string): string {
   return minuteIn(t);
 }
 
-function firstOf(body: string, names: string[]): string | undefined {
-  for (const name of names) {
-    const raw = inner(body, name);
+function firstOf(body: string, lower: string, lowerNames: readonly string[]): string | undefined {
+  for (let i = 0; i < lowerNames.length; i++) {
+    const raw = inner(body, lower, lowerNames[i])?.content;
     if (raw !== undefined) return raw;
   }
   return undefined;
 }
 
-function itemRow(attrs: string, body: string): Row {
-  const author = inner(body, "author");
-  const who = author !== undefined ? inner(author, "name") ?? author : inner(body, "dc:creator");
-  const date = firstOf(body, ["pubDate", "updated", "published", "dc:date"]);
-  const id = firstOf(body, ["guid", "id"]);
+const DATE_TAGS = ["pubdate", "updated", "published", "dc:date"] as const;
+const ID_TAGS = ["guid", "id"] as const;
+const SUMMARY_TAGS = ["description", "summary", "content:encoded", "content"] as const;
+
+function itemRow(attrs: string, body: string, lower: string): Row {
+  const authorEl = inner(body, lower, "author");
+  const who = authorEl !== undefined
+    ? inner(authorEl.content, authorEl.lowerContent, "name")?.content ?? authorEl.content
+    : inner(body, lower, "dc:creator")?.content;
+  const date = firstOf(body, lower, DATE_TAGS);
+  const id = firstOf(body, lower, ID_TAGS);
   return {
-    title: textOf(inner(body, "title") ?? ""),
-    link: linkOf(body),
+    title: textOf(inner(body, lower, "title")?.content ?? ""),
+    link: linkOf(body, lower),
     date: date === undefined ? "" : dateOf(textOf(date)),
-    summary: summaryOf(firstOf(body, ["description", "summary", "content:encoded", "content"]) ?? ""),
+    summary: summaryOf(firstOf(body, lower, SUMMARY_TAGS) ?? ""),
     author: textOf(who ?? ""),
     // RSS 1.0 names an item in `rdf:about`.
     id: id !== undefined ? textOf(id) : attributes(attrs)["rdf:about"] ?? "",
@@ -271,6 +297,6 @@ function itemRow(attrs: string, body: string): Row {
  */
 export function parseFeed(text: string): Row[] {
   const rows: Row[] = [];
-  for (const e of elements(text, lowerAscii(text), ["item", "entry"])) rows.push(itemRow(e.attrs ?? "", e.content));
+  for (const e of elements(text, lowerAscii(text), ["item", "entry"])) rows.push(itemRow(e.attrs ?? "", e.content, e.lowerContent));
   return rows;
 }

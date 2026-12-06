@@ -6,7 +6,7 @@ import { sourceDef } from "./sources/registry.ts";
 import { APP_KEYS, COMPONENT_KEYS, KIND_KEYS } from "./store.ts";
 import { COMMON_KEYS, FIELD_TYPES, isPlainObject, readFields } from "./keys.ts";
 import { VIEW_DEFS, viewDef } from "./views/registry.ts";
-import { contextAt, isKindNote, noteKind, valueBeside, type Context, type Position } from "./yamlpos.ts";
+import { contextAt, isKindNote, noteKind, parseFrontmatter, valueBeside, type Context, type Position } from "./yamlpos.ts";
 
 /** One plain-language line for every key a note can hold: the note's own, a panel's, a data block's. */
 export const KEY_HINTS: Record<string, string> = {
@@ -347,15 +347,17 @@ export function completion(s: Suggestion, after: string): string {
 export function suggestionsAt(
   lines: string[], line: number, ch: number, frontmatter?: () => Record<string, unknown> | undefined,
 ): { from: Position; prefix: string; suggestions: Suggestion[] } | undefined {
-  const isKind = isKindNote(lines);
-  const kind = noteKind(lines) ?? (isKind ? "kind" : undefined);
-  const ctx = kind && contextAt(lines, line, ch);
+  const fm = parseFrontmatter(lines);
+  if (!fm) return undefined;
+  const isKind = isKindNote(fm);
+  const kind = noteKind(fm) ?? (isKind ? "kind" : undefined);
+  const ctx = kind && contextAt(fm, line, ch);
   if (!ctx || (ctx.position === "key" && !ctx.prefix)) return undefined;
   const named = ctx.position === "value" && (ctx.key === "source" || (FIELD_KEYS as readonly string[]).includes(ctx.key ?? ""));
   let own: OwnNames | undefined;
   if (named && frontmatter) {
     const names = appNames(frontmatter());
-    const source = valueBeside(lines, line, ch, "source");
+    const source = valueBeside(fm, line, ch, "source");
     own = { sources: names.sources, fields: (source !== undefined && names.fields[source]) || {} };
   }
   const suggestions = suggestionsFor(ctx, kind === "component", own, isKind);

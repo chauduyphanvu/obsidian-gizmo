@@ -522,6 +522,16 @@ export function isUrl(source: string | undefined): source is string {
  * `internal` holds what expansion added (a chain's stages, a schema, a save target); the view's
  * checks see it.
  */
+const allowedKeysCache = new Map<string, Set<string>>();
+function allowedKeysOf(def: { id: string; keys: readonly string[] }): Set<string> {
+  let set = allowedKeysCache.get(def.id);
+  if (!set) {
+    set = new Set<string>([...COMMON_KEYS, ...def.keys]);
+    allowedKeysCache.set(def.id, set);
+  }
+  return set;
+}
+
 export function checkPanel(raw: Record<string, unknown>, strict: boolean, internal: Partial<Panel> = {}): { panel?: Panel; errors: string[] } {
   const def = typeof raw.view === "string" ? viewDef(raw.view) : undefined;
   if (!def) {
@@ -529,7 +539,7 @@ export function checkPanel(raw: Record<string, unknown>, strict: boolean, intern
     const typed = raw.view === undefined ? Object.keys(raw).find((k) => nearMiss(k, ["view"]) !== undefined) : undefined;
     return { errors: [typed === undefined ? viewProblem(raw.view) : `unknown key "${typed}" (did you mean view?)`] };
   }
-  const allowed = new Set<string>([...COMMON_KEYS, ...def.keys]);
+  const allowed = allowedKeysOf(def);
   const errors: string[] = [];
   const panel: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
@@ -1172,18 +1182,29 @@ const STAND_INS: readonly unknown[] = ["x", 1, true];
 function checkStandIns(
   template: Record<string, unknown>, values: Readonly<Record<string, unknown>>, late: (name: string) => boolean, strict: boolean,
 ): { panel?: Panel; errors: string[] } {
-  const runs = STAND_INS.map((s) => {
+  const runOne = (s: unknown) => {
     const filled = resolveWith(template, (ref) => (late(ref.input) ? s : readRef(values[ref.input], ref.path)), []);
     return checkTemplate(filled as Record<string, unknown>, strict);
-  });
-  const found = runs.find((r) => r.panel)?.panel;
-  if (!found) return runs[0];
+  };
+  const r0 = runOne(STAND_INS[0]);
+  let found = r0.panel;
+  let common = r0.errors;
+  // When the first stand-in already produces a valid panel with zero errors, the remaining stand-ins cannot change the result.
+  if (!found || common.length > 0) {
+    for (let i = 1; i < STAND_INS.length; i++) {
+      const r = runOne(STAND_INS[i]);
+      if (!found && r.panel) found = r.panel;
+      if (common.length > 0) common = common.filter((e) => r.errors.includes(e));
+      if (found && common.length === 0) break;
+    }
+  }
+  if (!found) return r0;
   // A stand-in is no value anyone gave: where a title shows the checked panel, it says … in its place.
   const title = template.title !== undefined && typeof found.title === "string"
     ? String(resolveWith(template.title, (ref) => (late(ref.input) ? "…" : readRef(values[ref.input], ref.path)), []))
     : undefined;
   const panel = title === undefined ? found : { ...found, title };
-  return { panel, errors: runs[0].errors.filter((e) => runs.every((r) => r.errors.includes(e))) };
+  return { panel, errors: common };
 }
 
 /** What opening a component note shows: how to use it, and a preview when every param has a default. */

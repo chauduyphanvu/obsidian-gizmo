@@ -67,17 +67,30 @@ function stampOf(wall: number, counter: number): string {
   return `${new Date(wall).toISOString()}/${counter}`;
 }
 
+const STAMP_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\/(\d+)$/;
+const stampCache = new WeakMap<LedgerEvent, { wall: number; counter: number }>();
+
 export function parseStamp(t: string): { wall: number; counter: number } | undefined {
-  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\/(\d+)$/.exec(t);
+  const m = STAMP_RE.exec(t);
   if (!m) return undefined;
   const wall = Date.parse(m[1]);
   return Number.isNaN(wall) ? undefined : { wall, counter: Number(m[2]) };
 }
 
+/** Cached parsed stamp for a LedgerEvent (falls back to parseStamp if external/unseen). */
+export function eventStamp(e: LedgerEvent): { wall: number; counter: number } {
+  let s = stampCache.get(e);
+  if (!s) {
+    s = parseStamp(e.t)!;
+    stampCache.set(e, s);
+  }
+  return s;
+}
+
 /** The order events apply in: time, then counter, then device. */
 export function compareEvents(a: LedgerEvent, b: LedgerEvent): number {
-  const pa = parseStamp(a.t)!;
-  const pb = parseStamp(b.t)!;
+  const pa = eventStamp(a);
+  const pb = eventStamp(b);
   return pa.wall - pb.wall || pa.counter - pb.counter || (a.d < b.d ? -1 : a.d > b.d ? 1 : 0);
 }
 
@@ -125,16 +138,21 @@ export function parseLog(text: string): { events: LedgerEvent[]; bad: number } {
 function isEvent(e: unknown): e is LedgerEvent {
   if (!e || typeof e !== "object") return false;
   const x = e as Record<string, unknown>;
-  if (typeof x.t !== "string" || !parseStamp(x.t) || typeof x.d !== "string") return false;
+  if (typeof x.t !== "string" || typeof x.d !== "string") return false;
+  const parsed = parseStamp(x.t);
+  if (!parsed) return false;
+  let ok: boolean;
   switch (x.op) {
-    case "add": return typeof x.l === "string" && typeof x.row === "string" && !!x.v && typeof x.v === "object" && !Array.isArray(x.v);
-    case "set": return typeof x.l === "string" && typeof x.row === "string" && typeof x.f === "string";
-    case "del": return typeof x.l === "string" && typeof x.row === "string";
-    case "tick": case "untick": return typeof x.l === "string" && typeof x.item === "string";
-    case "clear": return typeof x.l === "string";
-    case "undo": case "redo": return Array.isArray(x.ev) && x.ev.every((v) => typeof v === "string");
+    case "add": ok = typeof x.l === "string" && typeof x.row === "string" && !!x.v && typeof x.v === "object" && !Array.isArray(x.v); break;
+    case "set": ok = typeof x.l === "string" && typeof x.row === "string" && typeof x.f === "string"; break;
+    case "del": ok = typeof x.l === "string" && typeof x.row === "string"; break;
+    case "tick": case "untick": ok = typeof x.l === "string" && typeof x.item === "string"; break;
+    case "clear": ok = typeof x.l === "string"; break;
+    case "undo": case "redo": ok = Array.isArray(x.ev) && x.ev.every((v) => typeof v === "string"); break;
     default: return false;
   }
+  if (ok) stampCache.set(e as LedgerEvent, parsed);
+  return ok;
 }
 
 /** A row id: 16 hex characters, two FNV-1a hashes of the seed made in one pass. */
@@ -214,19 +232,26 @@ export interface FolderState {
   last?: { t: string; d: string };
 }
 
+function sameJsonVal(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
  * Lists being folded: a base, then events applied one at a time in the order they apply. Kept
  * between reads, so the events a save or a sync adds are applied on top rather than folding
  * everything again; it says which rows each application changed.
  */
 export class Folder {
-  private lists = new Map<string, { order: string[]; rows: Map<string, Row>; cells: Map<string, Cell>; conflicts: Conflict[] }>();
-  readonly ticked: Map<string, string[]>;
+  // JS Map preserves exact insertion order across set (insert/update) and O(1) delete.
+  private lists = new Map<string, { rows: Map<string, Row>; cells: Map<string, Cell>; conflicts: Conflict[] }>();
+  private tickedSets = new Map<string, Set<string>>();
   readonly applied = new Set<string>();
   /** The last event applied: one that comes after it can be applied on top. */
   last: LedgerEvent | undefined;
-  /** Rows deleted, or added by an event that was undone: another add of the same id doesn't bring them back. */
-  private gone = new Set<string>();
+  /** Rows deleted, or added by an event that was undone, keyed by list name -> Set<rowId>. */
+  private goneByList = new Map<string, Set<string>>();
   /** Rows changed since last taken. */
   private touched = new Set<string>();
   private caps: Record<string, number>;
@@ -235,25 +260,42 @@ export class Folder {
     this.caps = caps;
     for (const [name, { rows, ids, conflicts, gone }] of Object.entries(base.lists)) {
       const l = this.listOf(name);
-      l.conflicts.push(...(conflicts ?? []));
-      for (const id of gone ?? []) this.gone.add(`${name}\n${id}`);
+      if (conflicts?.length) l.conflicts.push(...conflicts);
+      if (gone?.length) {
+        const g = this.goneSet(name);
+        for (let i = 0; i < gone.length; i++) g.add(gone[i]);
+      }
       // A base row is copied only when an event changes it.
-      rows.forEach((r, i) => {
-        if (l.rows.has(ids[i])) return;
-        l.order.push(ids[i]);
-        l.rows.set(ids[i], r);
-      });
+      for (let i = 0; i < rows.length; i++) {
+        const id = ids[i];
+        if (!l.rows.has(id)) l.rows.set(id, rows[i]);
+      }
     }
-    this.ticked = new Map(Object.entries(base.ticked).map(([k, v]) => [k, [...v]]));
+    for (const [k, v] of Object.entries(base.ticked)) this.tickedSets.set(k, new Set(v));
+  }
+
+  get ticked(): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    for (const [k, set] of this.tickedSets) out.set(k, [...set]);
+    return out;
   }
 
   private listOf(name: string) {
     let l = this.lists.get(name);
     if (!l) {
-      l = { order: [], rows: new Map(), cells: new Map(), conflicts: [] };
+      l = { rows: new Map(), cells: new Map(), conflicts: [] };
       this.lists.set(name, l);
     }
     return l;
+  }
+
+  private goneSet(name: string): Set<string> {
+    let s = this.goneByList.get(name);
+    if (!s) {
+      s = new Set();
+      this.goneByList.set(name, s);
+    }
+    return s;
   }
 
   /** Whether an event comes after everything applied, so applying it on top gives what folding everything would. */
@@ -266,13 +308,13 @@ export class Folder {
    * so undoing either takes the row away.
    */
   hide(e: LedgerEvent): void {
-    if (e.op === "add") this.gone.add(`${e.l}\n${e.row}`);
+    if (e.op === "add") this.goneSet(e.l).add(e.row);
   }
 
   /** Makes the list an event names, even when the event itself doesn't apply (it was undone). */
   names(e: LedgerEvent): void {
     if (e.op === "add" || e.op === "set" || e.op === "del") this.listOf(e.l);
-    else if ((e.op === "tick" || e.op === "untick" || e.op === "clear") && !this.ticked.has(e.l)) this.ticked.set(e.l, []);
+    else if ((e.op === "tick" || e.op === "untick" || e.op === "clear") && !this.tickedSets.has(e.l)) this.tickedSets.set(e.l, new Set());
   }
 
   apply(e: LedgerEvent): void {
@@ -283,8 +325,7 @@ export class Folder {
     switch (e.op) {
       case "add": {
         const l = this.listOf(e.l);
-        if (l.rows.has(e.row) || this.gone.has(`${e.l}\n${e.row}`)) break;
-        l.order.push(e.row);
+        if (l.rows.has(e.row) || this.goneByList.get(e.l)?.has(e.row)) break;
         l.rows.set(e.row, e.v);
         this.touched.add(e.row);
         break;
@@ -299,9 +340,9 @@ export class Folder {
         const key = `${e.row}\n${e.f}`;
         const last = l.cells.get(key);
         // Two sets from the same value that didn't see each other: the later wins, the other is kept.
-        if (last && last.d !== e.d && JSON.stringify(last.from) === JSON.stringify(e.from)) {
+        if (last && last.d !== e.d && sameJsonVal(last.from, e.from)) {
           l.conflicts.push({ row: e.row, field: e.f, value: last.value, by: last.d, t: last.t });
-        } else if (JSON.stringify(row[e.f]) === JSON.stringify(e.from)) {
+        } else if (l.conflicts.length > 0 && sameJsonVal(row[e.f], e.from)) {
           // A set that saw the value before it settles the cell.
           l.conflicts = l.conflicts.filter((c) => !(c.row === e.row && c.field === e.f));
         }
@@ -312,24 +353,26 @@ export class Folder {
       }
       case "del": {
         const l = this.listOf(e.l);
-        this.gone.add(`${e.l}\n${e.row}`);
+        this.goneSet(e.l).add(e.row);
         if (!l.rows.delete(e.row)) break;
-        l.order = l.order.filter((r) => r !== e.row);
-        l.conflicts = l.conflicts.filter((c) => c.row !== e.row);
+        if (l.conflicts.length > 0) l.conflicts = l.conflicts.filter((c) => c.row !== e.row);
         this.touched.add(e.row);
         break;
       }
       case "tick": {
-        const items = this.ticked.get(e.l) ?? [];
-        if (!items.includes(e.item)) this.ticked.set(e.l, [...items, e.item]);
+        let items = this.tickedSets.get(e.l);
+        if (!items) this.tickedSets.set(e.l, (items = new Set()));
+        items.add(e.item);
         break;
       }
       case "untick": {
-        this.ticked.set(e.l, (this.ticked.get(e.l) ?? []).filter((i) => i !== e.item));
+        this.tickedSets.get(e.l)?.delete(e.item);
         break;
       }
       case "clear": {
-        this.ticked.set(e.l, []);
+        let items = this.tickedSets.get(e.l);
+        if (items) items.clear();
+        else this.tickedSets.set(e.l, new Set());
         break;
       }
     }
@@ -342,19 +385,27 @@ export class Folder {
    */
   save(maxGone: number): FolderState {
     const lists: FolderState["lists"] = {};
+    const gone: string[] = [];
     for (const [name, l] of this.lists) {
       const cap = this.caps[name];
-      const order = cap !== undefined && l.order.length > cap ? l.order.slice(l.order.length - cap) : l.order;
+      const allIds = [...l.rows.keys()];
+      const order = cap !== undefined && allIds.length > cap ? allIds.slice(allIds.length - cap) : allIds;
       const kept = new Set(order);
+      const rows = new Array<Row>(order.length);
+      for (let i = 0; i < order.length; i++) rows[i] = l.rows.get(order[i])!;
       lists[name] = {
-        order: [...order],
-        rows: order.map((id) => l.rows.get(id)!),
+        order,
+        rows,
         cells: [...l.cells].filter(([key]) => kept.has(key.slice(0, key.indexOf("\n")))),
         conflicts: l.conflicts.filter((c) => kept.has(c.row)),
       };
+      const listGone = this.goneIn(name);
+      const start = Math.max(0, listGone.length - maxGone);
+      for (let i = start; i < listGone.length; i++) gone.push(`${name}\n${listGone[i]}`);
     }
-    const gone = [...this.lists.keys()].flatMap((name) => this.goneIn(name).slice(-maxGone).map((id) => `${name}\n${id}`));
-    return { lists, ticked: Object.fromEntries(this.ticked), gone, ...(this.last && { last: { t: this.last.t, d: this.last.d } }) };
+    const ticked: Record<string, string[]> = {};
+    for (const [k, s] of this.tickedSets) ticked[k] = [...s];
+    return { lists, ticked, gone, ...(this.last && { last: { t: this.last.t, d: this.last.d } }) };
   }
 
   /** A folder going on from a saved state; what it holds is its own, never the state's. */
@@ -362,13 +413,16 @@ export class Folder {
     const f = new Folder({ lists: {}, ticked: {} }, caps);
     for (const [name, l] of Object.entries(state.lists)) {
       const into = f.listOf(name);
-      into.order = [...l.order];
-      l.order.forEach((id, i) => into.rows.set(id, l.rows[i]));
+      for (let i = 0; i < l.order.length; i++) into.rows.set(l.order[i], l.rows[i]);
       into.cells = new Map(l.cells);
       into.conflicts = [...l.conflicts];
     }
-    for (const [name, items] of Object.entries(state.ticked)) f.ticked.set(name, [...items]);
-    for (const key of state.gone) f.gone.add(key);
+    for (const [name, items] of Object.entries(state.ticked)) f.tickedSets.set(name, new Set(items));
+    for (let i = 0; i < state.gone.length; i++) {
+      const key = state.gone[i];
+      const nl = key.indexOf("\n");
+      if (nl >= 0) f.goneSet(key.slice(0, nl)).add(key.slice(nl + 1));
+    }
     if (state.last) f.last = state.last as LedgerEvent;
     return f;
   }
@@ -380,13 +434,13 @@ export class Folder {
 
   /** Whether a row stays out whatever add of it comes later: it was deleted, or the add of it was undone. */
   isGone(list: string, id: string): boolean {
-    return this.gone.has(`${list}\n${id}`);
+    return this.goneByList.get(list)?.has(id) ?? false;
   }
 
   /** Each list's rows that stay out whatever add comes later, for a snapshot to keep. */
   goneIn(list: string): string[] {
-    const prefix = `${list}\n`;
-    return [...this.gone].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
+    const s = this.goneByList.get(list);
+    return s ? [...s] : [];
   }
 
   /** The rows applications changed since last asked. */
@@ -399,11 +453,34 @@ export class Folder {
   lists_(): Map<string, FoldedList> {
     const out = new Map<string, FoldedList>();
     for (const [name, l] of this.lists) {
-      let ids = l.order;
       const cap = this.caps[name];
-      if (cap !== undefined && ids.length > cap) ids = ids.slice(ids.length - cap);
-      const keep = cap !== undefined ? new Set(ids) : undefined;
-      out.set(name, { rows: ids.map((id) => l.rows.get(id)!), ids: [...ids], conflicts: keep ? l.conflicts.filter((c) => keep.has(c.row)) : [...l.conflicts] });
+      const total = l.rows.size;
+      if (cap !== undefined && total > cap) {
+        const skip = total - cap;
+        const rows = new Array<Row>(cap);
+        const ids = new Array<string>(cap);
+        let idx = 0, outIdx = 0;
+        for (const [id, r] of l.rows) {
+          if (idx++ < skip) continue;
+          ids[outIdx] = id;
+          rows[outIdx] = r;
+          outIdx++;
+        }
+        const conflicts = l.conflicts.length > 0
+          ? (() => { const keep = new Set(ids); return l.conflicts.filter((c) => keep.has(c.row)); })()
+          : [];
+        out.set(name, { rows, ids, conflicts });
+      } else {
+        const rows = new Array<Row>(total);
+        const ids = new Array<string>(total);
+        let i = 0;
+        for (const [id, r] of l.rows) {
+          ids[i] = id;
+          rows[i] = r;
+          i++;
+        }
+        out.set(name, { rows, ids, conflicts: l.conflicts.length > 0 ? [...l.conflicts] : [] });
+      }
     }
     return out;
   }
@@ -452,5 +529,10 @@ export function undoneEvents(events: readonly LedgerEvent[], from: Iterable<stri
 
 /** The events up to and including time `at` (ms): the data as it was then. */
 export function eventsAt(events: readonly LedgerEvent[], at: number): LedgerEvent[] {
-  return events.filter((e) => parseStamp(e.t)!.wall <= at);
+  const out: LedgerEvent[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (eventStamp(e).wall <= at) out.push(e);
+  }
+  return out;
 }

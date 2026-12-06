@@ -78,10 +78,12 @@ export class LensIndex {
     const fm = this.data.host.frontmatter(path);
     if (runsAsApp(fm)) return [];
     if (/ data\.md$/i.test(path) && this.data.host.fileInfo(path.replace(/ data\.md$/i, ".md"))) return [];
-    return [...this.all()]
-      .filter(([component, scope]) => this.data.notes(scope).some((r) => r.path === path) && this.definition(component, path))
-      .map(([component]) => component)
-      .sort((a, b) => basename(a).localeCompare(basename(b)));
+    const out: string[] = [];
+    for (const [component, scope] of this.all()) {
+      if (this.data.inScope(scope, path) && this.definition(component, path)) out.push(component);
+    }
+    if (out.length > 1) out.sort((a, b) => basename(a).localeCompare(basename(b)));
+    return out;
   }
 
   /** What a lens runs as on a note (see lensDefinition); undefined once it isn't a lens. */

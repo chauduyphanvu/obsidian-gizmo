@@ -1,7 +1,7 @@
 import { listed, textOf } from "../text.ts";
-import { extent, formatValue, getPath, rowsOf, seriesOf, type Point, type Row } from "../data.ts";
+import { compilePath, extent, formatValue, rowsOf, seriesOf, type Point, type Row } from "../data.ts";
 import { dateWindow, periodStart, shiftPeriod, toTime, type Per } from "../time.ts";
-import { formatErrors, formatFor, formatWith, labelFor, labelOf, mapped } from "../format.ts";
+import { formatErrors, formatFor, formatWith, labelFor, labelOf, localeDate, mapped } from "../format.ts";
 import { NONE, OTHER, partColumn } from "../group.ts";
 import type { Panel } from "../spec.ts";
 import { LEFT_RIGHT, describeChart, emptyText, groupedTotals, heading, picks, roving, selectable, seriesNames, whyEmpty } from "./common.ts";
@@ -23,9 +23,23 @@ const NAMED = 6;
 export function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, parent: Element): SVGElementTagNameMap[K] {
   // In the parent's own document: a pop-out window has its own.
   const el = parent.ownerDocument.createElementNS(NS, tag);
-  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  for (const k in attrs) el.setAttribute(k, String(attrs[k]));
   parent.appendChild(el);
   return el;
+}
+
+const FMT_MON_YR: Intl.DateTimeFormatOptions = { month: "short", year: "numeric" };
+const FMT_MON_DAY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const FMT_MON_DAY_YR: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+const FMT_LONG_MON_YR: Intl.DateTimeFormatOptions = { month: "long", year: "numeric" };
+const FMT_TIME_HM: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+const FMT_MON_DAY_HM: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
+const FMT_MON_DAY_YR_HM: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" };
+
+function maxMapKey(m: Map<number, number>): number {
+  let max = -Infinity;
+  for (const k of m.keys()) if (k > max) max = k;
+  return max;
 }
 
 /** Round tick values from `min` to `max`, about `count` of them. */
@@ -40,13 +54,12 @@ export function niceTicks(min: number, max: number, count = 4): number[] {
 }
 
 function formatTime(t: number, span: number, per?: Per): string {
-  const d = new Date(t);
-  if (per === "year") return String(d.getFullYear());
-  if (per === "month") return d.toLocaleDateString(undefined, { month: "short", year: "numeric" });
-  if (per) return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  if (span < 2 * 86_400_000) return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  if (span < 400 * 86_400_000) return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  return d.toLocaleDateString(undefined, { month: "short", year: "numeric" });
+  if (per === "year") return String(new Date(t).getFullYear());
+  if (per === "month") return localeDate(t, "c:my", FMT_MON_YR);
+  if (per) return localeDate(t, "c:md", FMT_MON_DAY);
+  if (span < 2 * 86_400_000) return localeDate(t, "c:hm", FMT_TIME_HM);
+  if (span < 400 * 86_400_000) return localeDate(t, "c:md", FMT_MON_DAY);
+  return localeDate(t, "c:my", FMT_MON_YR);
 }
 
 /** How the points of a time axis are told apart in words, which the axis's few labels don't need to. */
@@ -64,17 +77,38 @@ interface TimeNames {
  * time when they are all one day); the year when they span more than one.
  */
 function timeNames(keys: number[], per?: Per): TimeNames {
-  const dates = keys.map((t) => new Date(t));
-  const years = new Set(dates.map((d) => d.getFullYear())).size > 1;
-  const day: Intl.DateTimeFormatOptions = years ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" };
-  const clock = !per && dates.some((d) => d.getHours() !== 0 || d.getMinutes() !== 0);
-  const oneDay = clock && new Set(dates.map((d) => d.toDateString())).size === 1;
-  const date = (i: number) => {
-    const d = dates[i];
-    if (per === "year") return String(d.getFullYear());
-    if (per === "month") return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-    if (oneDay) return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-    return d.toLocaleString(undefined, clock ? { ...day, hour: "numeric", minute: "2-digit" } : day);
+  const n = keys.length;
+  let firstYear = -1;
+  let years = false;
+  let clock = false;
+  let firstDayKey = -1;
+  let sameDay = true;
+  for (let i = 0; i < n; i++) {
+    const d = new Date(keys[i]);
+    const y = d.getFullYear();
+    if (i === 0) firstYear = y;
+    else if (y !== firstYear) years = true;
+    if (!per) {
+      if (d.getHours() !== 0 || d.getMinutes() !== 0) clock = true;
+      const dayKey = y * 400 + d.getMonth() * 32 + d.getDate();
+      if (i === 0) firstDayKey = dayKey;
+      else if (dayKey !== firstDayKey) sameDay = false;
+    }
+  }
+  const oneDay = clock && sameDay;
+  const cache = new Array<string | undefined>(n);
+  const date = (i: number): string => {
+    const hit = cache[i];
+    if (hit !== undefined) return hit;
+    const t = keys[i];
+    let s: string;
+    if (per === "year") s = String(new Date(t).getFullYear());
+    else if (per === "month") s = localeDate(t, "c:lmy", FMT_LONG_MON_YR);
+    else if (oneDay) s = localeDate(t, "c:hm", FMT_TIME_HM);
+    else if (clock) s = years ? localeDate(t, "c:mdyhm", FMT_MON_DAY_YR_HM) : localeDate(t, "c:mdhm", FMT_MON_DAY_HM);
+    else s = years ? localeDate(t, "c:mdy", FMT_MON_DAY_YR) : localeDate(t, "c:md", FMT_MON_DAY);
+    cache[i] = s;
+    return s;
   };
   return {
     date,
@@ -125,6 +159,10 @@ export interface ChartOptions {
   xName?: string;
   /** What it says when there is nothing to draw; else that there is no data to chart yet. */
   empty?: string;
+  /** Internal cache of screen-reader summary & table across resize redraws. */
+  srCache?: { summary?: string; box?: HTMLElement };
+  /** Registers an in-place width-only resize handler to avoid full SVG/DOM teardown on resize. */
+  onResize?: (fn: (width: number) => void) => void;
 }
 
 /** Each x's total across the series. */
@@ -144,26 +182,58 @@ export function legendItem(parent: HTMLElement, colour: string, name: string): H
 
 /** Draws the chart; with nothing to draw, says so instead and gives back the line that says it. */
 export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOptions): HTMLElement | undefined {
-  const W = Math.max(280, Math.round(opts.width));
-  const all = series.flatMap((s) => s.points);
-  if (all.length === 0) return parent.createDiv({ cls: "gz-empty", text: opts.empty ?? "No data to chart yet." });
+  let W = Math.max(280, Math.round(opts.width));
+  let totalPts = 0;
+  for (let s = 0; s < series.length; s++) totalPts += series[s].points.length;
+  if (totalPts === 0) return parent.createDiv({ cls: "gz-empty", text: opts.empty ?? "No data to chart yet." });
   // One shared x axis: times in order, or categories in the order they first appear.
-  const isTime = all.every((p) => toTime(p.x) !== undefined);
-  const keyOf = (x: unknown) => (isTime ? toTime(x)! : textOf(x ?? ""));
+  let isTime = true;
+  const seriesTimes: number[][] = [];
+  for (let s = 0; s < series.length && isTime; s++) {
+    const pts = series[s].points;
+    const ts = new Array<number>(pts.length);
+    for (let j = 0; j < pts.length; j++) {
+      const t = toTime(pts[j].x);
+      if (t === undefined) { isTime = false; break; }
+      ts[j] = t;
+    }
+    if (isTime) seriesTimes.push(ts);
+  }
   const keys: (number | string)[] = [];
   const label = new Map<number | string, unknown>();
-  for (const p of all) {
-    const k = keyOf(p.x);
-    if (!label.has(k)) { label.set(k, p.x); keys.push(k); }
+  if (isTime) {
+    for (let s = 0; s < series.length; s++) {
+      const pts = series[s].points;
+      const ts = seriesTimes[s];
+      for (let j = 0; j < pts.length; j++) {
+        const k = ts[j];
+        if (!label.has(k)) { label.set(k, pts[j].x); keys.push(k); }
+      }
+    }
+    (keys as number[]).sort((a, b) => a - b);
+  } else {
+    for (let s = 0; s < series.length; s++) {
+      const pts = series[s].points;
+      for (let j = 0; j < pts.length; j++) {
+        const k = textOf(pts[j].x ?? "");
+        if (!label.has(k)) { label.set(k, pts[j].x); keys.push(k); }
+      }
+    }
   }
-  if (isTime) (keys as number[]).sort((a, b) => a - b);
-  const index = new Map(keys.map((k, i) => [k, i]));
+  const index = new Map<number | string, number>();
+  for (let i = 0; i < keys.length; i++) index.set(keys[i], i);
   const n = keys.length;
 
   // Each series' values by x position; a missing value leaves a gap (bars) or is joined across (lines).
-  const values = series.map((s) => {
+  const values = series.map((s, si) => {
     const byIndex = new Map<number, number>();
-    for (const p of s.points) byIndex.set(index.get(keyOf(p.x))!, p.y);
+    const pts = s.points;
+    if (isTime) {
+      const ts = seriesTimes[si];
+      for (let j = 0; j < pts.length; j++) byIndex.set(index.get(ts[j])!, pts[j].y);
+    } else {
+      for (let j = 0; j < pts.length; j++) byIndex.set(index.get(textOf(pts[j].x ?? ""))!, pts[j].y);
+    }
     return byIndex;
   });
   const isLine = opts.kind === "line";
@@ -172,7 +242,24 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const totals = stacked ? totalsOf(values) : values[0];
   const oneBar = !isLine && (stacked || series.length === 1);
 
-  let [yMin, yMax] = stacked ? extent([0, ...totals.values()]) : extent(all.map((p) => p.y));
+  let yMin = Infinity, yMax = -Infinity;
+  if (stacked) {
+    yMin = 0; yMax = 0;
+    for (const v of totals.values()) {
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+  } else {
+    for (let s = 0; s < series.length; s++) {
+      const pts = series[s].points;
+      for (let j = 0; j < pts.length; j++) {
+        const v = pts[j].y;
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+    }
+    if (!Number.isFinite(yMin)) [yMin, yMax] = extent([]);
+  }
   if (opts.goal !== undefined) { yMin = Math.min(yMin, opts.goal); yMax = Math.max(yMax, opts.goal); }
   if (!isLine) { yMin = Math.min(0, yMin); yMax = Math.max(0, yMax); }
   if (yMin === yMax) { yMin -= 1; yMax += 1; }
@@ -182,7 +269,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const fmt = (v: number, s = 0) => opts.format?.(v, s) ?? formatValue(v, opts.decimals) + (opts.unit ? ` ${opts.unit}` : "");
   // The last point of each line; the first series' value is written beside it.
   const ends = isLine ? values.map((byIndex) => {
-    const i = Math.max(...byIndex.keys());
+    if (byIndex.size === 0) return undefined;
+    const i = maxMapKey(byIndex);
     const y = byIndex.get(i);
     return y === undefined ? undefined : { i, y };
   }) : [];
@@ -194,7 +282,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const right = Math.max(goalText ? GUTTER : R, room(goalText, 6.4), room(endText, 7.2));
 
   const span = isTime ? (keys[n - 1] as number) - (keys[0] as number) : n - 1;
-  const bandW = (W - L - right) / n;
+  let bandW = (W - L - right) / n;
   const pos = (i: number) => (isTime ? (keys[i] as number) - (keys[0] as number) : i);
   const sx = (i: number) => !isLine || span === 0 ? L + bandW * (i + 0.5) : L + (pos(i) / span) * (W - L - right);
   const sy = (y: number) => T + (1 - (y - yMin) / (yMax - yMin)) * (H - T - B);
@@ -224,21 +312,42 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "gz-chart-svg" }, wrap);
   if (opts.mark) roving(wrap, LEFT_RIGHT);
 
+  const gridlines: SVGLineElement[] = [];
   for (const t of niceTicks(yMin, yMax)) {
     const y = sy(t);
-    svg("line", { x1: L, x2: W - right, y1: y, y2: y, class: "gz-gridline" }, root);
+    gridlines.push(svg("line", { x1: L, x2: W - right, y1: y, y2: y, class: "gz-gridline" }, root));
     svg("text", { x: L - 8, y: y + 4, class: "gz-axis", "text-anchor": "end" }, root).textContent = opts.format?.(t, 0) ?? formatValue(t);
   }
-  // Bars each get a label while they fit (a date needs about 52 px); otherwise the ends and middle.
-  const labelIdx = !isLine && n <= 12 && (!isTime || bandW >= 52) ? keys.map((_, i) => i)
-    : n <= 1 ? [0] : [0, Math.floor((n - 1) / 2), n - 1];
-  const every = labelIdx.length > 3;
-  for (const i of new Set(labelIdx)) {
-    const anchor = every ? "middle" : i === 0 ? "start" : i === n - 1 ? "end" : "middle";
-    svg("text", { x: sx(i), y: H - 6, class: "gz-axis", "text-anchor": anchor }, root).textContent = xLabel(i);
-  }
+  const drawXLabels = (before?: Element | null): SVGTextElement[] => {
+    // Bars each get a label while they fit (a date needs about 52 px); otherwise the ends and middle.
+    const labelIdx = !isLine && n <= 12 && (!isTime || bandW >= 52) ? keys.map((_, i) => i)
+      : n <= 1 ? [0] : [0, Math.floor((n - 1) / 2), n - 1];
+    const every = labelIdx.length > 3;
+    const out: SVGTextElement[] = [];
+    const doc = root.ownerDocument;
+    for (const i of new Set(labelIdx)) {
+      const anchor = every ? "middle" : i === 0 ? "start" : i === n - 1 ? "end" : "middle";
+      const el = doc.createElementNS(NS, "text");
+      el.setAttribute("x", String(sx(i)));
+      el.setAttribute("y", String(H - 6));
+      el.setAttribute("class", "gz-axis");
+      el.setAttribute("text-anchor", anchor);
+      if (before) el.setAttribute("aria-hidden", "true");
+      el.textContent = xLabel(i);
+      if (before) root.insertBefore(el, before);
+      else root.appendChild(el);
+      out.push(el);
+    }
+    return out;
+  };
+  let xLabelEls = drawXLabels();
 
   const barAt = new Map<number, SVGElement>();
+  const barIndex = new WeakMap<EventTarget, number>();
+  const oneBarRefs: { el: SVGPathElement; i: number; y: number }[] = [];
+  const multiBarRefs: { el: SVGPathElement; i: number; s: number; y: number }[] = [];
+  const zeroY = sy(0);
+  const firstMark = root.lastElementChild;
   if (isLine) {
     values.forEach((byIndex, s) => {
       const pts = [...byIndex].sort((a, b) => a[0] - b[0]);
@@ -253,39 +362,44 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     });
   } else if (oneBar) {
     const w = Math.max(1, Math.min(BAR_MAX, bandW - GAP));
-    const zero = sy(0);
     // Left to right, not in the data's order, so the arrow keys step through the bars as they are seen.
     for (let i = 0; i < n; i++) {
       const y = totals.get(i);
       if (y === undefined || y === 0) continue;
       const over = opts.goal !== undefined && y > opts.goal;
-      const bar = svg("path", { d: barPath(sx(i) - w / 2, w, zero, sy(y)), class: classes("gz-bar", current(i) && "is-now", over && "is-over") }, root);
+      const bar = svg("path", { d: barPath(sx(i) - w / 2, w, zeroY, sy(y)), class: classes("gz-bar", current(i) && "is-now", over && "is-over") }, root);
       barAt.set(i, bar);
+      barIndex.set(bar, i);
+      oneBarRefs.push({ el: bar, i, y });
       opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}: ${fmt(y)}${stacked ? ` (${parts(i)})` : ""}`);
     }
   } else {
     const m = series.length;
     const w = Math.max(1, Math.min(BAR_MAX, (bandW - GAP * m) / m));
-    const zero = sy(0);
     // Left to right, so the arrow keys step through the bars in the order they are seen.
     for (let i = 0; i < n; i++) {
-      values.forEach((byIndex, s) => {
-        const y = byIndex.get(i);
-        if (y === undefined || y === 0) return;
+      for (let s = 0; s < values.length; s++) {
+        const y = values[s].get(i);
+        if (y === undefined || y === 0) continue;
         const x = sx(i) - (m * w + (m - 1) * GAP) / 2 + s * (w + GAP);
-        const bar = svg("path", { d: barPath(x, w, zero, sy(y)), class: classes("gz-bar", colour(s)) }, root);
+        const bar = svg("path", { d: barPath(x, w, zeroY, sy(y)), class: classes("gz-bar", colour(s)) }, root);
+        multiBarRefs.push({ el: bar, i, s, y });
         opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}, ${name(s)}: ${fmt(y, s)}`);
-      });
+      }
     }
   }
+  const xLabelAnchor = firstMark?.nextElementSibling ?? null;
 
+  let goalLine: SVGLineElement | undefined;
   if (opts.goal !== undefined) {
     const y = sy(opts.goal);
-    svg("line", { x1: L, x2: W - right, y1: y, y2: y, class: "gz-goal" }, root);
+    goalLine = svg("line", { x1: L, x2: W - right, y1: y, y2: y, class: "gz-goal" }, root);
   }
   const hoverDots = isLine ? series.map((_, s) => svg("circle", { r: 4, class: classes("gz-hover-dot", colour(s)), visibility: "hidden" }, root)) : [];
   if (isLine) {
-    ends.forEach((e, s) => e && svg("circle", { cx: sx(e.i), cy: sy(e.y), r: 4.5, class: classes("gz-dot", colour(s)) }, root));
+    ends.forEach((e, s) => {
+      if (e) svg("circle", { cx: sx(e.i), cy: sy(e.y), r: 4.5, class: classes("gz-dot", colour(s)) }, root);
+    });
   }
   // The end label and the goal's share the gutter; a line ending near its goal parts them around their midpoint.
   let endY = end ? sy(end.y) + 4 : 0;
@@ -295,7 +409,11 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     [endY, goalY] = endY <= goalY ? [mid - 7, mid + 7] : [mid + 7, mid - 7];
   }
   if (end) svg("text", { x: sx(end.i) + 9, y: endY, class: "gz-end-label" }, root).textContent = endText!;
-  if (goalText) svg("text", { x: W - right + 8, y: goalY, class: "gz-goal-label" }, root).textContent = goalText;
+  let goalLabelEl: SVGTextElement | undefined;
+  if (goalText) {
+    goalLabelEl = svg("text", { x: W - right + 8, y: goalY, class: "gz-goal-label" }, root);
+    goalLabelEl.textContent = goalText;
+  }
 
   // Above the chart, the point shown (the last, or the one under the pointer). A stack tells the
   // composition of its bar: when and total, a strip of the parts, then each part with its value.
@@ -339,24 +457,35 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     };
   } else {
     const readout = createDivBefore(wrap, root, "gz-readout");
+    const xSpan = readout.createSpan();
+    let ySpan: HTMLSpanElement | undefined;
     showValues = (i) => {
-      readout.empty();
-      readout.createSpan({ text: xLabel(i) });
+      xSpan.textContent = xLabel(i);
       const y = values[0].get(i);
-      if (y !== undefined) readout.createSpan({ text: ` · ${fmt(y)}` });
+      if (y !== undefined) {
+        ySpan ??= readout.createSpan();
+        ySpan.textContent = ` · ${fmt(y)}`;
+      } else if (ySpan) {
+        ySpan.remove();
+        ySpan = undefined;
+      }
     };
   }
   let hovered: SVGElement | undefined;
+  let lastShown: number | undefined | null = null;
   /** Shows the point at x position i, as under the pointer; none shows the last one. */
   const showPoint = (i?: number) => {
+    if (i === lastShown) return;
+    lastShown = i;
     showValues(i ?? n - 1);
     hovered?.classList.remove("is-hover");
     hovered = i === undefined ? undefined : barAt.get(i);
     hovered?.classList.add("is-hover");
     cursor?.setAttribute("visibility", i === undefined ? "hidden" : "visible");
     if (i !== undefined) {
-      cursor?.setAttribute("x1", String(sx(i)));
-      cursor?.setAttribute("x2", String(sx(i)));
+      const xStr = String(sx(i));
+      cursor?.setAttribute("x1", xStr);
+      cursor?.setAttribute("x2", xStr);
     }
     hoverDots.forEach((dot, s) => {
       const y = i === undefined ? undefined : values[s].get(i);
@@ -368,43 +497,105 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     });
   };
   showPoint();
+  let cachedBox: DOMRect | undefined;
+  root.addEventListener("pointerenter", () => { cachedBox = root.getBoundingClientRect(); });
   root.addEventListener("pointermove", (e) => {
-    const box = root.getBoundingClientRect();
+    const box = cachedBox ?? root.getBoundingClientRect();
     const px = ((e.clientX - box.left) / box.width) * W;
-    let best = 0;
-    for (let i = 1; i < n; i++) if (Math.abs(sx(i) - px) < Math.abs(sx(best) - px)) best = i;
+    let best: number;
+    if (!isLine || span === 0) {
+      best = Math.max(0, Math.min(n - 1, Math.floor((px - L) / bandW)));
+    } else if (!isTime) {
+      best = Math.max(0, Math.min(n - 1, Math.round(((px - L) / (W - L - right)) * span)));
+    } else {
+      const target = (keys[0] as number) + ((px - L) / (W - L - right)) * span;
+      let lo = 0, hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((keys[mid] as number) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      best = lo > 0 && Math.abs((keys[lo - 1] as number) - target) <= Math.abs((keys[lo] as number) - target) ? lo - 1 : lo;
+    }
     showPoint(best);
   });
   // A bar under the pointer or focused is the point shown, wherever in its band the pointer is.
   const showBar = (e: Event) => {
-    const at = [...barAt].find(([, bar]) => bar === e.target);
-    if (at) showPoint(at[0]);
+    const at = e.target ? barIndex.get(e.target) : undefined;
+    if (at !== undefined) showPoint(at);
   };
   root.addEventListener("pointerover", showBar);
-  root.addEventListener("pointerleave", () => showPoint());
+  root.addEventListener("pointerleave", () => { cachedBox = undefined; showPoint(); });
   // The focus is listened for around the chart: Chromium puts an SVG element that listens for it in the Tab order.
   wrap.addEventListener("focusin", showBar);
   wrap.addEventListener("focusout", () => showPoint());
 
   // For screen readers: a sentence of what the chart shows, and a table of every point.
-  const names = listed(series.map((_, s) => name(s)));
-  const title = opts.title ?? (isTime ? `${names}${opts.per ? ` by ${opts.per}` : ""}` : `${names}${opts.xName ? ` by ${opts.xName}` : ""}`);
-  const totalled = stacked || series.length === 1 ? totals : undefined;
-  const goal = opts.goal === undefined ? "" : `, goal ${plain(opts.goal)}`;
-  // Over time, several series are told by their latest values, and a stack by the parts of its latest bar.
-  const latest = times && (stacked || !totalled) ? `; latest ${latestValues()}` : "";
-  describeChart(root, `${title}${opts.window ? `, ${opts.window}` : ""}: ${totalled ? oneSeries(totalled) : manySeries()}${goal}${latest}`, {
-    caption: title,
-    head: [opts.xName ?? "x", ...series.map((_, s) => name(s)), ...(stacked ? ["Total"] : [])],
-    rows: keys.map((_, i) => [
-      pointName(i),
-      ...values.map((byIndex, s) => {
-        const y = byIndex.get(i);
-        return y === undefined ? "–" : fmt(y, s);
-      }),
-      ...(stacked ? [fmt(totals.get(i) ?? 0)] : []),
-    ]),
-  });
+  if (opts.srCache?.summary !== undefined && opts.srCache.box) {
+    describeChart(root, opts.srCache.summary, undefined, opts.srCache.box);
+  } else {
+    const names = listed(series.map((_, s) => name(s)));
+    const title = opts.title ?? (isTime ? `${names}${opts.per ? ` by ${opts.per}` : ""}` : `${names}${opts.xName ? ` by ${opts.xName}` : ""}`);
+    const totalled = stacked || series.length === 1 ? totals : undefined;
+    const goal = opts.goal === undefined ? "" : `, goal ${plain(opts.goal)}`;
+    // Over time, several series are told by their latest values, and a stack by the parts of its latest bar.
+    const latest = times && (stacked || !totalled) ? `; latest ${latestValues()}` : "";
+    const summary = `${title}${opts.window ? `, ${opts.window}` : ""}: ${totalled ? oneSeries(totalled) : manySeries()}${goal}${latest}`;
+    const box = describeChart(root, summary, {
+      caption: title,
+      head: [opts.xName ?? "x", ...series.map((_, s) => name(s)), ...(stacked ? ["Total"] : [])],
+      rows: keys.map((_, i) => [
+        pointName(i),
+        ...values.map((byIndex, s) => {
+          const y = byIndex.get(i);
+          return y === undefined ? "–" : fmt(y, s);
+        }),
+        ...(stacked ? [fmt(totals.get(i) ?? 0)] : []),
+      ]),
+    });
+    if (opts.srCache) {
+      opts.srCache.summary = summary;
+      opts.srCache.box = box;
+    }
+  }
+
+  if (!isLine) {
+    opts.onResize?.((nextWidth: number) => {
+      const nextW = Math.max(280, Math.round(nextWidth));
+      if (nextW === W) return;
+      W = nextW;
+      bandW = (W - L - right) / n;
+      cachedBox = undefined;
+      root.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      const x2Str = String(W - right);
+      for (let i = 0; i < gridlines.length; i++) gridlines[i].setAttribute("x2", x2Str);
+      if (goalLine) goalLine.setAttribute("x2", x2Str);
+      if (goalLabelEl) goalLabelEl.setAttribute("x", String(W - right + 8));
+      for (let i = 0; i < xLabelEls.length; i++) xLabelEls[i].remove();
+      xLabelEls = drawXLabels(xLabelAnchor);
+      if (oneBar) {
+        const w = Math.max(1, Math.min(BAR_MAX, bandW - GAP));
+        for (let k = 0; k < oneBarRefs.length; k++) {
+          const b = oneBarRefs[k];
+          b.el.setAttribute("d", barPath(sx(b.i) - w / 2, w, zeroY, sy(b.y)));
+        }
+      } else {
+        const m = series.length;
+        const w = Math.max(1, Math.min(BAR_MAX, (bandW - GAP * m) / m));
+        const groupHalf = (m * w + (m - 1) * GAP) / 2;
+        const stepX = w + GAP;
+        for (let k = 0; k < multiBarRefs.length; k++) {
+          const b = multiBarRefs[k];
+          b.el.setAttribute("d", barPath(sx(b.i) - groupHalf + b.s * stepX, w, zeroY, sy(b.y)));
+        }
+      }
+      if (lastShown !== null && lastShown !== undefined) {
+        const curIdx = lastShown;
+        lastShown = null;
+        showPoint(curIdx);
+      }
+    });
+  }
 
   /** A value without the panel's unit, after the first two have said it; a `format` keeps its own symbols. */
   function plain(v: number, s = 0): string {
@@ -423,8 +614,12 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   function oneSeries(byIndex: Map<number, number>): string {
     const pts = [...byIndex].sort((a, b) => a[0] - b[0]);
     const count = `${pts.length} ${noun(pts.length)}`;
-    const ranked = [...pts].sort((a, b) => a[1] - b[1]);
-    const [lo, hi] = [ranked[0], ranked[ranked.length - 1]];
+    let lo = pts[0], hi = pts[0];
+    for (let i = 1; i < pts.length; i++) {
+      const pt = pts[i];
+      if (pt[1] < lo[1]) lo = pt;
+      if (pt[1] >= hi[1]) hi = pt;
+    }
     if (!times) {
       if (pts.length <= NAMED) return pts.map(([i, y]) => `${xLabel(i)} ${fmt(y)}`).join(", ");
       return `${count}, highest ${xLabel(hi[0])} ${fmt(hi[1])}, lowest ${xLabel(lo[0])} ${fmt(lo[1])}`;
@@ -449,10 +644,10 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   }
   /** Each series' last value; for a stack, its parts at its last bar. */
   function latestValues(): string {
-    if (stacked) return parts(Math.max(...totals.keys()));
+    if (stacked) return parts(maxMapKey(totals));
     return values.flatMap((byIndex, s) => {
       if (byIndex.size === 0) return [];
-      return [`${name(s)} ${fmt(byIndex.get(Math.max(...byIndex.keys()))!, s)}`];
+      return [`${name(s)} ${fmt(byIndex.get(maxMapKey(byIndex))!, s)}`];
     }).join(", ");
   }
 }
@@ -463,11 +658,37 @@ function createDivBefore(parent: HTMLElement, before: Element, cls: string): HTM
   return el;
 }
 
-/** The row behind a bar: the data (or group) row whose x is `at`, else one made of the series' values there. */
-function rowAt(data: unknown, x: string, at: unknown, series: Series[]): Row {
-  const found: unknown = Array.isArray(data) ? (data as unknown[]).find((r) => r !== null && typeof r === "object" && String(getPath(r, x)) === String(at)) : undefined;
-  const values = series.map((s): [string, unknown] => [s.name, s.points.find((pt) => pt.x === at)?.y ?? null]);
-  return (found as Row | undefined) ?? Object.fromEntries<unknown>([[x, at], ...values]);
+/** Builds an O(1) lookup from stringified x value to its first backing row (or synthesized fallback). */
+function buildRowLookup(data: unknown, x: string, series: Series[]): (at: unknown) => Row {
+  const byX = new Map<string, Row>();
+  if (Array.isArray(data)) {
+    const getX = compilePath(x);
+    for (let i = 0; i < data.length; i++) {
+      const r: unknown = data[i];
+      if (r !== null && typeof r === "object") {
+        const key = String(getX(r));
+        if (!byX.has(key)) byX.set(key, r as Row);
+      }
+    }
+  }
+  let seriesByX: Map<unknown, number>[] | undefined;
+  return (at: unknown): Row => {
+    const found = byX.get(String(at));
+    if (found) return found;
+    if (!seriesByX) {
+      seriesByX = series.map((s) => {
+        const m = new Map<unknown, number>();
+        for (let i = 0; i < s.points.length; i++) {
+          const pt = s.points[i];
+          if (!m.has(pt.x)) m.set(pt.x, pt.y);
+        }
+        return m;
+      });
+    }
+    const row: Row = { [x]: at };
+    for (let s = 0; s < series.length; s++) row[series[s].name] = seriesByX[s].get(at) ?? null;
+    return row;
+  };
 }
 
 /** `stack: true` stacks a y list; `stack: <field>` splits the one y of each group's bar by the field. */
@@ -540,15 +761,30 @@ function chartView(kind: "line" | "bar"): ViewDef {
     mount(el, p, ctx, key): PanelHandle {
       let last: unknown;
       let width: number | undefined;
+      let prepared: { series: Series[]; lookup?: (at: unknown) => Row; hasRows: boolean; srCache: { summary?: string; box?: HTMLElement } } | undefined;
+      const x = p.group ?? p.x!;
+      const ys = seriesNames(p);
+      const by = typeof p.stack === "string" ? p.stack : undefined;
+      const canPick = kind === "bar" && picks(p, ctx);
+      const prepare = (data: unknown) => {
+        const series = by !== undefined ? partSeries(p, data, x, by)
+          : (ys.length ? ys : ["count"]).map((y) => ({ name: y, label: labelFor(p, y), points: seriesOf(data, x, y) }));
+        prepared = {
+          series,
+          lookup: canPick ? buildRowLookup(data, x, series) : undefined,
+          hasRows: rowsOf(data).length > 0,
+          srCache: {},
+        };
+      };
+      let resizeInPlace: ((w: number) => void) | undefined;
       const draw = () => {
+        if (!prepared) prepare(last);
+        const { series, lookup, hasRows, srCache } = prepared!;
+        // Detach cached sr-only table before el.empty() so resize can re-insert it in O(1).
+        if (srCache.box?.parentElement) srCache.box.remove();
         el.empty();
         heading(el, p, p.label);
-        const x = p.group ?? p.x!;
-        const ys = seriesNames(p);
-        const by = typeof p.stack === "string" ? p.stack : undefined;
-        const series = by !== undefined ? partSeries(p, last, x, by)
-          : (ys.length ? ys : ["count"]).map((y) => ({ name: y, label: labelFor(p, y), points: seriesOf(last, x, y) }));
-        const mark = kind === "bar" && picks(p, ctx) ? (bar: SVGElement, at: unknown, label: string) => selectable(bar, p, ctx, rowAt(last, x, at, series), label) : undefined;
+        const mark = lookup ? (bar: SVGElement, at: unknown, label: string) => selectable(bar, p, ctx, lookup(at), label) : undefined;
         const format = (v: number, s: number) => {
           // Each part of a bar split by a field is some of its one y.
           const f = formatFor(p, by !== undefined ? ys[0] ?? "count" : series[s].name);
@@ -556,17 +792,24 @@ function chartView(kind: "line" | "bar"): ViewDef {
         };
         const category = (at: unknown) => mapped(p, x, at) ?? textOf(at ?? "");
         const within = p.where?.[x];
+        resizeInPlace = undefined;
         const empty = renderChart(el, series, {
           kind, unit: p.unit, decimals: p.decimals, format, category, width: width ?? ctx.width(key), per: p.per, mark, goal: p.goal, stack: !!p.stack, now: ctx.now,
           title: p.title ?? p.label, xName: labelOf(p, x), window: typeof within === "string" && dateWindow(within, ctx.now) ? within : undefined,
           // Rows with nothing to plot aren't an empty panel.
-          empty: rowsOf(last).length ? undefined : emptyText(p, ctx.now, "No data to chart yet."),
+          empty: hasRows ? undefined : emptyText(p, ctx.now, "No data to chart yet."),
+          srCache,
+          onResize: (fn) => { resizeInPlace = fn; },
         });
         if (empty) whyEmpty(el, p, ctx, empty);
       };
       return {
-        update(data) { last = data; draw(); },
-        resize(w) { width = w; draw(); },
+        update(data) { last = data; prepare(data); draw(); },
+        resize(w) {
+          width = w;
+          if (resizeInPlace) resizeInPlace(w);
+          else draw();
+        },
       };
     },
   };

@@ -39,15 +39,21 @@ function unquote(value: string): string {
   return value.replace(/\s+#.*$/, "");
 }
 
+const appsCache = new WeakMap<GalleryNote[], GalleryApp[]>();
+
 /** The apps of the gallery, by name, each with its description. */
 export function galleryApps(notes: GalleryNote[]): GalleryApp[] {
+  const cached = appsCache.get(notes);
+  if (cached) return cached;
   const apps: GalleryApp[] = [];
   for (const note of notes) {
     if (!note.path.startsWith("Apps/")) continue;
     const about = frontmatter(note.text).map((l) => /^app:\s*(.*?)\s*$/.exec(l)).find((m) => m)?.[1];
     if (about !== undefined) apps.push({ name: basename(note.path), about: unquote(about), note });
   }
-  return apps.sort((a, b) => a.name.localeCompare(b.name));
+  apps.sort((a, b) => a.name.localeCompare(b.name));
+  appsCache.set(notes, apps);
+  return apps;
 }
 
 /** A panel's `use: "[[Name]]"`, anywhere in a note's keys, written out or inline. */

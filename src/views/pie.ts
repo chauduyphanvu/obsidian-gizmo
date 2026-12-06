@@ -1,5 +1,5 @@
 import { textOf } from "../text.ts";
-import { formatValue, getPath, rowsOf, toNumber } from "../data.ts";
+import { compilePath, formatValue, rowsOf, toNumber, type Row } from "../data.ts";
 import { display, formatErrors, formatFor, labelFor, labelOf, mapped } from "../format.ts";
 import { NONE } from "../group.ts";
 import type { Panel } from "../spec.ts";
@@ -16,16 +16,24 @@ export interface Slice { name: string; value: number; colour: string }
 
 /** Slices largest first, values of zero or less dropped, the smallest folded into "Other". */
 export function slicesOf(rows: unknown[], nameField: string, valueField: string): Slice[] {
-  const raw = rows
-    .map((r) => ({ name: textOf(getPath(r, nameField) ?? NONE), value: toNumber(getPath(r, valueField)) ?? 0 }))
-    .filter((s) => s.value > 0)
-    .sort((a, b) => b.value - a.value);
+  const getName = compilePath(nameField);
+  const getVal = compilePath(valueField);
+  const raw: { name: string; value: number }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const value = toNumber(getVal(r)) ?? 0;
+    if (value > 0) raw.push({ name: textOf(getName(r) ?? NONE), value });
+  }
+  raw.sort((a, b) => b.value - a.value);
   const shown = raw.length > MAX_SLICES ? raw.slice(0, MAX_SLICES - 1) : raw;
   // Colours follow the names, not the sizes, so a slice keeps its colour as values change.
   const names = shown.map((s) => s.name).sort((a, b) => a.localeCompare(b));
   const slices = shown.map((s) => ({ ...s, colour: `gz-s${names.indexOf(s.name) + 1}` }));
-  const rest = raw.slice(shown.length);
-  if (rest.length) slices.push({ name: "Other", value: rest.reduce((sum, s) => sum + s.value, 0), colour: "gz-other" });
+  if (raw.length > shown.length) {
+    let restSum = 0;
+    for (let i = shown.length; i < raw.length; i++) restSum += raw[i].value;
+    slices.push({ name: "Other", value: restSum, colour: "gz-other" });
+  }
   return slices;
 }
 
@@ -95,6 +103,12 @@ export const pie: ViewDef = {
     const legend = box.createDiv({ cls: "gz-pie-legend" });
     roving(legend, ANY_ARROW);
     const names = slices.map((s) => (s.colour === "gz-other" ? s.name : mapped(p, nameField, s.name) ?? s.name));
+    const getName = compilePath(nameField);
+    const byName = new Map<string, Row>();
+    for (let i = 0; i < rows.length; i++) {
+      const k = textOf(getName(rows[i]) ?? NONE);
+      if (!byName.has(k)) byName.set(k, rows[i]);
+    }
     slices.forEach((s, i) => {
       const name = names[i];
       const item = legendItem(legend, s.colour, name);
@@ -102,7 +116,7 @@ export const pie: ViewDef = {
       shapes[i].addEventListener("pointerenter", () => readout.setText(`${name} · ${fmt(s.value)} · ${share(s.value)}`));
       shapes[i].addEventListener("pointerleave", showTotal);
       // "Other" folds several rows together, so there is no one row to pick.
-      const row = s.colour === "gz-other" ? undefined : rows.find((r) => textOf(getPath(r, nameField) ?? NONE) === s.name);
+      const row = s.colour === "gz-other" ? undefined : byName.get(s.name);
       if (row) {
         selectable(shapes[i], p, ctx, row, name, false, false);
         selectable(item, p, ctx, row, `${name}: ${fmt(s.value)}, ${share(s.value)}`);

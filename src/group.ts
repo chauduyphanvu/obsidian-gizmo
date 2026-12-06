@@ -1,6 +1,6 @@
-import { aggregate, compileWhere, getPath, sortRows, type Row } from "./data.ts";
+import { aggregate, compilePath, compileWhere, getPath, sortRows, type Row } from "./data.ts";
 import { textOf } from "./text.ts";
-import { dateWindow, type Per, periodStart, shiftPeriod, stampParts, wallTime } from "./time.ts";
+import { dateWindow, type Per, periodStart, shiftPeriod, stampDate, wallTime } from "./time.ts";
 import type { Panel } from "./spec.ts";
 import { awayPeriod, type Span } from "./away.ts";
 
@@ -27,28 +27,47 @@ export const partColumn = (by: string, part: string) => `${by}.${part}`;
  * row's part too.
  */
 function stackParts(rows: unknown[], by: string, type: string | string[] | undefined, measure: (rows: unknown[]) => number): { parts: string[]; of(row: unknown): string } {
+  const getBy = compilePath(by);
   const valueOf = (row: unknown) => {
-    const v = getPath(row, by);
+    const v = getBy(row);
     return v === undefined || v === null || v === "" ? NONE : textOf(v);
   };
-  const seen = new Set(rows.map(valueOf));
+  const seen = new Set<string>();
+  for (let i = 0; i < rows.length; i++) seen.add(valueOf(rows[i]));
   const choices = Array.isArray(type) ? type.map(String) : [];
-  const others = [...seen].filter((v) => v !== NONE && !choices.includes(v)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const choiceSet = new Set(choices);
+  const others: string[] = [];
+  for (const v of seen) if (v !== NONE && !choiceSet.has(v)) others.push(v);
+  others.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   let all = [...choices, ...others, ...(seen.has(NONE) ? [NONE] : [])];
   if (all.length > MAX_PARTS) all = all.filter((v) => seen.has(v));
   if (all.length <= MAX_PARTS) return { parts: all, of: valueOf };
   // The first by name may hold next to nothing, while Other holds nearly all.
   const held = new Map<string, unknown[]>();
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const v = valueOf(row);
-    if (held.has(v)) held.get(v)!.push(row);
-    else held.set(v, [row]);
+    let bucket = held.get(v);
+    if (!bucket) held.set(v, (bucket = []));
+    bucket.push(row);
   }
-  const size = new Map(others.map((v) => [v, Math.abs(measure(held.get(v) ?? []))]));
-  const room = MAX_PARTS - 1 - all.filter((v) => choices.includes(v)).length;
+  const size = new Map<string, number>();
+  for (let i = 0; i < others.length; i++) {
+    const v = others[i];
+    size.set(v, Math.abs(measure(held.get(v) ?? [])));
+  }
+  let choiceCount = 0;
+  for (let i = 0; i < all.length; i++) if (choiceSet.has(all[i])) choiceCount++;
+  const room = MAX_PARTS - 1 - choiceCount;
   const biggest = new Set([...others].sort((a, b) => size.get(b)! - size.get(a)!).slice(0, Math.max(0, room)));
-  const shown = new Set(all.filter((v) => choices.includes(v) || biggest.has(v)).slice(0, MAX_PARTS - 1));
-  return { parts: [...shown, OTHER], of: (row) => (shown.has(valueOf(row)) ? valueOf(row) : OTHER) };
+  const shown = new Set(all.filter((v) => choiceSet.has(v) || biggest.has(v)).slice(0, MAX_PARTS - 1));
+  return {
+    parts: [...shown, OTHER],
+    of(row: unknown) {
+      const v = valueOf(row);
+      return shown.has(v) ? v : OTHER;
+    },
+  };
 }
 
 /** The fields a grouped panel totals per group: its y series or table columns, less the key and count. */
@@ -59,10 +78,21 @@ export function totalFields(p: Pick<Panel, "group" | "y" | "columns">): string[]
 
 /** Rows from an object of parallel arrays ({time: [...], temp: [...]}), the shape many APIs return. */
 export function rowsFromArrays(data: unknown, fields: string[]): Row[] | undefined {
-  const columns = fields.map((f) => getPath(data, f));
-  if (!columns.every(Array.isArray)) return undefined;
-  const length = Math.max(...columns.map((c) => (c as unknown[]).length));
-  return Array.from({ length }, (_, i) => Object.fromEntries(fields.map((f, j) => [f, (columns[j] as unknown[])[i]])));
+  const cols: unknown[][] = [];
+  let length = 0;
+  for (let j = 0; j < fields.length; j++) {
+    const c = getPath(data, fields[j]);
+    if (!Array.isArray(c)) return undefined;
+    cols.push(c);
+    if (c.length > length) length = c.length;
+  }
+  const out = new Array<Row>(length);
+  for (let i = 0; i < length; i++) {
+    const row: Row = {};
+    for (let j = 0; j < fields.length; j++) row[fields[j]] = cols[j][i];
+    out[i] = row;
+  }
+  return out;
 }
 
 /**
@@ -72,11 +102,26 @@ export function rowsFromArrays(data: unknown, fields: string[]): Row[] | undefin
  */
 export function rowsFromEqualArrays(data: unknown): Row[] | undefined {
   if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
-  const columns = Object.entries(data);
-  if (columns.length === 0 || !columns.every(([, c]) => Array.isArray(c))) return undefined;
-  const length = (columns[0][1] as unknown[]).length;
-  if (columns.some(([, c]) => (c as unknown[]).length !== length)) return undefined;
-  return Array.from({ length }, (_, i) => Object.fromEntries(columns.map(([k, c]) => [k, (c as unknown[])[i]])));
+  const entries = Object.entries(data);
+  if (entries.length === 0) return undefined;
+  const keys = new Array<string>(entries.length);
+  const cols = new Array<unknown[]>(entries.length);
+  let length = -1;
+  for (let j = 0; j < entries.length; j++) {
+    const c: unknown = entries[j][1];
+    if (!Array.isArray(c)) return undefined;
+    if (length < 0) length = c.length;
+    else if (c.length !== length) return undefined;
+    keys[j] = entries[j][0];
+    cols[j] = c;
+  }
+  const out = new Array<Row>(length);
+  for (let i = 0; i < length; i++) {
+    const row: Row = {};
+    for (let j = 0; j < keys.length; j++) row[keys[j]] = cols[j][i];
+    out[i] = row;
+  }
+  return out;
 }
 
 /**
@@ -101,33 +146,74 @@ export function groupKeysOf(row: unknown, p: Pick<Panel, "group" | "per">): unkn
  */
 export function groupRows(rows: unknown[], p: GroupKeys, now: Date): Row[] {
   const field = p.group!;
+  const getGroup = compilePath(field);
   const totals = totalFields(p);
   const agg = p.agg ?? "count";
   const of = p.of && compileWhere(p.of, now);
   const by = typeof p.stack === "string" ? p.stack : undefined;
   const sum = (g: unknown[], f: string) => (g.length ? aggregate(g, f, agg, of) ?? null : agg === "sum" ? 0 : null);
   const stack = by === undefined ? undefined : stackParts(rows, by, p.schema?.[by], (g) => (totals.length ? Number(sum(g, totals[0])) || 0 : g.length));
+  const partCols = stack ? stack.parts.map((part) => partColumn(by!, part)) : undefined;
   const groups = new Map<unknown, unknown[]>();
   const add = (key: unknown, row: unknown) => {
-    const g = groups.get(key);
-    if (g) g.push(row);
-    else groups.set(key, [row]);
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = []));
+    g.push(row);
   };
-  for (const row of rows) for (const key of groupKeysOf(row, p)) add(key, row);
-  const total = (g: unknown[]): Row => {
-    const out: Row = { count: g.length };
-    for (const f of totals) out[f] = sum(g, f);
-    for (const part of stack?.parts ?? []) {
-      const own = g.filter((row) => stack!.of(row) === part);
-      out[partColumn(by!, part)] = totals.length ? sum(own, totals[0]) : own.length;
+  const per = p.per;
+  if (per) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const t = wallTime(getGroup(row));
+      if (t !== undefined) add(periodStart(t, per), row);
+    }
+  } else {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const v = getGroup(row);
+      if (Array.isArray(v)) {
+        for (let j = 0; j < v.length; j++) add(v[j] ?? NONE, row);
+      } else {
+        add(v ?? NONE, row);
+      }
+    }
+  }
+  const fillGroup = (keyVal: unknown, g: unknown[]): Row => {
+    const out: Row = { [field]: keyVal, count: g.length };
+    for (let j = 0; j < totals.length; j++) out[totals[j]] = sum(g, totals[j]);
+    if (stack && partCols) {
+      if (g.length === 0) {
+        const emptyVal = totals.length ? (agg === "sum" ? 0 : null) : 0;
+        for (let j = 0; j < partCols.length; j++) out[partCols[j]] = emptyVal;
+      } else {
+        const buckets = new Map<string, unknown[]>();
+        for (let i = 0; i < g.length; i++) {
+          const row = g[i];
+          const part = stack.of(row);
+          let b = buckets.get(part);
+          if (!b) buckets.set(part, (b = []));
+          b.push(row);
+        }
+        for (let j = 0; j < stack.parts.length; j++) {
+          const own = buckets.get(stack.parts[j]);
+          out[partCols[j]] = totals.length ? (own ? sum(own, totals[0]) : (agg === "sum" ? 0 : null)) : (own ? own.length : 0);
+        }
+      }
     }
     return out;
   };
-  if (!p.per) {
-    return sortRows([...groups].map(([key, g]) => ({ [field]: key, ...total(g) })), field) as Row[];
+  if (!per) {
+    const list: Row[] = [];
+    for (const [key, g] of groups) list.push(fillGroup(key, g));
+    return sortRows(list, field) as Row[];
   }
-  const keys = periodKeys([...groups.keys()] as number[], p.per, p.where?.[field], now);
-  return keys.map((k) => ({ [field]: stampParts(new Date(k)).date, ...total(groups.get(k) ?? []) }));
+  const keys = periodKeys([...groups.keys()] as number[], per, p.where?.[field], now);
+  const out = new Array<Row>(keys.length);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out[i] = fillGroup(stampDate(new Date(k)), groups.get(k) ?? []);
+  }
+  return out;
 }
 
 function periodKeys(found: number[], per: Per, cond: unknown, now: Date): number[] {
@@ -153,19 +239,23 @@ function periodKeys(found: number[], per: Per, cond: unknown, now: Date): number
  */
 export function streak(rows: unknown[], field: string, per: Per, now: Date, away: readonly Span[] = []): number {
   const current = periodStart(now.getTime(), per);
+  const get = compilePath(field);
   const seen = new Set<number>();
-  for (const row of rows) {
-    const t = wallTime(getPath(row, field));
+  for (let i = 0; i < rows.length; i++) {
+    const t = wallTime(get(rows[i]));
     if (t === undefined) continue;
     const start = periodStart(t, per);
     if (start <= current) seen.add(start);
   }
   let at = seen.has(current) ? current : shiftPeriod(current, per, -1);
+  const hasAway = away.length > 0;
+  let next = hasAway ? shiftPeriod(at, per, 1) : 0;
   let n = 0;
   for (;;) {
-    const skipped = awayPeriod(away, at, shiftPeriod(at, per, 1));
+    const skipped = hasAway && awayPeriod(away, at, next);
     if (!skipped && !seen.has(at)) return n;
     if (!skipped) n++;
+    next = at;
     at = shiftPeriod(at, per, -1);
   }
 }

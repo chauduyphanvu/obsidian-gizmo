@@ -1,14 +1,21 @@
+import { localeDate } from "../format.ts";
 import { periodStart, shiftPeriod } from "../time.ts";
 
 export interface TimeTick { at: number; label: string }
 
 type Unit = "hour" | "day" | "month";
 /** Steps from fine to coarse; day steps of 7 and 14 start on a Monday, month steps of 12 and up are years. */
-const STEPS: readonly [Unit, number][] = [
-  ["hour", 1], ["hour", 2], ["hour", 3], ["hour", 6], ["hour", 12],
-  ["day", 1], ["day", 2], ["day", 7], ["day", 14],
-  ["month", 1], ["month", 2], ["month", 3], ["month", 6], ["month", 12], ["month", 24], ["month", 60], ["month", 120],
+const STEPS: readonly [Unit, number, number][] = [
+  ["hour", 1, 3_600_000], ["hour", 2, 7_200_000], ["hour", 3, 10_800_000], ["hour", 6, 21_600_000], ["hour", 12, 43_200_000],
+  ["day", 1, 86_400_000], ["day", 2, 172_800_000], ["day", 7, 604_800_000], ["day", 14, 1_209_600_000],
+  ["month", 1, 2_419_200_000], ["month", 2, 4_838_400_000], ["month", 3, 7_257_600_000], ["month", 6, 14_515_200_000],
+  ["month", 12, 31_536_000_000], ["month", 24, 63_072_000_000], ["month", 60, 157_680_000_000], ["month", 120, 315_360_000_000],
 ];
+
+const AX_MD: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const AX_HM: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+const AX_MY: Intl.DateTimeFormatOptions = { month: "short", year: "numeric" };
+const AX_M: Intl.DateTimeFormatOptions = { month: "short" };
 
 /** The first tick on or before `t` for this step: a multiple of the step within its hour, month or year. */
 function floorTo(t: number, unit: Unit, n: number): number {
@@ -29,11 +36,11 @@ function advance(t: number, unit: Unit, n: number): number {
 function labelOf(t: number, unit: Unit, n: number, first: boolean): string {
   const d = new Date(t);
   if (unit === "hour") {
-    return d.getHours() === 0 ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    return d.getHours() === 0 ? localeDate(d, "ax:md", AX_MD) : localeDate(d, "ax:hm", AX_HM);
   }
-  if (unit === "day") return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  if (unit === "day") return localeDate(d, "ax:md", AX_MD);
   if (n >= 12) return String(d.getFullYear());
-  return d.toLocaleDateString(undefined, first || d.getMonth() === 0 ? { month: "short", year: "numeric" } : { month: "short" });
+  return first || d.getMonth() === 0 ? localeDate(d, "ax:my", AX_MY) : localeDate(d, "ax:m", AX_M);
 }
 
 /**
@@ -43,7 +50,11 @@ function labelOf(t: number, unit: Unit, n: number, first: boolean): string {
 export function timeTicks(from: number, to: number, max: number): TimeTick[] {
   let ticks: number[] = [];
   let step = STEPS[0];
-  for (step of STEPS) {
+  const span = to - from;
+  for (let si = 0; si < STEPS.length; si++) {
+    step = STEPS[si];
+    // Skip steps that are guaranteed to produce more than `max` ticks (with generous DST/month margin).
+    if (si < STEPS.length - 1 && span > step[2] * (max + 2)) continue;
     ticks = [];
     for (let t = floorTo(from, step[0], step[1]); t <= to && ticks.length <= max; t = advance(t, step[0], step[1])) if (t >= from) ticks.push(t);
     if (ticks.length <= max) break;

@@ -72,7 +72,7 @@ function truthy(v: unknown): boolean {
  * compares as a time, a number as a number (numeric text included), a boolean only for equality,
  * text as text.
  */
-function order(v: unknown, lit: Literal): number | undefined {
+function order(v: unknown, lit: Literal, litTime?: number): number | undefined {
   if (lit.time !== undefined) {
     const t = toTime(v);
     return t === undefined ? undefined : Math.sign(t - lit.time);
@@ -85,14 +85,16 @@ function order(v: unknown, lit: Literal): number | undefined {
   if (typeof v !== "string" && typeof v !== "number") return undefined;
   const s = String(v);
   // Two dates written as text compare as times, so a stamp's offset counts.
-  const [ts, tl] = [toTime(s), toTime(lit.value)];
-  if (ts !== undefined && tl !== undefined && typeof v === "string") return Math.sign(ts - tl);
+  if (litTime !== undefined && typeof v === "string") {
+    const ts = toTime(s);
+    if (ts !== undefined) return Math.sign(ts - litTime);
+  }
   return s === lit.value ? 0 : s < lit.value ? -1 : 1;
 }
 
-function compare(v: unknown, op: string, lit: Literal): boolean {
-  if (op === "!=") return !compare(v, "==", lit);
-  const c = order(v, lit);
+function compare(v: unknown, op: string, lit: Literal, litTime?: number): boolean {
+  if (op === "!=") return !compare(v, "==", lit, litTime);
+  const c = order(v, lit, litTime);
   if (c === undefined) return false;
   return op === "==" ? c === 0 : op === ">" ? c > 0 : op === ">=" ? c >= 0 : op === "<" ? c < 0 : c <= 0;
 }
@@ -136,7 +138,21 @@ function compileLeaf(leaf: string, source: string): Test {
     if (name === "file.hasTag") {
       if (args.length === 0) throw odd();
       const wanted = args.map(bare);
-      return { kind: "test", text, test: (n) => n.tags.map(bare).some((t) => wanted.some((w) => t === w || t.startsWith(`${w}/`))) };
+      const prefixes = wanted.map((w) => `${w}/`);
+      return {
+        kind: "test",
+        text,
+        test: (n) => {
+          const tags = n.tags;
+          for (let j = 0; j < tags.length; j++) {
+            const t = bare(tags[j]);
+            for (let k = 0; k < wanted.length; k++) {
+              if (t === wanted[k] || t.startsWith(prefixes[k])) return true;
+            }
+          }
+          return false;
+        },
+      };
     }
     if (args.length !== 1) throw odd();
     if (name === "date") {
@@ -194,8 +210,14 @@ function compileLeaf(leaf: string, source: string): Test {
   i++;
   const right = operand();
   end(undefined);
-  if (left.kind === "ref" && right.kind === "literal") return (n) => compare(left.get(n), op.text, right);
-  if (left.kind === "literal" && right.kind === "ref") return (n) => compare(right.get(n), FLIP[op.text], left);
+  if (left.kind === "ref" && right.kind === "literal") {
+    const litTime = typeof right.value === "string" ? toTime(right.value) : undefined;
+    return (n) => compare(left.get(n), op.text, right, litTime);
+  }
+  if (left.kind === "literal" && right.kind === "ref") {
+    const litTime = typeof left.value === "string" ? toTime(left.value) : undefined;
+    return (n) => compare(right.get(n), FLIP[op.text], left, litTime);
+  }
   throw unreadable(`${left.text} ${op.text} ${right.text}`);
 }
 
@@ -263,16 +285,25 @@ export const base: SourceDef = {
     const source = p.source!;
     const path = layer.host.resolveFile(baseTarget(source)!, files.appPath);
     if (!path) throw new Error(`can't find ${source}`);
-    let config: unknown;
-    try {
-      config = layer.host.parseYaml(await layer.host.readFile(path));
-    } catch (e) {
-      throw new Error(`can't read ${source}: ${(e as Error).message}`, { cause: e });
-    }
-    const keep = compileBase(config, source);
-    return layer.allNotes().filter((r) => {
-      const notePath = String(r.path);
-      return keep({ path: notePath, tags: Array.isArray(r.tags) ? r.tags.map(String) : [], props: layer.host.frontmatter(notePath) ?? {} });
+    const text = await layer.host.readFile(path);
+    const key = `base:${path}\0${text}`;
+    return layer.kept(key, [path, "*"], () => {
+      let config: unknown;
+      try {
+        config = layer.host.parseYaml(text);
+      } catch (e) {
+        throw new Error(`can't read ${source}: ${(e as Error).message}`, { cause: e });
+      }
+      const keep = compileBase(config, source);
+      const notes = layer.allNotes();
+      const out = [];
+      for (let i = 0; i < notes.length; i++) {
+        const r = notes[i];
+        const notePath = String(r.path);
+        const tags = Array.isArray(r.tags) ? (r.tags as string[]) : [];
+        if (keep({ path: notePath, tags, props: layer.host.frontmatter(notePath) ?? {} })) out.push(r);
+      }
+      return out;
     });
   },
 };

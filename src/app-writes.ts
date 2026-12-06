@@ -232,7 +232,7 @@ export class AppWrites {
   async setProperty(m: Drawn, field: string, value: unknown): Promise<void> {
     const target = m.p.target;
     if (target?.kind !== "this" || !Object.hasOwn(m.p.fields ?? {}, field)) return;
-    if (target.scope && !this.env.data.notes(target.scope).some((r) => r.path === this.site.hostPath)) return;
+    if (target.scope && !this.env.data.inScope(target.scope, this.site.hostPath)) return;
     try {
       if (!(await this.setField(this.site.hostPath, field, value, m.p.title ?? m.p.label ?? field, m.p))) this.env.notify(GONE);
     } catch (e) {
@@ -252,8 +252,11 @@ export class AppWrites {
       if (editableSource(m.p) === "tasks") return await this.tickTask(m, row, value, reload);
       if (editableSource(m.p) === "notes") {
         const path = row.path;
-        const scope = sourceDef(m.p.source!).id === "base" ? this.env.data.allNotes() : this.env.data.notes(m.p.from ?? "");
-        if (typeof path !== "string" || !scope.some((r) => r.path === path)) return;
+        if (typeof path !== "string") return;
+        const allowed = sourceDef(m.p.source!).id === "base"
+          ? this.env.data.host.fileInfo(path) !== undefined
+          : this.env.data.inScope(m.p.from ?? "", path);
+        if (!allowed) return;
         if (!(await this.setField(path, field, value, m.p.title ?? field, m.p))) this.env.notify(GONE);
         return;
       }
@@ -471,11 +474,13 @@ export class AppWrites {
       });
       if (!dismiss && hasRule(rule)) {
         const all = await store.rows(list);
+        const plans = all.filter((r) => r.line === "planned" && (r.matched === undefined || r.matched === null || r.matched === ""));
         const taken = new Set<string>();
         for (const { row, pair } of rows) {
           const id = rowIdOf(row);
-          if (pair || id === undefined) continue;
-          const plan = settledBy({ ...row, line: undefined }, all.filter((r) => !taken.has(rowIdOf(r) ?? "")), rule);
+          if (pair || id === undefined || !plans.length) continue;
+          const remaining = taken.size ? plans.filter((r) => !taken.has(rowIdOf(r) ?? "")) : plans;
+          const plan = settledBy({ ...row, line: undefined }, remaining, rule);
           const planId = plan && rowIdOf(plan);
           if (!plan || planId === undefined) continue;
           taken.add(planId);
@@ -504,7 +509,7 @@ export class AppWrites {
   private async tickTask(m: Drawn, row: Row, done: unknown, reload: () => void): Promise<void> {
     const { path, line, text } = row;
     if (typeof path !== "string" || typeof line !== "number" || typeof text !== "string" || typeof done !== "boolean") return;
-    if (!this.env.data.notes(m.p.from ?? "").some((r) => r.path === path)) return;
+    if (!this.env.data.inScope(m.p.from ?? "", path)) return;
     if (await this.env.setTaskDone(path, line, text, done)) {
       void this.logSaying(m.p, m.p.title ?? "tasks", [{ kind: "task", path, line, text, done }]);
       return;

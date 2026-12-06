@@ -37,6 +37,8 @@ export class SnapshotWriter {
   private snapshotTimers = new Map<string, { cancel: () => void; due: number }>();
   /** When each data note's snapshot was last written. */
   private snapshotted = new Map<string, number>();
+  /** In-flight snapshot promises per dataPath to avoid duplicate concurrent folds/writes. */
+  private inFlight = new Map<string, Promise<void>>();
 
   constructor(host: Pick<Host, "now" | "frontmatter">, ledger: Ledger | undefined, deviceNotes: (folder: string) => Record<string, unknown>[]) {
     this.host = host;
@@ -66,10 +68,17 @@ export class SnapshotWriter {
   }
 
   private writeSnapshot(dataPath: string, s: Snapshots, ledger: Ledger): Promise<void> {
+    const existing = this.inFlight.get(dataPath);
+    if (existing) return existing;
     this.snapshotted.set(dataPath, this.host.now());
     const app = this.ownerOf(dataPath);
     const appFm = (app && this.host.frontmatter(app.appPath)) || {};
-    return ledger.snapshot(dataPath, appFm, (fn) => s.writeNote(dataPath, fn), false, app?.devices ? this.deviceNotes(app.devices) : [], heldInNote(appFm)).catch(() => {});
+    const run = ledger
+      .snapshot(dataPath, appFm, (fn) => s.writeNote(dataPath, fn), false, app?.devices ? this.deviceNotes(app.devices) : [], heldInNote(appFm))
+      .catch(() => {})
+      .finally(() => { if (this.inFlight.get(dataPath) === run) this.inFlight.delete(dataPath); });
+    this.inFlight.set(dataPath, run);
+    return run;
   }
 
   /**
@@ -106,9 +115,22 @@ export class SnapshotWriter {
     const s = this.snapshots;
     const ledger = this.ledger;
     if (!s || !ledger) return;
+    const prev = this.inFlight.get(dataPath);
+    if (prev) await prev;
     const app = this.ownerOf(dataPath);
     const appFm = (app && this.host.frontmatter(app.appPath)) || {};
-    await ledger.snapshot(dataPath, appFm, (fn) => s.writeNote(dataPath, fn), force, app?.devices ? this.deviceNotes(app.devices) : [], heldInNote(appFm));
+    const run = ledger.snapshot(dataPath, appFm, (fn) => s.writeNote(dataPath, fn), force, app?.devices ? this.deviceNotes(app.devices) : [], heldInNote(appFm))
+      .finally(() => { if (this.inFlight.get(dataPath) === run) this.inFlight.delete(dataPath); });
+    this.inFlight.set(dataPath, run);
+    await run;
+  }
+
+  /** Releases per-note bookkeeping when a data note is deleted. */
+  forget(dataPath: string): void {
+    this.snapshotTimers.get(dataPath)?.cancel();
+    this.snapshotTimers.delete(dataPath);
+    this.appOf.delete(dataPath);
+    this.snapshotted.delete(dataPath);
   }
 
   /** Stops waiting snapshots: the plugin is going, and the runner writes them next time. */

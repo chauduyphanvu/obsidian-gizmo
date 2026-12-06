@@ -60,6 +60,9 @@ export class Asks {
   private shown = "[]";
   /** The app being worked out now, and whether it was asked for again meanwhile. */
   private working = new Map<string, { done: Promise<void>; again: boolean }>();
+  private readingSkips: Promise<void> | undefined;
+  private batchDepth = 0;
+  private dirty = false;
 
   readonly feed: AskFeed = {
     list: () => this.list(),
@@ -105,25 +108,41 @@ export class Asks {
     return state.done;
   }
 
+  /** Coalesces repeated publishes during a multi-app sweep (e.g. tick). */
+  beginBatch(): void {
+    this.batchDepth++;
+  }
+
+  endBatch(): void {
+    if (this.batchDepth > 0) this.batchDepth--;
+    if (this.batchDepth === 0 && this.dirty) {
+      this.dirty = false;
+      this.publishNow();
+    }
+  }
+
   private async compute(entry: AppEntry): Promise<Ask[]> {
     if (!this.granted(entry)) return [];
+    const rules = entry.spec.expect.filter((r): r is Rhythm => r.kind === "rhythm");
+    const kind = entry.spec.kind;
+    if (!rules.length && !kind) return [];
     const now = this.env.now();
     const zone = this.env.zone?.();
     const files = { appPath: entry.path, dataPath: entry.dataPath, devices: entry.devices };
     const read = async (list: string, extra: Partial<Panel> = {}) =>
       rowsOf(await this.env.data.rawData(list, { view: "table", source: list, ...extra }, files, { ttlMs: 0, now }));
     const out: Ask[] = [];
-    const rules = entry.spec.expect.filter((r): r is Rhythm => r.kind === "rhythm");
-    const missed = rules.length ? await read(EXPECT_MISSED) : [];
-    const index = this.captureIndex();
-    const away = awayFor(this.env.away?.() ?? [], entry.path);
-    for (const rule of rules) {
-      const counted = await this.rhythmRows(entry, rule);
-      if (!counted) continue;
-      const { rows, planned } = counted;
-      out.push(...rhythmAsks({ path: entry.path, app: entry.name, rule, rows, planned, missed, start: this.lineStart(entry, rule, entry.spec.expected[rule.id].panel, index), index, now, zone, away }));
+    if (rules.length) {
+      const missed = await read(EXPECT_MISSED);
+      const index = this.captureIndex();
+      const away = awayFor(this.env.away?.() ?? [], entry.path);
+      for (const rule of rules) {
+        const counted = await this.rhythmRows(entry, rule);
+        if (!counted) continue;
+        const { rows, planned } = counted;
+        out.push(...rhythmAsks({ path: entry.path, app: entry.name, rule, rows, planned, missed, start: this.lineStart(entry, rule, entry.spec.expected[rule.id].panel, index), index, now, zone, away }));
+      }
     }
-    const kind = entry.spec.kind;
     if (kind) {
       const rows = await read(kind.name, { lines: "all" });
       out.push(
@@ -196,20 +215,29 @@ export class Asks {
   }
 
   /** The skips kept, those still running; the rest are dropped. */
-  private async readSkips(): Promise<void> {
-    const fired = await this.fired.state();
-    const now = this.env.now().getTime();
-    let gone = false;
-    this.skips.clear();
-    for (const [key, value] of Object.entries(fired)) {
-      if (!key.startsWith("skip:") || !("skipped" in value)) continue;
-      if (value.skipped > now) this.skips.set(key.slice(5), value.skipped);
-      else {
-        delete fired[key];
-        gone = true;
+  private readSkips(): Promise<void> {
+    if (this.readingSkips) return this.readingSkips;
+    this.readingSkips = (async () => {
+      try {
+        const fired = await this.fired.state();
+        const now = this.env.now().getTime();
+        let gone = false;
+        const next = new Map<string, number>();
+        for (const [key, value] of Object.entries(fired)) {
+          if (!key.startsWith("skip:") || !("skipped" in value)) continue;
+          if (value.skipped > now) next.set(key.slice(5), value.skipped);
+          else {
+            delete fired[key];
+            gone = true;
+          }
+        }
+        this.skips = next;
+        if (gone) this.fired.save();
+      } finally {
+        this.readingSkips = undefined;
       }
-    }
-    if (gone) this.fired.save();
+    })();
+    return this.readingSkips;
   }
 
   /**
@@ -319,16 +347,34 @@ export class Asks {
   /** The background stopped: nothing is asked, and nobody is told. */
   clear(): void {
     this.byApp.clear();
+    this.skips.clear();
     this.listeners.clear();
+    this.shown = "[]";
+    this.dirty = false;
+    this.batchDepth = 0;
   }
 
   private list(): Ask[] {
     const now = this.env.now().getTime();
-    return inOrder([...this.byApp.values()].flat().filter((a) => (this.skips.get(a.id) ?? 0) <= now));
+    const all: Ask[] = [];
+    for (const asks of this.byApp.values()) {
+      for (const a of asks) {
+        if ((this.skips.get(a.id) ?? 0) <= now) all.push(a);
+      }
+    }
+    return inOrder(all);
   }
 
   /** Tells the Next window, the status bar and `source: asks` when the queue changed. */
   private publish(): void {
+    if (this.batchDepth > 0) {
+      this.dirty = true;
+      return;
+    }
+    this.publishNow();
+  }
+
+  private publishNow(): void {
     const json = JSON.stringify(this.list());
     if (json === this.shown) return;
     this.shown = json;

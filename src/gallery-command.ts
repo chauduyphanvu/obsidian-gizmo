@@ -5,7 +5,7 @@ import {
 } from "./gallery.ts";
 import { vaultNotes } from "./host.ts";
 import { basename } from "./store.ts";
-import notes from "../scripts/gallery-notes.ts";
+import { getGalleryNotes } from "../scripts/gallery-notes.ts";
 
 /** Resolves once Obsidian has read the note's properties, which is when it can open as an app. */
 function indexed(app: App, file: TFile): Promise<void> {
@@ -23,10 +23,17 @@ function indexed(app: App, file: TFile): Promise<void> {
 
 /** The text of every note in the vault named like each of these, in any folder or case: links go by name. */
 export async function existingNotes(app: App, names: string[]): Promise<Record<string, string[]>> {
-  const files = app.vault.getMarkdownFiles();
+  const byLower = new Map<string, TFile[]>();
+  for (const f of app.vault.getMarkdownFiles()) {
+    const key = f.basename.toLowerCase();
+    const list = byLower.get(key);
+    if (list) list.push(f);
+    else byLower.set(key, [f]);
+  }
   const existing: Record<string, string[]> = {};
   for (const name of names) {
-    existing[name] = await Promise.all(files.filter((f) => f.basename.toLowerCase() === name.toLowerCase()).map((f) => app.vault.read(f)));
+    const matches = byLower.get(name.toLowerCase());
+    existing[name] = matches ? await Promise.all(matches.map((f) => app.vault.read(f))) : [];
   }
   return existing;
 }
@@ -77,7 +84,7 @@ function chooseApp(app: App, gallery: GalleryApp): void {
   const name = basename(gallery.note.path).toLowerCase();
   const yours = app.vault.getMarkdownFiles().find((f) => f.basename.toLowerCase() === name);
   if (yours) return new HaveItModal(app, gallery.name, yours).open();
-  const components = componentsNeeded(gallery.note, notes);
+  const components = componentsNeeded(gallery.note, getGalleryNotes());
   const params = kitParams(gallery.note, components, parseYaml);
   if (!params.length) return void copyApp(app, gallery, gallery.note, components);
   new SetUpModal(app, gallery, params, asksOf(app, gallery.note, components), (note) => void copyApp(app, gallery, note, components)).open();
@@ -171,7 +178,7 @@ class GalleryPicker extends FuzzySuggestModal<GalleryApp> {
   }
 
   getItems(): GalleryApp[] {
-    return galleryApps(notes);
+    return galleryApps(getGalleryNotes());
   }
 
   getItemText(item: GalleryApp): string {

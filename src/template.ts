@@ -46,13 +46,15 @@ export function readRef(value: unknown, path: string): unknown {
   if (!path) return value;
   const parts = path.split(".");
   let cur = value;
+  let pos = 0;
   for (let i = 0; i < parts.length; i++) {
-    if (typeof cur === "string" || typeof cur === "number" || typeof cur === "boolean") return `${cur}.${parts.slice(i).join(".")}`;
+    if (typeof cur === "string" || typeof cur === "number" || typeof cur === "boolean") return `${cur}.${path.slice(pos)}`;
     if (cur === null || typeof cur !== "object" || cur instanceof Date) return undefined;
     // A key that itself holds dots wins, as it does in getPath.
-    const rest = parts.slice(i).join(".");
+    const rest = pos === 0 ? path : path.slice(pos);
     if (!Array.isArray(cur) && Object.hasOwn(cur, rest)) return (cur as Record<string, unknown>)[rest];
     cur = getPath(cur, parts[i]);
+    pos += parts[i].length + 1;
   }
   return cur;
 }
@@ -67,23 +69,36 @@ export class InputText {
   }
 }
 
+interface NameLookup {
+  has(name: string): boolean;
+  readonly size: number;
+}
+
+const EMPTY_NAMES: ReadonlySet<string> = new Set();
+
 /** Declared names used in a value: its text, its list items and its map values (never map keys). */
-export function namesIn(value: unknown, names: ReadonlySet<string>, out = new Set<string>()): Set<string> {
+export function namesIn(value: unknown, names: NameLookup, out = new Set<string>()): Set<string> {
   if (typeof value === "string") {
-    for (const m of value.matchAll(TOKEN)) if (names.has(m[1])) out.add(m[1]);
+    if (names.size > 0 && value.includes("$")) {
+      for (const m of value.matchAll(TOKEN)) if (names.has(m[1])) out.add(m[1]);
+    }
   } else if (value instanceof InputRef) {
     out.add(value.input);
   } else if (value instanceof InputText) {
-    for (const p of value.parts) if (p instanceof InputRef) out.add(p.input);
+    for (let i = 0; i < value.parts.length; i++) {
+      const p = value.parts[i];
+      if (p instanceof InputRef) out.add(p.input);
+    }
   } else if (Array.isArray(value)) {
-    for (const v of value) namesIn(v, names, out);
+    for (let i = 0; i < value.length; i++) namesIn(value[i], names, out);
   } else if (isPlainObject(value) && !(value instanceof Date)) {
-    for (const v of Object.values(value)) namesIn(v, names, out);
+    for (const k in value) if (Object.hasOwn(value, k)) namesIn(value[k], names, out);
   }
   return out;
 }
 
-function split(text: string, names: ReadonlySet<string>): (string | InputRef)[] {
+function split(text: string, names: NameLookup): (string | InputRef)[] {
+  if (names.size === 0 || !text.includes("$")) return text ? [text] : [];
   const parts: (string | InputRef)[] = [];
   let at = 0;
   for (const m of text.matchAll(TOKEN)) {
@@ -108,15 +123,20 @@ const rowFormulaText = (key: string, value: string) => key === "row" && rowFormu
 
 /** Replaces declared input names with references; `key` is the panel key the value belongs to. */
 export function parseInputs(value: unknown, names: ReadonlySet<string>, key = ""): unknown {
+  if (names.size === 0) return value;
   if (typeof value === "string") {
-    if (rowFormulaText(key, value)) return value;
+    if (!value.includes("$") || rowFormulaText(key, value)) return value;
     const parts = split(value, names);
     if (parts.length === 1 && parts[0] instanceof InputRef) return parts[0];
     return parts.some((p) => p instanceof InputRef) ? new InputText(parts, key === "source") : value;
   }
   if (Array.isArray(value)) return value.map((v) => parseInputs(v, names, key));
   if (isPlainObject(value) && !(value instanceof Date)) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, formulas(key, k) ? v : parseInputs(v, names, key || k)]));
+    const out: Record<string, unknown> = {};
+    for (const k in value) {
+      if (Object.hasOwn(value, k)) out[k] = formulas(key, k) ? value[k] : parseInputs(value[k], names, key || k);
+    }
+    return out;
   }
   return value;
 }
@@ -155,7 +175,11 @@ export function resolveWith(value: unknown, read: (ref: InputRef) => unknown, pr
       }).join("");
     }
     if (Array.isArray(v)) return v.map(walk);
-    if (isPlainObject(v) && !(v instanceof Date)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    if (isPlainObject(v) && !(v instanceof Date)) {
+      const out: Record<string, unknown> = {};
+      for (const k in v) if (Object.hasOwn(v, k)) out[k] = walk(v[k]);
+      return out;
+    }
     return v;
   };
   return walk(value);
@@ -270,8 +294,10 @@ function wholeRef(text: string, names: ReadonlySet<string>): boolean {
 
 /** A value a param or input option may hold: no secrets and no line breaks, since headers take it raw. */
 export function unsafeValue(v: unknown): boolean {
-  const text = typeof v === "string" ? v : JSON.stringify(v) ?? "";
-  return text.includes("{secret:") || /[\r\n]/.test(text);
+  if (typeof v === "string") return v.includes("{secret:") || v.includes("\n") || v.includes("\r");
+  if (v === null || typeof v !== "object") return false;
+  const text = JSON.stringify(v) ?? "";
+  return text.includes("{secret:") || text.includes("\n") || text.includes("\r");
 }
 
 /** One substitution, insertion, deletion or swap of neighbours apart. */
@@ -302,9 +328,12 @@ export function nearMisses(raw: unknown, names: ReadonlySet<string>, kind: "inpu
   // A formula's names are checked where its vars are bound.
   const walk = (v: unknown, key: string) => {
     if (typeof v === "string") {
-      if (!rowFormulaText(key, v)) for (const m of v.matchAll(TOKEN)) words.add(m[1]);
-    } else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
-    else if (isPlainObject(v) && !(v instanceof Date)) for (const [k, x] of Object.entries(v)) if (k !== "compute") walk(x, key || k);
+      if (v.includes("$") && !rowFormulaText(key, v)) for (const m of v.matchAll(TOKEN)) words.add(m[1]);
+    } else if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) walk(v[i], key);
+    } else if (isPlainObject(v) && !(v instanceof Date)) {
+      for (const k in v) if (Object.hasOwn(v, k) && k !== "compute") walk(v[k], key || k);
+    }
   };
   walk(raw, "");
   const out: string[] = [];
@@ -343,7 +372,7 @@ export function readInputs(value: unknown, errors: string[]): InputDef[] {
 
 /** Input references in an already-parsed value (references only, never `$` text). */
 export function refsIn(value: unknown): string[] {
-  return [...namesIn(value, new Set())];
+  return [...namesIn(value, EMPTY_NAMES)];
 }
 
 function asText(v: unknown): string | undefined {
@@ -371,9 +400,10 @@ function paramAt(value: unknown, path: string): unknown {
  * set of keys or a list. Inserted values are never scanned again.
  */
 export function fillParams(value: unknown, params: ReadonlyMap<string, unknown>, errors: string[], key = ""): unknown {
+  if (params.size === 0) return value;
   if (typeof value === "string") {
-    if (rowFormulaText(key, value)) return value;
-    const parts = split(value, new Set(params.keys()));
+    if (!value.includes("$") || rowFormulaText(key, value)) return value;
+    const parts = split(value, params);
     if (!parts.some((p) => p instanceof InputRef)) return value;
     if (parts.length === 1) {
       const ref = parts[0] as InputRef;
@@ -416,7 +446,11 @@ export function fillParams(value: unknown, params: ReadonlyMap<string, unknown>,
   if (value instanceof InputRef || value instanceof InputText || value instanceof Date) return value;
   if (Array.isArray(value)) return value.map((v) => fillParams(v, params, errors, key));
   if (isPlainObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, formulas(key, k) ? v : fillParams(v, params, errors, key || k)]));
+    const out: Record<string, unknown> = {};
+    for (const k in value) {
+      if (Object.hasOwn(value, k)) out[k] = formulas(key, k) ? value[k] : fillParams(value[k], params, errors, key || k);
+    }
+    return out;
   }
   return value;
 }

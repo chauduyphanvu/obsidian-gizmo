@@ -125,12 +125,21 @@ interface Frontmatter {
   rows: Line[];
 }
 
-function frontmatter(raw: string[]): Frontmatter | undefined {
+export type ParsedFrontmatter = Frontmatter;
+
+export function parseFrontmatter(raw: string[]): Frontmatter | undefined {
   if (raw.length < 2 || raw[0].trimEnd() !== "---") return undefined;
-  const end = raw.findIndex((l, i) => i > 0 && l.trimEnd() === "---");
+  let end = -1;
+  for (let i = 1; i < raw.length; i++) {
+    if (raw[i].trimEnd() === "---") { end = i; break; }
+  }
   if (end < 0) return undefined;
-  const lines = raw.slice(0, end + 1).map((l) => l.replace(/\r$/, ""));
-  const rows: Line[] = [];
+  const lines = new Array<string>(end + 1);
+  for (let i = 0; i <= end; i++) {
+    const l = raw[i];
+    lines[i] = l.endsWith("\r") ? l.slice(0, -1) : l;
+  }
+  const rows: Line[] = new Array<Line>(end);
   let run: Run | undefined;
   for (let i = 1; i < end; i++) {
     const text = lines[i];
@@ -141,8 +150,9 @@ function frontmatter(raw: string[]): Frontmatter | undefined {
       continue;
     }
     if (run) {
-      const indent = /^[ \t]*/.exec(text)![0].length;
-      if (text.trim() === "") {
+      let indent = 0;
+      while (indent < text.length && (text.charCodeAt(indent) === 32 || text.charCodeAt(indent) === 9)) indent++;
+      if (indent === text.length || text.trim() === "") {
         rows[i] = { col: indent, value: "", skip: true, inside: false, within: run.parent };
         continue;
       }
@@ -159,6 +169,10 @@ function frontmatter(raw: string[]): Frontmatter | undefined {
   return { lines, end, rows };
 }
 
+function frontmatter(raw: string[] | Frontmatter): Frontmatter | undefined {
+  return Array.isArray(raw) ? parseFrontmatter(raw) : raw;
+}
+
 /** The line of the top-level key with this name. */
 function topKey(fm: Frontmatter, name: string): number | undefined {
   for (let i = 1; i < fm.end; i++) {
@@ -172,7 +186,7 @@ function topKey(fm: Frontmatter, name: string): number | undefined {
  * Whether the note is an app or a component, from its top-level keys. The metadata cache lags
  * while typing, so the text is read instead.
  */
-export function noteKind(raw: string[]): "app" | "component" | undefined {
+export function noteKind(raw: string[] | Frontmatter): "app" | "component" | undefined {
   const fm = frontmatter(raw);
   if (!fm) return undefined;
   if (topKey(fm, "app") !== undefined) return "app";
@@ -180,9 +194,9 @@ export function noteKind(raw: string[]): "app" | "component" | undefined {
 }
 
 /** Whether the note is a kind, from its top-level keys as typed: `kind` with `fields`, and neither `app` nor `component`. */
-export function isKindNote(raw: string[]): boolean {
+export function isKindNote(raw: string[] | Frontmatter): boolean {
   const fm = frontmatter(raw);
-  return !!fm && noteKind(raw) === undefined && topKey(fm, "kind") !== undefined && topKey(fm, "fields") !== undefined;
+  return !!fm && topKey(fm, "app") === undefined && topKey(fm, "component") === undefined && topKey(fm, "kind") !== undefined && topKey(fm, "fields") !== undefined;
 }
 
 type Hop = { key: string } | { item: true };
@@ -251,18 +265,18 @@ function siblings(fm: Frontmatter, line: number, col: number, dashed: boolean): 
       const x = fm.rows[j];
       if (x.skip || x.col > col) continue;
       if (x.col < col) break;
-      before.unshift(x);
+      before.push(x);
       if (x.dash !== undefined) break;
     }
+    if (before.length > 1) before.reverse();
   }
-  const after: Line[] = [];
   for (let j = line + 1; j < fm.end; j++) {
     const x = fm.rows[j];
     if (x.skip || x.col > col) continue;
     if (x.col < col || x.dash !== undefined) break;
-    after.push(x);
+    before.push(x);
   }
-  return [...before, ...after];
+  return before;
 }
 
 /**
@@ -270,7 +284,7 @@ function siblings(fm: Frontmatter, line: number, col: number, dashed: boolean): 
  * 0-based line and column. Undefined outside the frontmatter. Position and replacement start
  * are only reported where something could be suggested; otherwise `where` is "other".
  */
-export function contextAt(raw: string[], line: number, ch: number): Context | undefined {
+export function contextAt(raw: string[] | Frontmatter, line: number, ch: number): Context | undefined {
   const fm = frontmatter(raw);
   if (!fm || line < 1 || line >= fm.end) return undefined;
   const text = fm.lines[line];
@@ -338,7 +352,7 @@ export function contextAt(raw: string[], line: number, ch: number): Context | un
  * The value typed for `key` in the map the cursor is in (a panel's `source:`, say), wherever in that
  * map it is written; undefined when it isn't there.
  */
-export function valueBeside(raw: string[], line: number, ch: number, key: string): string | undefined {
+export function valueBeside(raw: string[] | Frontmatter, line: number, ch: number, key: string): string | undefined {
   const fm = frontmatter(raw);
   if (!fm || line < 1 || line >= fm.end) return undefined;
   const blank = fm.lines[line].trim() === "";

@@ -108,16 +108,24 @@ function hostOf(source: string): string {
   }
 }
 
+type ParsedScope = { kind: "tag"; tag: string; prefix: string } | { kind: "folder"; prefix: string };
+type Listener = { deps: Set<string>; cb: (changed: Set<string>) => void };
+
+const HTTP_CACHE_MAX = 48;
+
 /**
  * One per plugin, shared by every open app. Web responses are cached by URL (in-flight requests
  * are shared, so three panels on one URL make one request); notes are indexed once and kept
  * current from vault events; listeners hear about changes in batches.
  */
 export class DataLayer {
-  private http = new Map<string, { at: number; promise: Promise<unknown> }>();
+  private http = new Map<string, { at: number; ttlMs: number; promise: Promise<unknown> }>();
   private index: Map<string, Row> | undefined;
-  private queries = new Map<string, Row[]>();
-  private listeners = new Set<{ deps: Set<string>; cb: (changed: Set<string>) => void }>();
+  private queries = new Map<string, { scopes: ParsedScope[]; rows: Row[] }>();
+  private listeners = new Set<Listener>();
+  private byDep = new Map<string, Set<Listener>>();
+  private folderDeps = new Map<string, { prefix: string; count: number }>();
+  private scopeDeps = new Map<string, { scopes: ParsedScope[]; count: number }>();
   private pending = new Set<string>();
   private flushQueued = false;
   private parsedFiles = new Map<string, Promise<unknown>>();
@@ -125,6 +133,7 @@ export class DataLayer {
   private parsed = new Map<string, Map<unknown, Promise<unknown>>>();
   /** What `kept` made, by key, with the files it was made from; dropped when one of them changes. */
   private made = new Map<string, { paths: string[]; value: unknown }>();
+  private answerCache = new Map<string, { at: number; len: number; ct: string; day: number; data: unknown }>();
 
   /** What sources read the vault through. */
   readonly host: Host;
@@ -177,16 +186,12 @@ export class DataLayer {
     if (this.at === undefined) throw new Error("only a replay's time can be moved");
     this.at = at;
     if (this.ledger) this.ledger.until = at;
-    this.index = undefined;
-    this.queries.clear();
     this.made.clear();
   }
 
   /** Moves a what-if to another time still to come. */
   setAhead(at: number): void {
     this.ahead = at;
-    this.index = undefined;
-    this.queries.clear();
     this.made.clear();
   }
 
@@ -219,9 +224,21 @@ export class DataLayer {
     return this.snapshotWriter.now(dataPath, force);
   }
 
-  /** Stops waiting snapshots: the plugin is going, and the runner writes them next time. */
+  /** Stops waiting snapshots and releases cached memory. */
   dispose(): void {
     this.snapshotWriter.dispose();
+    this.http.clear();
+    this.index = undefined;
+    this.queries.clear();
+    this.parsedFiles.clear();
+    this.parsed.clear();
+    this.made.clear();
+    this.answerCache.clear();
+    this.listeners.clear();
+    this.byDep.clear();
+    this.folderDeps.clear();
+    this.scopeDeps.clear();
+    this.followers.clear();
   }
 
   /** Writes now the snapshots waiting to be written. */
@@ -292,8 +309,25 @@ export class DataLayer {
     const at = this.at ?? this.ahead;
     if (at !== undefined) return this.answerAt(source, headers, body, at);
     const key = cacheKey(source, headers, body);
+    const nowMs = this.host.now();
     const hit = this.http.get(key);
-    if (!force && hit && this.host.now() - hit.at < ttlMs) return hit.promise;
+    if (!force && hit && nowMs - hit.at < ttlMs) {
+      // Refresh LRU order
+      this.http.delete(key);
+      this.http.set(key, hit);
+      return hit.promise;
+    }
+    // Sweep expired entries and enforce bounded cache size so dynamic URLs never leak heap.
+    if (this.http.size >= HTTP_CACHE_MAX) {
+      for (const [k, v] of this.http) {
+        if (nowMs - v.at >= v.ttlMs) this.http.delete(k);
+      }
+      while (this.http.size >= HTTP_CACHE_MAX) {
+        const oldest = this.http.keys().next().value;
+        if (oldest === undefined) break;
+        this.http.delete(oldest);
+      }
+    }
     const promise = (async () => {
       const filled = Object.fromEntries(Object.entries(headers ?? {}).map(([k, v]) => [k, this.withSecrets(String(v))]));
       const init = body === undefined ? undefined : this.post(body, filled);
@@ -313,7 +347,7 @@ export class DataLayer {
       if (keptOnDisk(source, headers, body)) void this.host.responses?.record(key, res.text, res.contentType);
       return data;
     })();
-    this.http.set(key, { at: this.host.now(), promise });
+    this.http.set(key, { at: nowMs, ttlMs, promise });
     // A failure isn't cached: the next render tries again.
     promise.catch(() => { if (this.http.get(key)?.promise === promise) this.http.delete(key); });
     return promise;
@@ -329,9 +363,19 @@ export class DataLayer {
   /** What a request answered at a time, as kept (for a time still to come, the latest kept); never the network. */
   private async answerAt(source: string, headers: Record<string, string> | undefined, body: string | Record<string, unknown> | undefined, at: number): Promise<unknown> {
     if (!keptOnDisk(source, headers, body)) throw new Error(`${hostOf(source)}'s answers aren't kept: the request uses a secret or sends a body`);
-    const r = await this.host.responses?.at(cacheKey(source, headers, body), at);
+    const key = cacheKey(source, headers, body);
+    const r = await this.host.responses?.at(key, at);
     if (!r) throw new Error(`nothing kept from ${hostOf(source)} by then`);
-    return parseBody(r.text, r.contentType, new Date(at));
+    const isIcs = r.contentType.includes("calendar") || r.text.startsWith("BEGIN:VCALENDAR");
+    const day = isIcs ? Math.floor(at / 86_400_000) : 0;
+    const prev = this.answerCache.get(key);
+    if (prev && prev.at === r.at && prev.len === r.text.length && prev.ct === r.contentType && prev.day === day) {
+      return prev.data;
+    }
+    const data = parseBody(r.text, r.contentType, new Date(at));
+    if (this.answerCache.size >= 32) this.answerCache.clear();
+    this.answerCache.set(key, { at: r.at, len: r.text.length, ct: r.contentType, day, data });
+    return data;
   }
 
   /** The disk copy of one web request, parsed as a fresh response is; undefined when there is none. */
@@ -392,17 +436,25 @@ export class DataLayer {
   notes(from: string): Row[] {
     const key = from.trim();
     const cached = this.queries.get(key);
-    if (cached) return cached;
-    const scopes = splitScopes(key);
-    const rows = [...this.rows().values()].filter((r) => inScopes(r, scopes));
-    this.queries.set(key, rows);
+    if (cached) return cached.rows;
+    const scopes = parseScopes(key);
+    const rows: Row[] = [];
+    for (const r of this.rows().values()) {
+      if (inParsedScopesRow(r, scopes)) rows.push(r);
+    }
+    this.queries.set(key, { scopes, rows });
     return rows;
   }
 
-  /** Whether a note is in any of the comma-separated scopes, as `notes(from)` would list it. */
+  /** Whether a note is in any of the comma-separated scopes, without forcing a full-vault index build. */
   inScope(from: string, path: string): boolean {
-    const row = this.rows().get(path);
-    return !!row && inScopes(row, splitScopes(from));
+    const scopes = parseScopes(from);
+    if (this.index) {
+      const row = this.index.get(path);
+      return !!row && inParsedScopesRow(row, scopes);
+    }
+    if (!this.host.fileInfo(path)) return false;
+    return inParsedScopesParts(path, this.host.tags(path), scopes);
   }
 
   /** Every markdown note in the vault. */
@@ -410,10 +462,30 @@ export class DataLayer {
     return [...this.rows().values()];
   }
 
-  /** The paths of the notes directly in a folder, by path alone. */
+  /** The paths of the notes directly in a folder, by path alone (avoids building the full vault index). */
   notesIn(folder: string): string[] {
+    if (this.host.filesIn) {
+      const files = this.host.filesIn(folder);
+      const out: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        if (files[i].endsWith(".md")) out.push(files[i]);
+      }
+      return out;
+    }
     const prefix = `${folder}/`;
-    return [...this.rows().keys()].filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"));
+    const out: string[] = [];
+    if (this.index) {
+      for (const p of this.index.keys()) {
+        if (p.startsWith(prefix) && p.indexOf("/", prefix.length) < 0) out.push(p);
+      }
+    } else {
+      const files = this.host.markdownFiles();
+      for (let i = 0; i < files.length; i++) {
+        const p = files[i].path;
+        if (p.startsWith(prefix) && p.indexOf("/", prefix.length) < 0) out.push(p);
+      }
+    }
+    return out;
   }
 
   /**
@@ -457,6 +529,8 @@ export class DataLayer {
   }
 
   fileDeleted(path: string): void {
+    this.ledger?.fileDeleted(path);
+    this.snapshotWriter.forget(path);
     this.parsed.delete(path);
     const before = this.index?.get(path);
     this.index?.delete(path);
@@ -487,36 +561,85 @@ export class DataLayer {
   private touch(path: string, before: Row | undefined, after: Row | undefined): void {
     this.pending.add(fileDep(path));
     this.parsedFiles.delete(path);
-    // A path ending in a slash stands for every note in that folder, some of which may be new.
-    for (const [key, made] of this.made) if (made.paths.some((p) => p === path || (p.endsWith("/") && path.startsWith(p)))) this.made.delete(key);
+    // A path ending in a slash stands for every note in that folder; `*` stands for any note.
+    if (this.made.size > 0) {
+      const isNote = before !== undefined || after !== undefined;
+      for (const [key, made] of this.made) {
+        const paths = made.paths;
+        for (let i = 0; i < paths.length; i++) {
+          const p = paths[i];
+          if (p === path || (isNote && p === "*") || (p.endsWith("/") && path.startsWith(p))) {
+            this.made.delete(key);
+            break;
+          }
+        }
+      }
+    }
     // Links resolve by name, so a note appearing, changing or moving under a name reaches its users.
     this.pending.add(nameDep(basename(path)));
     // Heard by whatever reads every note, such as a base.
     if (before || after) this.pending.add(notesDep("*"));
-    for (const [key] of this.queries) {
-      const scopes = splitScopes(key);
-      if ((before && inScopes(before, scopes)) || (after && inScopes(after, scopes))) {
-        this.queries.delete(key);
-        this.pending.add(notesDep(key));
+    if (before || after) {
+      for (const [key, q] of this.queries) {
+        if ((before && inParsedScopesRow(before, q.scopes)) || (after && inParsedScopesRow(after, q.scopes))) {
+          this.queries.delete(key);
+          this.pending.add(notesDep(key));
+        }
       }
     }
-    // A scope nobody has queried yet still matters to listeners waiting on it.
-    for (const l of this.listeners) {
-      for (const dep of l.deps) {
-        if (dep.startsWith("folder:") && path.startsWith(dep.slice(7))) this.pending.add(dep);
-        const scope = scopeOfDep(dep);
-        if (scope === undefined || this.pending.has(dep)) continue;
-        const scopes = splitScopes(scope);
-        if ((before && inScopes(before, scopes)) || (after && inScopes(after, scopes))) this.pending.add(dep);
+    // Check each unique folder dep and scope dep once (O(unique_scopes) instead of O(listeners * deps)).
+    for (const [dep, entry] of this.folderDeps) {
+      if (path.startsWith(entry.prefix)) this.pending.add(dep);
+    }
+    if (before || after) {
+      for (const [dep, entry] of this.scopeDeps) {
+        if (this.pending.has(dep)) continue;
+        if ((before && inParsedScopesRow(before, entry.scopes)) || (after && inParsedScopesRow(after, entry.scopes))) {
+          this.pending.add(dep);
+        }
       }
     }
     this.queueFlush();
   }
 
   subscribe(deps: Iterable<string>, cb: (changed: Set<string>) => void): () => void {
-    const entry = { deps: new Set(deps), cb };
+    const depSet = new Set(deps);
+    const entry: Listener = { deps: depSet, cb };
     this.listeners.add(entry);
-    return () => this.listeners.delete(entry);
+    for (const dep of depSet) {
+      let set = this.byDep.get(dep);
+      if (!set) this.byDep.set(dep, (set = new Set()));
+      set.add(entry);
+      if (dep.startsWith("folder:")) {
+        const f = this.folderDeps.get(dep);
+        if (f) f.count++;
+        else this.folderDeps.set(dep, { prefix: dep.slice(7), count: 1 });
+      } else {
+        const scope = scopeOfDep(dep);
+        if (scope !== undefined) {
+          const s = this.scopeDeps.get(dep);
+          if (s) s.count++;
+          else this.scopeDeps.set(dep, { scopes: parseScopes(scope), count: 1 });
+        }
+      }
+    }
+    return () => {
+      if (!this.listeners.delete(entry)) return;
+      for (const dep of depSet) {
+        const set = this.byDep.get(dep);
+        if (set) {
+          set.delete(entry);
+          if (set.size === 0) this.byDep.delete(dep);
+        }
+        if (dep.startsWith("folder:")) {
+          const f = this.folderDeps.get(dep);
+          if (f && --f.count === 0) this.folderDeps.delete(dep);
+        } else {
+          const s = this.scopeDeps.get(dep);
+          if (s && --s.count === 0) this.scopeDeps.delete(dep);
+        }
+      }
+    };
   }
 
   private queueFlush(): void {
@@ -526,9 +649,19 @@ export class DataLayer {
       this.flushQueued = false;
       const changed = this.pending;
       this.pending = new Set();
-      for (const l of [...this.listeners]) {
-        const hit = new Set([...l.deps].filter((d) => changed.has(d)));
-        if (hit.size) l.cb(hit);
+      if (changed.size === 0 || this.listeners.size === 0) return;
+      const hits = new Map<Listener, Set<string>>();
+      for (const dep of changed) {
+        const subs = this.byDep.get(dep);
+        if (!subs) continue;
+        for (const l of subs) {
+          let s = hits.get(l);
+          if (!s) hits.set(l, (s = new Set()));
+          s.add(dep);
+        }
+      }
+      for (const [l, hit] of hits) {
+        if (this.listeners.has(l)) l.cb(hit);
       }
     });
   }
@@ -553,14 +686,40 @@ function withSource(p: Panel, source: string): Panel {
   return p.source === source ? p : { ...p, source };
 }
 
-function splitScopes(from: string): string[] {
-  return from.split(",").map((s) => s.trim()).filter(Boolean);
+function parseScopes(from: string): ParsedScope[] {
+  const parts = from.split(",");
+  const out: ParsedScope[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const s = parts[i].trim();
+    if (!s) continue;
+    if (s.charCodeAt(0) === 35) { // '#'
+      out.push({ kind: "tag", tag: s, prefix: `${s}/` });
+    } else {
+      let end = s.length;
+      while (end > 0 && s.charCodeAt(end - 1) === 47) end--; // strip trailing '/'
+      out.push({ kind: "folder", prefix: `${s.slice(0, end)}/` });
+    }
+  }
+  return out;
 }
 
-function inScopes(row: Row, scopes: string[]): boolean {
+function inParsedScopesParts(path: string, tags: readonly string[], scopes: readonly ParsedScope[]): boolean {
+  for (let i = 0; i < scopes.length; i++) {
+    const s = scopes[i];
+    if (s.kind === "folder") {
+      if (path.startsWith(s.prefix)) return true;
+    } else {
+      for (let j = 0; j < tags.length; j++) {
+        const t = tags[j];
+        if (t === s.tag || t.startsWith(s.prefix)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function inParsedScopesRow(row: Row, scopes: readonly ParsedScope[]): boolean {
   const path = String(row.path);
   const tags = Array.isArray(row.tags) ? (row.tags as string[]) : [];
-  return scopes.some((s) => s.startsWith("#")
-    ? tags.some((t) => t === s || t.startsWith(`${s}/`))
-    : path.startsWith(`${s.replace(/\/+$/, "")}/`));
+  return inParsedScopesParts(path, tags, scopes);
 }

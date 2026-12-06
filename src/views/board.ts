@@ -1,5 +1,5 @@
 import { textOf } from "../text.ts";
-import { fillWith, getPath, rowsOf, type Row } from "../data.ts";
+import { compilePath, fillWith, rowsOf, type Row } from "../data.ts";
 import { display, formatErrors, mapped } from "../format.ts";
 import { NONE } from "../group.ts";
 import type { Panel } from "../spec.ts";
@@ -55,8 +55,10 @@ export function columnsOf(p: Panel, rows: Row[], known: readonly unknown[] = [])
   // Columns a board drew before keep their places; one with no card left still goes.
   known.forEach(column);
   const none: Row[] = [];
-  for (const row of rows) {
-    const v = getPath(row, p.group);
+  const getGroup = compilePath(p.group);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const v = getGroup(row);
     if (v === undefined || v === null || v === "") none.push(row);
     else column(v).rows.push(row);
   }
@@ -123,13 +125,73 @@ export const board: ViewDef = {
     const own: Panel = { ...p, group: undefined };
     // Each group value in the order the board first drew it, so a moved card's column doesn't jump.
     const known: unknown[] = [];
+    interface DrawnCard {
+      row: Row;
+      key: unknown;
+      text: string;
+      note: string | undefined;
+      el: HTMLElement;
+      titleEl: HTMLElement;
+      nameEl: HTMLElement;
+      repick: (r: Row) => void;
+      updateMeta?: (r: Row, text: string) => void;
+    }
+    interface DrawnBoard {
+      readOnly: boolean;
+      columns: { name: string; done: boolean; cards: DrawnCard[] }[];
+    }
+    let drawnBoard: DrawnBoard | undefined;
+    const tryPatch = (columns: Column[]): boolean => {
+      if (!drawnBoard || drawnBoard.readOnly !== !!ctx.readOnly || drawnBoard.columns.length !== columns.length) return false;
+      for (let ci = 0; ci < columns.length; ci++) {
+        const col = columns[ci], prev = drawnBoard.columns[ci];
+        if (col.name !== prev.name || !!col.done !== prev.done || col.rows.length !== prev.cards.length) return false;
+        for (let ri = 0; ri < col.rows.length; ri++) {
+          const r = col.rows[ri], dc = prev.cards[ri];
+          const k = rowKey(r);
+          const sameIdentity = k !== undefined ? k === dc.key : r === dc.row;
+          if (!sameIdentity) return false;
+        }
+      }
+      for (let ci = 0; ci < columns.length; ci++) {
+        const col = columns[ci], prev = drawnBoard.columns[ci];
+        for (let ri = 0; ri < col.rows.length; ri++) {
+          const r = col.rows[ri], dc = prev.cards[ri];
+          const text = itemText(p, r, ctx.now);
+          const note = rowNote(p, r);
+          if (text !== dc.text || note !== dc.note) {
+            dc.titleEl.empty();
+            const [name, rest] = splitItem(text);
+            dc.nameEl = dc.titleEl.createDiv({ cls: "gz-card-name" });
+            if (note) noteLink(dc.nameEl, name, note, ctx);
+            else dc.nameEl.setText(name);
+            if (rest !== undefined) {
+              dc.titleEl.createSpan({ cls: "gz-card-sep", text: " · ", attr: { "aria-hidden": "true" } });
+              if (rest) dc.titleEl.createDiv({ cls: "gz-card-meta", text: rest });
+            }
+            dc.text = text;
+            dc.note = note;
+          }
+          dc.el.classList.toggle("gz-arrived", ctx.arrived?.(r) ?? false);
+          if (!ctx.readOnly) {
+            conflictChip(dc.el, r, p.group!, (value) => ctx.editRow(r, p.group!, value));
+            dc.updateMeta?.(r, text);
+          }
+          dc.row = r;
+          dc.repick(r);
+        }
+      }
+      return true;
+    };
     const draw = (rows: Row[]) => {
+      const columns = columnsOf(p, rows, known);
+      for (const c of columns) if (c.value !== null && !known.some((k) => String(k) === c.name)) known.push(c.value);
+      if (columns.length > 0 && tryPatch(columns)) return;
+      drawnBoard = undefined;
       const refocus = focusedKey(el);
       const scrolled = el.querySelector<HTMLElement>(".gz-board")?.scrollLeft;
       el.empty();
       heading(el, p, p.label);
-      const columns = columnsOf(p, rows, known);
-      for (const c of columns) if (c.value !== null && !known.some((k) => String(k) === c.name)) known.push(c.value);
       if (columns.length === 0) {
         whyEmpty(el, p, ctx, el.createDiv({ cls: "gz-empty", text: emptyText(p, ctx.now, "Nothing here yet.") }));
         return;
@@ -146,67 +208,62 @@ export const board: ViewDef = {
           card.classList.remove("gz-busy");
         }
       };
-      const drawCard = (parent: HTMLElement, row: Row, column: Column) => {
-        const text = itemText(p, row, ctx.now);
-        const key = rowKey(row);
-        const card = parent.createDiv({ cls: ctx.arrived?.(row) ? "gz-board-card gz-arrived" : "gz-board-card" });
-        if (key !== undefined) card.setAttribute("data-key", textOf(key));
-        const title = card.createDiv({ cls: "gz-board-text" });
-        const [name, rest] = splitItem(text);
-        const nameEl = title.createDiv({ cls: "gz-card-name" });
-        const note = rowNote(p, row);
-        if (note) noteLink(nameEl, name, note, ctx);
-        else nameEl.setText(name);
-        if (rest !== undefined) {
-          // Hidden, so the card's text still reads as the item says.
-          title.createSpan({ cls: "gz-card-sep", text: " · ", attr: { "aria-hidden": "true" } });
-          if (rest) title.createDiv({ cls: "gz-card-meta", text: rest });
-        }
-        // A moved card comes back as a new row; a selection of it takes the new values.
-        const repick = selectable(card, own, ctx, row, text, true);
-        // Shown as it was, a card can't move.
-        if (ctx.readOnly) return repick(row);
-        card.setAttribute("draggable", "true");
-        // Moved to two columns at once on two devices: the other column is offered.
-        conflictChip(card, row, p.group!, (value) => ctx.editRow(row, p.group!, value));
-        card.addEventListener("dragstart", (e) => {
-          dragging = { row, from: column, card };
+      interface CardMeta {
+        row: Row;
+        column: Column;
+        colIndex: number;
+        text: string;
+        others: Column[];
+        card: HTMLElement;
+      }
+      const cardMeta = new WeakMap<Element, CardMeta>();
+      if (!ctx.readOnly) {
+        root.addEventListener("dragstart", (e) => {
+          const card = (e.target as Element | null)?.closest?.(".gz-board-card") as HTMLElement | null;
+          const meta = card ? cardMeta.get(card) : undefined;
+          if (!card || !meta) return;
+          dragging = { row: meta.row, from: meta.column, card };
           card.classList.add("gz-dragging");
           // Firefox starts no drag without some data.
-          e.dataTransfer?.setData("text/plain", text);
+          e.dataTransfer?.setData("text/plain", meta.text);
         });
-        card.addEventListener("dragend", () => {
+        root.addEventListener("dragend", (e) => {
+          const card = (e.target as Element | null)?.closest?.(".gz-board-card") as HTMLElement | null;
           dragging = undefined;
-          card.classList.remove("gz-dragging");
+          card?.classList.remove("gz-dragging");
           for (const c of root.querySelectorAll(".gz-over")) c.classList.remove("gz-over");
         });
-        // The keyboard and touch way to move a card.
-        const others = columns.filter((c) => c !== column);
-        const moveTo = card.createEl("select", { cls: "dropdown gz-move", attr: { "aria-label": `Move ${text}` } });
-        moveTo.createEl("option", { text: "Move to…", value: "" });
-        others.forEach((c, i) => moveTo.createEl("option", { text: columnTitle(p, c), value: String(i) }));
-        moveTo.addEventListener("change", () => {
-          const picked = moveTo.value;
-          moveTo.options[0].selected = true;
-          if (picked !== "") void move(card, row, others[Number(picked)]);
+        root.addEventListener("change", (e) => {
+          const target = e.target as HTMLSelectElement | null;
+          if (!target?.classList?.contains("gz-move")) return;
+          const card = target.closest<HTMLElement>(".gz-board-card");
+          const meta = card ? cardMeta.get(card) : undefined;
+          if (!card || !meta) return;
+          const picked = target.value;
+          target.options[0].selected = true;
+          if (picked !== "") void move(card, meta.row, meta.others[Number(picked)]);
         });
         // ⇧← and ⇧→ on the card move it to the column beside; at the end, nothing.
-        card.addEventListener("keydown", (e) => {
-          if (e.target !== card || !e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+        root.addEventListener("keydown", (e) => {
+          if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+          const meta = e.target ? cardMeta.get(e.target as Element) : undefined;
+          if (!meta) return;
           e.preventDefault();
-          const to = columns[columns.indexOf(column) + (e.key === "ArrowLeft" ? -1 : 1)];
-          if (to) void move(card, row, to);
+          const to = columns[meta.colIndex + (e.key === "ArrowLeft" ? -1 : 1)];
+          if (to) void move(meta.card, meta.row, to);
         });
-        card.setAttribute("aria-keyshortcuts", "Shift+ArrowLeft Shift+ArrowRight");
-        repick(row);
-        // A board that picks nothing still lets the keys reach a card, to move it.
-        if (!card.hasAttribute("tabindex")) rove(card);
-        if (key !== undefined && textOf(key) === refocus?.key) (refocus.onCard ? card : moveTo).focus();
-      };
-      for (const column of columns) {
-        const col = root.createDiv({ cls: column.done ? "gz-board-col gz-board-done" : "gz-board-col", attr: { role: "group", "aria-label": columnTitle(p, column) } });
+      }
+      const titles = columns.map((c) => columnTitle(p, c));
+      let toFocus: HTMLElement | undefined;
+      const drawnCols: DrawnBoard["columns"] = [];
+      for (let colIndex = 0; colIndex < columns.length; colIndex++) {
+        const column = columns[colIndex];
+        const colTitle = titles[colIndex];
+        const drawnCards: DrawnCard[] = [];
+        drawnCols.push({ name: column.name, done: !!column.done, cards: drawnCards });
+        const col = root.createDiv({ cls: column.done ? "gz-board-col gz-board-done" : "gz-board-col", attr: { role: "group", "aria-label": colTitle } });
         const head = col.createDiv({ cls: "gz-board-head" });
-        head.createSpan({ cls: "gz-board-name", text: columnTitle(p, column) });
+        head.createSpan({ cls: "gz-board-name", text: colTitle });
         head.createSpan({ cls: "gz-board-count", text: String(column.rows.length) });
         const cards = col.createDiv({ cls: "gz-board-cards" });
         if (column.rows.length === 0) cards.createDiv({ cls: "gz-empty", text: "Nothing here" });
@@ -227,8 +284,67 @@ export const board: ViewDef = {
           dragging = undefined;
           void move(card, row, column);
         });
-        for (const row of column.rows) drawCard(cards, row, column);
+        const others: Column[] = [];
+        const otherTitles: string[] = [];
+        for (let j = 0; j < columns.length; j++) {
+          if (j === colIndex) continue;
+          others.push(columns[j]);
+          otherTitles.push(titles[j]);
+        }
+        for (let ri = 0; ri < column.rows.length; ri++) {
+          const row = column.rows[ri];
+          const text = itemText(p, row, ctx.now);
+          const key = rowKey(row);
+          const card = cards.createDiv({ cls: ctx.arrived?.(row) ? "gz-board-card gz-arrived" : "gz-board-card" });
+          const keyStr = key !== undefined ? textOf(key) : undefined;
+          if (keyStr !== undefined) card.setAttribute("data-key", keyStr);
+          const title = card.createDiv({ cls: "gz-board-text" });
+          const [name, rest] = splitItem(text);
+          const nameEl = title.createDiv({ cls: "gz-card-name" });
+          const note = rowNote(p, row);
+          if (note) noteLink(nameEl, name, note, ctx);
+          else nameEl.setText(name);
+          if (rest !== undefined) {
+            // Hidden, so the card's text still reads as the item says.
+            title.createSpan({ cls: "gz-card-sep", text: " · ", attr: { "aria-hidden": "true" } });
+            if (rest) title.createDiv({ cls: "gz-card-meta", text: rest });
+          }
+          // A moved card comes back as a new row; a selection of it takes the new values.
+          const repick = selectable(card, own, ctx, row, text, true);
+          // Shown as it was, a card can't move.
+          if (ctx.readOnly) {
+            repick(row);
+            drawnCards.push({ row, key, text, note, el: card, titleEl: title, nameEl, repick });
+            continue;
+          }
+          card.setAttribute("draggable", "true");
+          // Moved to two columns at once on two devices: the other column is offered.
+          conflictChip(card, row, p.group!, (value) => ctx.editRow(row, p.group!, value));
+          const meta: CardMeta = { row, column, colIndex, text, others, card };
+          cardMeta.set(card, meta);
+          // The keyboard and touch way to move a card.
+          const moveTo = card.createEl("select", { cls: "dropdown gz-move", attr: { "aria-label": `Move ${text}` } });
+          moveTo.createEl("option", { text: "Move to…", value: "" });
+          for (let j = 0; j < otherTitles.length; j++) moveTo.createEl("option", { text: otherTitles[j], value: String(j) });
+          card.setAttribute("aria-keyshortcuts", "Shift+ArrowLeft Shift+ArrowRight");
+          repick(row);
+          drawnCards.push({
+            row, key, text, note, el: card, titleEl: title, nameEl, repick,
+            updateMeta: (nextRow, nextText) => {
+              meta.row = nextRow;
+              if (meta.text !== nextText) {
+                meta.text = nextText;
+                moveTo.setAttribute("aria-label", `Move ${nextText}`);
+              }
+            },
+          });
+          // A board that picks nothing still lets the keys reach a card, to move it.
+          if (!card.hasAttribute("tabindex")) rove(card);
+          if (keyStr !== undefined && keyStr === refocus?.key) toFocus = refocus.onCard ? card : moveTo;
+        }
       }
+      drawnBoard = { readOnly: !!ctx.readOnly, columns: drawnCols };
+      if (toFocus) toFocus.focus();
       if (scrolled) root.scrollLeft = scrolled;
     };
     return { update: (data) => draw(rowsOf(data)) };

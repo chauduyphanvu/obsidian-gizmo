@@ -152,13 +152,25 @@ const held = (id: string, version: number | undefined) => `${id}:${version ?? 0}
 /** A held add's row, read by the kind as it is now. */
 const remoteRowOf = (h: HeldAdd, kind: KindSpec) => (h?.m?.payload?.t === "add" ? remoteRow(h.m.payload.r, kind.fields, new Date(h.at)) : { error: "" });
 
+const ROW_FIELD_SET = new Set<string>(ROW_FIELDS);
+const contentCache = new WeakMap<Row, string>();
+
 /** A row as it travels: its own fields, never the ones Gizmo keeps. */
 function travelling(row: Row): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(row).filter(([k]) => !ROW_FIELDS.includes(k)));
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(row)) if (!ROW_FIELD_SET.has(k)) out[k] = row[k];
+  return out;
 }
 
 /** What a row holds as it travels, as one short text: a change to any of its fields changes it. */
-const contentOf = (r: Record<string, unknown>) => rowId(stableJson(r));
+function contentOfRow(row: Row): string {
+  let cached = contentCache.get(row);
+  if (cached === undefined) {
+    cached = rowId(stableJson(travelling(row)));
+    contentCache.set(row, cached);
+  }
+  return cached;
+}
 
 /** Rows a member may lack from one writer: what this vault holds of them (a digest), and each one's message, ready to send again. */
 interface CatchUp {
@@ -166,7 +178,8 @@ interface CatchUp {
   key: string;
   writer: string;
   mine: string;
-  batch: (() => Promise<boolean>)[];
+  size: number;
+  batch: () => (() => Promise<boolean>)[];
 }
 
 export interface SharesHost {
@@ -190,6 +203,8 @@ export class Shares {
   private warned = new Set<string>();
   /** Whether this device ran as the runner when last asked: one that becomes it again reads what the others kept meanwhile. */
   private runner = false;
+  /** Last completed push state per kind path, to skip scanning unchanged ledgers when nothing is due. */
+  private pushed = new Map<string, { version: number; peersAt: number; full: boolean }>();
 
   constructor(env: BackgroundEnv, host: SharesHost) {
     this.env = env;
@@ -452,11 +467,34 @@ export class Shares {
    * each sent one no longer logged, what it holds, and rows a member missed.
    */
   private async push(entry: AppEntry, kind: KindSpec, keys: KindKeys, signer: Signer, st: KindState, relay: Relay): Promise<void> {
+    const now = this.env.now().getTime();
+    const ledger = this.env.data.ledger;
+    const versionNow = ledger?.version(entry.dataPath);
+    let maxPeerAt = 0;
+    let hasPeers = false;
+    for (const p of Object.values(st.peers)) {
+      hasPeers = true;
+      if (p.at > maxPeerAt) maxPeerAt = p.at;
+    }
+    const prevPush = versionNow !== undefined ? this.pushed.get(entry.path) : undefined;
+    if (
+      prevPush !== undefined
+      && !prevPush.full
+      && prevPush.version === versionNow
+      && prevPush.peersAt === maxPeerAt
+      && st.told !== undefined
+      && now - st.told.at < HAVE_EVERY_MS
+      && !hasPeers
+    ) return;
     const deps = this.env.actionDeps(entry.path, entry.dataPath);
     const rows = await storeOf(deps).rows(kind.name);
-    const own = rows.filter((r) => r.writer === undefined && rowIdOf(r) !== undefined);
-    const live = new Map(own.filter((r) => lineOf(r) === "logged").map((r) => [rowIdOf(r)!, r]));
-    const now = this.env.now().getTime();
+    const live = new Map<string, Row>();
+    for (const r of rows) {
+      if (r.writer === undefined && lineOf(r) === "logged") {
+        const id = rowIdOf(r);
+        if (id !== undefined) live.set(id, r);
+      }
+    }
     let budget = MAX_SENDS;
     const post = async (text: string): Promise<boolean> => {
       if (budget <= 0) return false;
@@ -480,11 +518,11 @@ export class Shares {
     // A row not sent yet, logged again since it was taken back, or changed since it was sent (or found too long).
     for (const [id, row] of live) {
       if (budget <= 0) break;
-      const r = travelling(row);
-      const content = contentOf(r);
+      const content = contentOfRow(row);
       // A device of an older Gizmo kept no content of what it sent: taken as sent as it is now.
       if (st.sent[id] === "a" && st.h[id] === undefined) st.h[id] = content;
       if ((st.sent[id] === "a" || st.sent[id] === "x") && st.h[id] === content) continue;
+      const r = travelling(row);
       const q = next(id);
       const done = await send({ t: "add", id, r, q });
       if (!done) continue;
@@ -505,18 +543,25 @@ export class Shares {
       if (s !== "a" || live.has(id) || budget <= 0) continue;
       if ((await send({ t: "retract", id, q: version(id) })) === true) st.sent[id] = "r";
     }
-    if (budget <= 0) return;
+    if (budget <= 0) {
+      if (versionNow !== undefined) this.pushed.set(entry.path, { version: versionNow, peersAt: maxPeerAt, full: true });
+      return;
+    }
     // What it holds from each other writer: their rows, how many of them are set aside, and which the rest are, at which versions.
     const holding = new Map<string, { n: number; set: number; ids: string[]; at: string[] }>();
     for (const r of rows) {
       if (typeof r.writer !== "string") continue;
-      const h = holding.get(r.writer) ?? { n: 0, set: 0, ids: [], at: [] };
-      holding.set(r.writer, h);
+      let h = holding.get(r.writer);
+      if (!h) {
+        h = { n: 0, set: 0, ids: [], at: [] };
+        holding.set(r.writer, h);
+      }
       h.n++;
       if (lineOf(r) === "dismissed") h.set++;
       else {
-        h.ids.push(rowIdOf(r)!);
-        h.at.push(held(rowIdOf(r)!, st.seen[rowIdOf(r)!]));
+        const rid = rowIdOf(r)!;
+        h.ids.push(rid);
+        h.at.push(held(rid, st.seen[rid]));
       }
     }
     const counts: Record<string, Holding> = Object.fromEntries([...holding].map(([w, h]) => [w, [h.n, h.set, digest(h.at)]]));
@@ -524,25 +569,42 @@ export class Shares {
     if (!st.told || st.told.c !== said || now - st.told.at >= HAVE_EVERY_MS) {
       if ((await send({ t: "have", c: counts })) === true) st.told = { c: said, at: now };
     }
-    // This vault's own rows, sealed again at their versions; and what each guest page it made sent, as it came.
-    const sentLive = [...live.keys()].filter((id) => st.sent[id] === "a");
-    const sources: CatchUp[] = [{
-      key: "",
-      writer: signer.writer,
-      mine: digest(sentLive.map((id) => held(remoteRowId(signer.writer, id), st.v[id]))),
-      // A take-back to send again: a row no longer logged, or one sent before that became too long.
-      batch: [...sentLive.reverse(), ...Object.keys(st.sent).filter((id) => st.sent[id] === "r" || (st.sent[id] === "x" && st.v[id] !== undefined))].map((id) => async () => {
-        const row = st.sent[id] === "a" ? live.get(id) : undefined;
-        const q = st.v[id] ?? version(id);
-        return (await send(row ? { t: "add", id, r: travelling(row), q } : { t: "retract", id, q })) === true;
-      }),
-    }];
-    for (const [guest, kept] of Object.entries(st.guests)) {
-      const ids = new Set(holding.get(guest)?.ids ?? []);
-      const texts = Object.entries(kept).filter(([id]) => ids.has(remoteRowId(guest, id))).map(([, text]) => text);
-      sources.push({ key: guest, writer: guest, mine: digest(holding.get(guest)?.at ?? []), batch: texts.reverse().map((text) => () => post(text)) });
+    if (hasPeers) {
+      // This vault's own rows, sealed again at their versions; and what each guest page it made sent, as it came.
+      const sentLive: string[] = [];
+      for (const id of live.keys()) if (st.sent[id] === "a") sentLive.push(id);
+      const retracts: string[] = [];
+      for (const id of Object.keys(st.sent)) {
+        if (st.sent[id] === "r" || (st.sent[id] === "x" && st.v[id] !== undefined)) retracts.push(id);
+      }
+      let ownBatch: (() => Promise<boolean>)[] | undefined;
+      const sources: CatchUp[] = [{
+        key: "",
+        writer: signer.writer,
+        mine: digest(sentLive.map((id) => held(remoteRowId(signer.writer, id), st.v[id]))),
+        size: sentLive.length + retracts.length,
+        // A take-back to send again: a row no longer logged, or one sent before that became too long.
+        batch: () => (ownBatch ??= [...sentLive.slice().reverse(), ...retracts].map((id) => async () => {
+          const row = st.sent[id] === "a" ? live.get(id) : undefined;
+          const q = st.v[id] ?? version(id);
+          return (await send(row ? { t: "add", id, r: travelling(row), q } : { t: "retract", id, q })) === true;
+        })),
+      }];
+      for (const [guest, kept] of Object.entries(st.guests)) {
+        const ids = new Set(holding.get(guest)?.ids ?? []);
+        const texts = Object.entries(kept).filter(([id]) => ids.has(remoteRowId(guest, id))).map(([, text]) => text);
+        let guestBatch: (() => Promise<boolean>)[] | undefined;
+        sources.push({
+          key: guest,
+          writer: guest,
+          mine: digest(holding.get(guest)?.at ?? []),
+          size: texts.length,
+          batch: () => (guestBatch ??= texts.slice().reverse().map((text) => () => post(text))),
+        });
+      }
+      await this.catchUp(st, sources, now);
     }
-    await this.catchUp(st, sources, now);
+    if (versionNow !== undefined) this.pushed.set(entry.path, { version: versionNow, peersAt: maxPeerAt, full: budget <= 0 });
   }
 
   /**
@@ -559,15 +621,16 @@ export class Shares {
         const at = source.key ? `${peer}\n${source.key}` : peer;
         const done = st.resend[at];
         const had = p.c[source.writer]?.[2] ?? digest([]);
-        if (had === source.mine || !source.batch.length) {
+        if (had === source.mine || !source.size) {
           delete st.resend[at];
           continue;
         }
         if (done && (done.at >= p.at || now - done.at < CATCH_UP_EVERY_MS || (done.had === had && now < done.at + (done.wait ?? 0)))) continue;
+        const batch = source.batch();
         const wait = done?.had === had ? Math.min(Math.max(2 * (done.wait ?? 0), HOUR), 24 * HOUR) : 0;
-        let i = done ? done.from % source.batch.length : 0;
-        for (let n = 0; n < Math.min(MAX_SENDS, source.batch.length); n++, i = (i + 1) % source.batch.length) {
-          if (!(await source.batch[i]())) break;
+        let i = done ? done.from % batch.length : 0;
+        for (let n = 0; n < Math.min(MAX_SENDS, batch.length); n++, i = (i + 1) % batch.length) {
+          if (!(await batch[i]())) break;
         }
         st.resend[at] = { at: now, from: i, had, wait };
       }
@@ -627,11 +690,22 @@ export class Shares {
 
   /** Forgets what a kind's sharing kept on this device (its note is gone). */
   drop(path: string): void {
+    this.pushed.delete(path);
     void this.state?.then((s) => {
       if (!s.kinds[path]) return;
       delete s.kinds[path];
       this.save();
     });
+  }
+
+  /** Releases cached state when the background stops. */
+  clear(): void {
+    this.keys.clear();
+    this.told.clear();
+    this.warned.clear();
+    this.pushed.clear();
+    this.state = undefined;
+    this.runner = false;
   }
 }
 

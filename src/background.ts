@@ -223,6 +223,8 @@ export class Background {
   private shares: Shares;
   /** Told when the apps it knows, or what one of them is, change. */
   private indexListeners = new Set<() => void>();
+  /** True while batch-reindexing (e.g. policyChanged) so index listeners and commands publish once. */
+  private batchIndexing = false;
   /** By watched panel key, what each alert with `then` already ran for; read once from `env.triggers`. */
   private fired: FiredStore;
 
@@ -298,6 +300,9 @@ export class Background {
     this.running = false;
     for (const entry of this.apps.values()) entry.stop();
     this.apps.clear();
+    this.shortcuts.clear();
+    this.recorder.clear();
+    this.shares.clear();
     this.watch.clear();
     this.askQueue.clear();
     this.indexListeners.clear();
@@ -359,7 +364,12 @@ export class Background {
   async tick(): Promise<void> {
     if (!this.running) return;
     this.expire();
-    await Promise.all([...this.apps.values()].map((entry) => this.work(entry).catch(() => {})));
+    this.askQueue.beginBatch();
+    try {
+      await Promise.all([...this.apps.values()].map((entry) => this.work(entry).catch(() => {})));
+    } finally {
+      this.askQueue.endBatch();
+    }
   }
 
   /**
@@ -449,7 +459,14 @@ export class Background {
 
   /** The data policy changed: every app is checked against it again, and stops or starts as it now says. */
   policyChanged(): void {
-    for (const path of [...this.apps.keys()]) this.index(path);
+    this.batchIndexing = true;
+    try {
+      for (const path of [...this.apps.keys()]) this.index(path);
+    } finally {
+      this.batchIndexing = false;
+    }
+    for (const cb of [...this.indexListeners]) cb();
+    if (this.running) this.shortcuts.publishCommands();
   }
 
   /**
@@ -608,6 +625,7 @@ export class Background {
     if (old) {
       old.stop();
       this.apps.delete(from);
+      this.shortcuts.invalidateCaptureIndex();
       this.watch.hide(from);
       this.askQueue.drop(from);
     }
@@ -626,13 +644,16 @@ export class Background {
   private disappeared(old: AppEntry): undefined {
     old.stop();
     this.apps.delete(old.path);
+    this.shortcuts.invalidateCaptureIndex();
     this.watch.hide(old.path);
     this.askQueue.drop(old.path);
     this.pauses.drop(old.path);
     const twin = this.renames.went(old.path, old.fingerprint, this.env.now().getTime(), old.dataPath);
     if (twin) this.carried(old.path, twin);
-    for (const cb of [...this.indexListeners]) cb();
-    if (this.running) this.shortcuts.publishCommands();
+    if (!this.batchIndexing) {
+      for (const cb of [...this.indexListeners]) cb();
+      if (this.running) this.shortcuts.publishCommands();
+    }
     return undefined;
   }
 
@@ -689,6 +710,7 @@ export class Background {
   private expire(): void {
     this.renames.expire(this.env.now().getTime(), (path) => {
       this.forget(path);
+      this.shares.drop(path);
       this.env.dropped?.(path);
     });
   }
@@ -719,6 +741,7 @@ export class Background {
     if (old && spec && old.definition === definition) return old;
     old?.stop();
     this.apps.delete(path);
+    this.shortcuts.invalidateCaptureIndex();
     const entry = spec && this.entry(path, spec, definition, fingerprint(fm!), brokenShortcuts(fm!, spec, read.errors));
     if (entry && !old) this.arrived(entry);
     // A panel that is still there keeps its alert's state, so editing the app doesn't tell it again.
@@ -726,9 +749,11 @@ export class Background {
     const rhythms = entry?.spec.expect.filter((r) => r.kind === "rhythm").map((r) => `${path}\nexpect:${r.id}`) ?? [];
     // A pause stays with an app that is still there: what it asks for decides it on the next tick.
     this.forget(path, new Set([...(entry?.watched.map((w) => w.key) ?? []), ...rhythms, ...(entry ? [pausedKey(path)] : [])]));
-    for (const cb of [...this.indexListeners]) cb();
+    if (!this.batchIndexing) {
+      for (const cb of [...this.indexListeners]) cb();
+    }
     if (!this.running) return entry;
-    this.shortcuts.publishCommands();
+    if (!this.batchIndexing) this.shortcuts.publishCommands();
     if (entry) {
       void this.watch.check(entry);
       void this.askQueue.check(entry);

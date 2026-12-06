@@ -1,7 +1,7 @@
 import { compareWindows, splitByWindow, type Windows } from "../compare.ts";
 import { AGGS, compileWhere, formatValue, matches, rowsOf, toNumber, valueOf } from "../data.ts";
 import { DAY, daysUntil, periodStart, shiftPeriod } from "../time.ts";
-import { display, formatErrors, formatFor, formatWith } from "../format.ts";
+import { display, formatErrors, formatFor, formatWith, localeDate } from "../format.ts";
 import type { Panel } from "../spec.ts";
 import { noRows, panelValue } from "../panel-value.ts";
 import { dayName, emptyText, heading, whyEmpty, windowName, windowWord } from "./common.ts";
@@ -233,7 +233,10 @@ function drawNumber(el: HTMLElement, p: Panel, ctx: PanelCtx, slot: AnswerSlot, 
 function alertOn(p: Panel, value: unknown, data: unknown, now: Date): string | undefined {
   if (p.alert === undefined) return undefined;
   if (typeof p.alert === "string") return matches(value, p.alert, now) ? "the alert is on" : undefined;
-  const n = rowsOf(data).filter(compileWhere(p.alert, now)).length;
+  const rows = rowsOf(data);
+  const pred = compileWhere(p.alert, now);
+  let n = 0;
+  for (let i = 0; i < rows.length; i++) if (pred(rows[i])) n++;
   return n ? `the alert is on for ${n} ${n === 1 ? "row" : "rows"}` : undefined;
 }
 
@@ -470,6 +473,6 @@ export const countdown: ViewDef = {
     big.createSpan({ cls: "gz-unit", text: Math.abs(days) === 1 ? "day" : "days" });
     const when = new Date(Date.parse(p.to!.length === 10 ? `${p.to}T00:00` : p.to!));
     const suffix = days < 0 ? "ago" : days === 0 ? "today" : "left";
-    el.createDiv({ cls: "gz-label", text: `${p.label ? `${p.label} · ` : ""}${when.toLocaleDateString()} · ${suffix}` });
+    el.createDiv({ cls: "gz-label", text: `${p.label ? `${p.label} · ` : ""}${localeDate(when, "date")} · ${suffix}` });
   }, (slot, _data, count) => drawCountdown(el, p, ctx, slot, count)),
 };

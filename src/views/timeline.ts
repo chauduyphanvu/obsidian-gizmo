@@ -1,4 +1,4 @@
-import { extent, getPath, rowsOf, type Row } from "../data.ts";
+import { compilePath, rowsOf, type Row } from "../data.ts";
 import { periodStart, shiftPeriod, stampParts, toTime } from "../time.ts";
 import { formatErrors } from "../format.ts";
 import type { Panel } from "../spec.ts";
@@ -17,10 +17,13 @@ interface Item { start: number; end?: number }
 /** The rows with a start, in order of it, and how many had none. An end before its start isn't one. */
 function itemsOf(p: Panel, rows: Row[]): { rows: Row[]; items: Map<Row, Item>; skipped: number } {
   const items = new Map<Row, Item>();
-  for (const row of rows) {
-    const start = toTime(getPath(row, p.start));
+  const getStart = compilePath(p.start);
+  const getEnd = p.end ? compilePath(p.end) : undefined;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const start = toTime(getStart(row));
     if (start === undefined) continue;
-    const end = p.end ? toTime(getPath(row, p.end)) : undefined;
+    const end = getEnd ? toTime(getEnd(row)) : undefined;
     items.set(row, { start, end: end !== undefined && end > start ? end : undefined });
   }
   const sorted = [...items.keys()].sort((a, b) => items.get(a)!.start - items.get(b)!.start);
@@ -39,7 +42,11 @@ function when(t: number): string {
   return s.time === "00:00" ? s.date : `${s.date} ${s.time}`;
 }
 
-function drawTimeline(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, width: number): void {
+interface TimelineDrawn {
+  resize(width: number): void;
+}
+
+function drawTimeline(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, width: number): TimelineDrawn | undefined {
   const { rows, items, skipped } = itemsOf(p, rowsOf(data));
   const skippedNote = () => {
     if (skipped) el.createDiv({ cls: "gz-label", text: `${skipped} without a date` });
@@ -48,34 +55,52 @@ function drawTimeline(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, w
     // Rows without a start are there, so the panel isn't empty: it has nothing it can draw.
     whyEmpty(el, p, ctx, el.createDiv({ cls: "gz-empty", text: skipped ? "Nothing here yet." : emptyText(p, ctx.now, "Nothing here yet.") }));
     skippedNote();
-    return;
+    return undefined;
   }
-  const [lo, hi] = extent(rows.flatMap((r) => { const { start, end } = items.get(r)!; return end === undefined ? [start] : [start, end]; }));
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const { start, end } = items.get(rows[i])!;
+    if (start < lo) lo = start;
+    if (start > hi) hi = start;
+    if (end !== undefined) {
+      if (end < lo) lo = end;
+      if (end > hi) hi = end;
+    }
+  }
   const margin = hi === lo ? DAY : (hi - lo) * 0.04;
   const [from, to] = [lo - margin, hi + margin];
-  const left = (t: number) => `left: ${(((t - from) / (to - from)) * 100).toFixed(3)}%`;
-  const track = Math.max(1, width - LABEL);
-  const ticks = timeTicks(from, to, Math.max(2, Math.floor(track / 80)));
+  const span = to - from;
+  const left = (t: number) => `left: ${(((t - from) / span) * 100).toFixed(3)}%`;
   const today = periodStart(ctx.now.getTime(), "day");
   const tomorrow = shiftPeriod(today, "day", 1);
   const showToday = today >= from && today <= to;
-  const px = (t: number) => ((t - from) / (to - from)) * track;
 
   const root = el.createDiv({ cls: "gz-timeline" });
   const axis = root.createDiv({ cls: "gz-tl-axis" });
-  for (const t of ticks) {
-    const label = shortYear(t.label);
-    // A label under "Today" is left out; its gridline stays.
-    if (showToday && px(t.at) < px(today) + 23 && px(t.at) + labelWidth(label) + 4 > px(today) - 23) continue;
-    axis.createSpan({ cls: "gz-tl-tick", text: label, attr: { style: left(t.at) } });
-  }
-  if (showToday) axis.createSpan({ cls: "gz-tl-now", text: "Today", attr: { style: left(today) } });
   const body = root.createDiv({ cls: "gz-tl-body" });
   const lines = body.createDiv({ cls: "gz-tl-grid", attr: { "aria-hidden": "true" } });
-  for (const t of ticks) lines.createDiv({ cls: "gz-tl-line", attr: { style: left(t.at) } });
+  const drawAxisAndGrid = (w: number) => {
+    axis.empty();
+    lines.empty();
+    const track = Math.max(1, w - LABEL);
+    const ticks = timeTicks(from, to, Math.max(2, Math.floor(track / 80)));
+    const px = (t: number) => ((t - from) / span) * track;
+    const todayPx = px(today);
+    for (const t of ticks) {
+      const label = shortYear(t.label);
+      // A label under "Today" is left out; its gridline stays.
+      if (!showToday || !(px(t.at) < todayPx + 23 && px(t.at) + labelWidth(label) + 4 > todayPx - 23)) {
+        axis.createSpan({ cls: "gz-tl-tick", text: label, attr: { style: left(t.at) } });
+      }
+      lines.createDiv({ cls: "gz-tl-line", attr: { style: left(t.at) } });
+    }
+    if (showToday) axis.createSpan({ cls: "gz-tl-now", text: "Today", attr: { style: left(today) } });
+  };
+  drawAxisAndGrid(width);
   const list = body.createDiv({ cls: "gz-tl-rows" });
   roving(list, UP_DOWN);
 
+  const canPick = picks(p, ctx, true);
   shownRows(el, rows, (row) => {
     const { start, end } = items.get(row)!;
     const text = itemText(p, row, ctx.now);
@@ -89,9 +114,9 @@ function drawTimeline(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, w
     const mark = line.createDiv({ cls: "gz-tl-track" }).createDiv({
       // A bar that ended before today is finished; an item that starts after today is drawn as an outline.
       cls: [kind, ...(end !== undefined && end < today ? ["gz-tl-done"] : []), ...(start >= tomorrow ? ["gz-tl-future"] : [])],
-      attr: { style: end === undefined ? left(start) : `${left(start)}; width: ${(((end - start) / (to - from)) * 100).toFixed(3)}%`, title: detail },
+      attr: { style: end === undefined ? left(start) : `${left(start)}; width: ${(((end - start) / span) * 100).toFixed(3)}%`, title: detail },
     });
-    if (picks(p, ctx, true)) {
+    if (canPick) {
       selectable(mark, p, ctx, row, detail, true);
     } else {
       mark.setAttribute("role", "img");
@@ -104,6 +129,7 @@ function drawTimeline(el: HTMLElement, p: Panel, ctx: PanelCtx, data: unknown, w
     body.createDiv({ cls: "gz-tl-grid", attr: { "aria-hidden": "true" } }).createDiv({ cls: "gz-tl-today", attr: { style: left(today) } });
   }
   skippedNote();
+  return { resize: drawAxisAndGrid };
 }
 
 export const timeline: ViewDef = {
@@ -125,14 +151,19 @@ export const timeline: ViewDef = {
   mount(el, p, ctx, key): PanelHandle {
     let last: unknown;
     let width: number | undefined;
+    let drawn: TimelineDrawn | undefined;
     const draw = () => {
       el.empty();
       heading(el, p, p.label);
-      drawTimeline(el, p, ctx, last, width ?? ctx.width(key));
+      drawn = drawTimeline(el, p, ctx, last, width ?? ctx.width(key));
     };
     return {
       update(data) { last = data; draw(); },
-      resize(w) { width = w; draw(); },
+      resize(w) {
+        width = w;
+        if (drawn) drawn.resize(w);
+        else draw();
+      },
     };
   },
 };

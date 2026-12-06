@@ -42,6 +42,8 @@ export class AppView extends FileView {
   private rail = new TimeRail((at) => this.showAt(at));
   /** How many reads of the app's activity the rail has asked for, so an overtaken one is dropped. */
   private railReads = 0;
+  private railTimer: number | undefined;
+  private redrawTimer: number | undefined;
   private unwatch: (() => void) | undefined;
 
   constructor(leaf: WorkspaceLeaf, plugin: GizmoPlugin) {
@@ -61,8 +63,12 @@ export class AppView extends FileView {
       if (f === this.file) this.session.seen(this.app.metadataCache.getFileCache(f)?.frontmatter, Date.now());
     }));
     this.unwatch = this.plugin.activity.onChange(() => {
-      void this.refreshRail();
-      if (this.controller?.page === "history") this.showHistory();
+      if (this.railTimer !== undefined) window.clearTimeout(this.railTimer);
+      this.railTimer = window.setTimeout(() => {
+        this.railTimer = undefined;
+        void this.refreshRail();
+        if (this.controller?.page === "history") this.showHistory();
+      }, 50);
     });
     // The view's own scope hears keys only while it is the active tab. Returning false stops a key there.
     this.scope = new Scope(this.app.scope);
@@ -111,9 +117,11 @@ export class AppView extends FileView {
     const listed = await this.plugin.activity.list(path, this.plugin.sharedData(path));
     // An entry of ledger events is undone as the ledger says, whichever device undid it.
     const ledger = this.plugin.dataLayer.ledger;
+    const paths = [...new Set(listed.flatMap((e) => eventsOf(e)?.map((x) => x.path) ?? []))];
     const undone = new Map<string, Set<string>>();
-    for (const p of new Set(listed.flatMap((e) => eventsOf(e)?.map((x) => x.path) ?? []))) {
-      undone.set(p, (await ledger?.state(p).catch(() => undefined))?.undone ?? new Set());
+    if (ledger && paths.length) {
+      const states = await Promise.all(paths.map((p) => ledger.state(p).catch(() => undefined)));
+      for (let i = 0; i < paths.length; i++) undone.set(paths[i], states[i]?.undone ?? new Set());
     }
     if (read !== this.railReads) return;
     this.rail.update(listed.map((e) => ({ ...e, undone: undoneIn(e, (p) => undone.get(p) ?? new Set()) })));
@@ -160,7 +168,11 @@ export class AppView extends FileView {
     const shell = this.contentEl.firstElementChild as HTMLElement;
     shell.style.minHeight = `${height}px`;
     this.contentEl.scrollTop = top;
-    window.setTimeout(() => shell.style.removeProperty("min-height"), 1500);
+    if (this.redrawTimer !== undefined) window.clearTimeout(this.redrawTimer);
+    this.redrawTimer = window.setTimeout(() => {
+      this.redrawTimer = undefined;
+      shell.style.removeProperty("min-height");
+    }, 1500);
   }
 
   /**
@@ -239,6 +251,7 @@ export class AppView extends FileView {
 
   async onClose(): Promise<void> {
     this.unwatch?.();
+    if (this.railTimer !== undefined) { window.clearTimeout(this.railTimer); this.railTimer = undefined; }
     this.rail.dispose();
     this.stop();
     this.dropAhead();
@@ -270,6 +283,7 @@ export class AppView extends FileView {
   }
 
   private stop(): void {
+    if (this.redrawTimer !== undefined) { window.clearTimeout(this.redrawTimer); this.redrawTimer = undefined; }
     this.controller?.dispose();
     this.controller = undefined;
     this.contentEl.empty();

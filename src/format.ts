@@ -1,6 +1,6 @@
 import { plural, textOf } from "./text.ts";
 import { fillWith, formatValue, getPath, localeNumber, namesInTemplate, toNumber, type Row } from "./data.ts";
-import { periodStart, toTime, wallTime } from "./time.ts";
+import { periodStart, toTime, tzKey, wallTime } from "./time.ts";
 import type { Panel } from "./spec.ts";
 import { isFigure } from "./panel.ts";
 
@@ -15,17 +15,27 @@ interface NumberPattern {
   percent: boolean;
 }
 
+const NUM_PAT_RE = /0(,0)?(\.0+)?%?/;
+const patternCache = new Map<string, NumberPattern | undefined>();
+
 /**
  * `$0,0.00`, `0.0 °F`, `0%`: the first run of `0`, `0,0`, `0.0…` (and `%`) is the pattern, the text
  * around it a prefix and suffix. A second `0` outside the run means it isn't one pattern.
  */
 function numberPattern(format: string): NumberPattern | undefined {
-  const m = format.match(/0(,0)?(\.0+)?%?/);
-  if (!m) return undefined;
-  const prefix = format.slice(0, m.index);
-  const suffix = format.slice(m.index! + m[0].length);
-  if (prefix.includes("0") || suffix.includes("0")) return undefined;
-  return { prefix, suffix, group: !!m[1], decimals: m[2] ? m[2].length - 1 : 0, percent: m[0].endsWith("%") };
+  if (patternCache.has(format)) return patternCache.get(format);
+  let out: NumberPattern | undefined;
+  const m = NUM_PAT_RE.exec(format);
+  if (m) {
+    const prefix = format.slice(0, m.index);
+    const suffix = format.slice(m.index + m[0].length);
+    if (!prefix.includes("0") && !suffix.includes("0")) {
+      out = { prefix, suffix, group: !!m[1], decimals: m[2] ? m[2].length - 1 : 0, percent: m[0].endsWith("%") };
+    }
+  }
+  if (patternCache.size >= 256) patternCache.clear();
+  patternCache.set(format, out);
+  return out;
 }
 
 /** `unit:kg`: the format of a field with a unit that isn't money, the number as it is and then the unit. */
@@ -51,22 +61,52 @@ function numeric(v: unknown): number | undefined {
   return typeof v === "string" ? toNumber(v) : undefined;
 }
 
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** Cached `Intl.DateTimeFormat` formatter matching `toLocaleDateString` / `toLocaleTimeString`, TZ-safe. */
+export function localeDate(t: number | Date, key: string, opts?: Intl.DateTimeFormatOptions, locale?: string): string {
+  const full = `${tzKey()}\0${locale ?? ""}\0${key}`;
+  let fmt = dateFormats.get(full);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, opts);
+    if (dateFormats.size >= 64) dateFormats.clear();
+    dateFormats.set(full, fmt);
+  }
+  return fmt.format(t);
+}
+
+const TIME_HM: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+
 function withPattern(n: number, p: NumberPattern): string {
   const scaled = p.percent ? n * 100 : n;
   const body = localeNumber(Math.abs(scaled), p.decimals, p.group);
   // A value that rounds to zero has no sign.
-  const sign = scaled < 0 && Number(Math.abs(scaled).toFixed(p.decimals)) !== 0 ? "-" : "";
+  const sign = scaled < 0 && (scaled <= -1 || Number((-scaled).toFixed(p.decimals)) !== 0) ? "-" : "";
   return `${sign}${p.prefix}${body}${p.percent ? "%" : ""}${p.suffix}`;
 }
 
-const calendarDays = (t: number, now: Date) => Math.round((periodStart(t, "day") - periodStart(now.getTime(), "day")) / DAY);
+let lastNowMs = NaN;
+let lastNowTz = "";
+let lastNowDay = 0;
+
+function nowDayStart(now: Date): number {
+  const ms = now.getTime();
+  const tz = tzKey();
+  if (ms !== lastNowMs || tz !== lastNowTz) {
+    lastNowMs = ms;
+    lastNowTz = tz;
+    lastNowDay = periodStart(ms, "day");
+  }
+  return lastNowDay;
+}
+
+const calendarDays = (t: number, now: Date) => Math.round((periodStart(t, "day") - nowDayStart(now)) / DAY);
 
 /** A date, time or both in the reader's locale. */
 function clock(t: number, word: "date" | "time" | "datetime"): string {
-  const d = new Date(t);
-  const date = () => d.toLocaleDateString();
-  const time = () => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  return word === "date" ? date() : word === "time" ? time() : `${date()}, ${time()}`;
+  if (word === "date") return localeDate(t, "date");
+  if (word === "time") return localeDate(t, "time-hm", TIME_HM);
+  return `${localeDate(t, "date")}, ${localeDate(t, "time-hm", TIME_HM)}`;
 }
 
 /** Calendar days for a date; a moment less than a day away reads in minutes or hours. */
@@ -99,15 +139,18 @@ function duration(seconds: number): string {
   return seconds < 0 && total > 0 ? `-${text}` : text;
 }
 
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
+
 /** `512 B`, `1.2 MB`: steps of 1024, one decimal below 10. */
 function bytes(n: number): string {
-  let [size, i] = [Math.abs(n), 0];
-  const text = () => (i > 0 && size < 10 ? size.toFixed(1) : String(Math.round(size)));
-  while (i < 4 && (size >= 1024 || Number(text()) >= 1024)) {
+  let size = Math.abs(n), i = 0;
+  let text = String(Math.round(size));
+  while (i < 4 && (size >= 1024 || Number(text) >= 1024)) {
     size /= 1024;
     i++;
+    text = size < 10 ? size.toFixed(1) : String(Math.round(size));
   }
-  return `${n < 0 ? "-" : ""}${text()} ${["B", "KB", "MB", "GB", "TB"][i]}`;
+  return `${n < 0 ? "-" : ""}${text} ${BYTE_UNITS[i]}`;
 }
 
 function apply(value: unknown, format: string, now: Date): string | undefined {

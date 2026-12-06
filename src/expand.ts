@@ -764,22 +764,24 @@ export class Expander {
         at(saving.error);
         return undefined;
       }
+      const savedFields = fieldsOf(template.save, scope.blocks);
+      const parsedSaved = savedFields ? readFields(savedFields) : undefined;
       if ("link" in saving) {
         const found = this.kindAt(saving.link, scope, at);
         if (!found) return undefined;
         template.target = { kind: "list", name: found.ref.name, at: found.ref.path };
         template.targetFields = found.fields.types;
-        if (!template.schema && !schemaOf(template.save, scope.blocks)) {
+        if (!template.schema && !parsedSaved) {
           template.schema = found.fields.types;
           if (Object.keys(found.fields.info).length) template.fieldInfo = found.fields.info;
         }
       } else template.target = saving.target;
-      const schema = schemaOf(template.save, scope.blocks);
-      if (schema && "target" in saving) template.targetFields = schema;
-      if (schema && !template.schema) {
-        template.schema = schema;
-        const info = fieldInfoOf(template.save, scope.blocks);
-        if (info) template.fieldInfo = info;
+      if (parsedSaved) {
+        if ("target" in saving) template.targetFields = parsedSaved.types;
+        if (!template.schema) {
+          template.schema = parsedSaved.types;
+          if (Object.keys(parsedSaved.info).length) template.fieldInfo = parsedSaved.info;
+        }
       }
     }
     const selected = selectOf(template);
@@ -821,7 +823,9 @@ export class Expander {
           this.carriedInto(name, key, scope);
         },
       } : undefined;
-      const refused = [...refusedPlaces(keys, params, scope.kind, kit), ...refusedPlaces(keys, own, "input")];
+      const refused = own.size > 0
+        ? [...refusedPlaces(keys, params, scope.kind, kit), ...refusedPlaces(keys, own, "input")]
+        : refusedPlaces(keys, params, scope.kind, kit);
       refused.forEach(at);
       return refused.length === 0 && !carried;
     };

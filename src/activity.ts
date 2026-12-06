@@ -101,9 +101,12 @@ export class ActivityLog {
   private store: LogStore;
   private loaded: Promise<void> | undefined;
   private saving: Promise<void> = Promise.resolve();
+  private saveInFlight = false;
+  private queuedSave: Promise<void> | undefined;
   private counter = 0;
   private now: () => number;
   private listeners = new Set<() => void>();
+  private parsedOthers = new Map<string, { text: string; entries: Entry[] }>();
 
   private others: OtherLogs;
 
@@ -131,15 +134,29 @@ export class ActivityLog {
 
   /** Other devices' entries, each with its device's name; one this device also has (a log copied over) is its own. */
   private async theirs(): Promise<Entry[]> {
-    const mine = new Set(this.entries.map((e) => e.id));
-    const out: Entry[] = [];
-    for (const { device, text } of await this.others().catch(() => [])) {
-      try {
-        for (const e of entriesIn(text)) if (!mine.has(e.id)) out.push({ ...e, device });
-      } catch {
-        // A log another device is halfway through writing is read next time.
-      }
+    const raw = await this.others().catch(() => []);
+    if (!raw.length) {
+      this.parsedOthers.clear();
+      return [];
     }
+    const mine = new Set(this.entries.map((e) => e.id));
+    const seenDevices = new Set<string>();
+    const out: Entry[] = [];
+    for (const { device, text } of raw) {
+      seenDevices.add(device);
+      let cached = this.parsedOthers.get(device);
+      if (!cached || cached.text !== text) {
+        try {
+          cached = { text, entries: entriesIn(text).map((e) => ({ ...e, device })) };
+          this.parsedOthers.set(device, cached);
+        } catch {
+          // A log another device is halfway through writing is read next time.
+          continue;
+        }
+      }
+      for (const e of cached.entries) if (!mine.has(e.id)) out.push(e);
+    }
+    for (const key of this.parsedOthers.keys()) if (!seenDevices.has(key)) this.parsedOthers.delete(key);
     return out;
   }
 
@@ -179,7 +196,12 @@ export class ActivityLog {
   async list(app?: string, shared: readonly string[] = []): Promise<Entry[]> {
     await this.load();
     const all = [...this.entries, ...(await this.theirs())].sort((a, b) => a.at - b.at);
-    const touches = (e: Entry) => shared.length > 0 && e.changes.some((c) => shared.includes(c.path));
+    const sharedSet = shared.length > 1 ? new Set(shared) : undefined;
+    const onlyShared = shared.length === 1 ? shared[0] : undefined;
+    const touches = (e: Entry) => (
+      sharedSet ? e.changes.some((c) => sharedSet.has(c.path))
+      : onlyShared !== undefined && e.changes.some((c) => c.path === onlyShared)
+    );
     return all.filter((e) => app === undefined || e.app === app || touches(e)).reverse();
   }
 
@@ -216,9 +238,26 @@ export class ActivityLog {
 
   private save(): Promise<void> {
     for (const cb of [...this.listeners]) cb();
+    if (this.saveInFlight) {
+      if (this.queuedSave) return this.queuedSave;
+      this.queuedSave = this.saving.then(() => {
+        this.queuedSave = undefined;
+        return this.writeNow();
+      });
+      this.saving = this.queuedSave;
+      return this.queuedSave;
+    }
+    const p = this.writeNow();
+    this.saving = p;
+    return p;
+  }
+
+  private writeNow(): Promise<void> {
+    this.saveInFlight = true;
     const text = JSON.stringify(this.entries);
-    this.saving = this.saving.then(() => this.store.write(text)).catch(() => {});
-    return this.saving;
+    return this.store.write(text).catch(() => {}).finally(() => {
+      this.saveInFlight = false;
+    });
   }
 }
 
@@ -305,7 +344,8 @@ const CHANGES: { [K in Change["kind"]]: ChangeKind<Extract<Change, { kind: K }>>
     undo: {
       inFrontmatter(c, fm, note) {
         const list = listIn(fm, c.list);
-        const i = list ? list.findLastIndex((r) => same(r, c.row)) : -1;
+        const target = list ? stableJson(c.row) : "";
+        const i = list ? list.findLastIndex((r) => stableJson(r) === target) : -1;
         if (!list || i < 0) return `the row it saved in ${note} has changed or is gone`;
         fm[c.list] = list.filter((_, j) => j !== i);
         return undefined;
@@ -318,7 +358,8 @@ const CHANGES: { [K in Change["kind"]]: ChangeKind<Extract<Change, { kind: K }>>
     undo: {
       inFrontmatter(c, fm, note) {
         const list = listIn(fm, c.list);
-        const i = list ? list.findLastIndex((r) => same(r, c.row)) : -1;
+        const target = list ? stableJson(c.row) : "";
+        const i = list ? list.findLastIndex((r) => stableJson(r) === target) : -1;
         if (!list || i < 0) return `the row it changed in ${note} has changed again or is gone`;
         const row = { ...(list[i] as Row) };
         if (c.from === undefined) delete row[c.field];

@@ -13,6 +13,9 @@ const SPARK_W = 80, SPARK_H = 20, SPARK_PAD = 2;
 
 /** The URL if the text is an https one; nothing else (no http, no javascript:, no data:) is ever linked or loaded. */
 function httpsUrl(text: string): URL | undefined {
+  if (text.length < 9) return undefined;
+  const c0 = text.charCodeAt(0);
+  if ((c0 !== 104 && c0 !== 72) || !text.slice(0, 8).toLowerCase().startsWith("https://")) return undefined;
   try {
     const url = new URL(text);
     return url.protocol === "https:" && url.host ? url : undefined;

@@ -1,11 +1,17 @@
-import { getPath, rowsOf, toNumber, type Row } from "../data.ts";
+import { compilePath, rowsOf, toNumber, type Row } from "../data.ts";
 import { stampParts } from "../time.ts";
-import { display, formatErrors } from "../format.ts";
+import { display, formatErrors, localeDate } from "../format.ts";
 import type { Panel } from "../spec.ts";
 import { svg } from "./chart.ts";
 import { groupedTotals, heading, picks, roving, selectable, seriesNames } from "./common.ts";
 import { DATA_KEYS } from "../keys.ts";
 import type { PanelCtx, PanelHandle, ViewDef } from "./registry.ts";
+
+const CAL_WD_SHORT: Intl.DateTimeFormatOptions = { weekday: "short" };
+const CAL_MON_SHORT: Intl.DateTimeFormatOptions = { month: "short" };
+const CAL_DAY_NAME: Intl.DateTimeFormatOptions = { weekday: "short", month: "short", day: "numeric" };
+const CAL_MON_YEAR: Intl.DateTimeFormatOptions = { month: "long", year: "numeric" };
+const NS = "http://www.w3.org/2000/svg";
 
 /** Shades a day can have besides none; the classes are gz-step-1 to gz-step-5. */
 const SHADES = 5;
@@ -29,7 +35,18 @@ export function shadeSteps(values: number[]): Map<number, number> {
   return steps;
 }
 
-const dayKey = (y: number, m: number, d: number) => stampParts(new Date(y, m, d)).date;
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function formatDateYmd(y: number, m0: number, d: number): string {
+  return `${y}-${pad2(m0 + 1)}-${pad2(d)}`;
+}
+
+const dayKey = (y: number, m: number, d: number) => {
+  const dt = new Date(y, m, d);
+  return formatDateYmd(dt.getFullYear(), dt.getMonth(), dt.getDate());
+};
 
 /** The date `n` days from a YYYY-MM-DD one. */
 function shiftDay(date: string, n: number): string {
@@ -37,36 +54,66 @@ function shiftDay(date: string, n: number): string {
   return dayKey(y, m - 1, d + n);
 }
 
+interface DayEntry {
+  row: Row;
+  value: number | undefined;
+  shown: string;
+  step: number;
+  label: string;
+}
+
 /** What the panel's days show: each day's row, its value (count, or the one y), and its shade. */
 interface Days {
-  row(date: string): Row;
-  value(date: string): number | undefined;
-  /** The day's value as text, in the panel's `values` and `format`. */
-  show(date: string): string;
-  step(date: string): number;
-  label(date: string): string;
+  entry(date: string): DayEntry;
   /** What the day came to, for the line under the heatmap: "2 entries", "$40 spent", or "no data". */
   tally(date: string): string;
 }
 
 function daysOf(p: Panel, data: unknown, now: Date): Days {
   const y = seriesNames(p)[0];
-  const byDay = new Map<string, Row>();
-  for (const r of rowsOf(data)) byDay.set(String(getPath(r, p.group)), r);
-  const row = (date: string): Row => byDay.get(date) ?? { [p.group!]: date, count: 0, ...(y ? { [y]: p.agg === "sum" ? 0 : null } : {}) };
-  const value = (date: string) => toNumber(getPath(row(date), y ?? "count"));
-  const steps = shadeSteps([...byDay.keys()].map(value).filter((v): v is number => v !== undefined));
-  const show = (date: string) => display(p, y ?? "count", value(date), now);
+  const field = y ?? "count";
+  const getGroup = compilePath(p.group);
+  const getVal = compilePath(field);
+  const byDay = new Map<string, { row: Row; value: number | undefined }>();
+  const nums: number[] = [];
+  for (const r of rowsOf(data)) {
+    const key = String(getGroup(r));
+    const v = toNumber(getVal(r));
+    byDay.set(key, { row: r, value: v });
+  }
+  for (const e of byDay.values()) if (e.value !== undefined) nums.push(e.value);
+  const steps = shadeSteps(nums);
+  const emptyVal: number | undefined = !y || p.agg === "sum" ? 0 : undefined;
+  const emptyShown = emptyVal === undefined ? "" : display(p, field, emptyVal, now);
+  const resolved = new Map<string, DayEntry>();
+  for (const [date, item] of byDay) {
+    const shown = item.value === undefined ? "" : display(p, field, item.value, now);
+    resolved.set(date, {
+      row: item.row,
+      value: item.value,
+      shown,
+      step: steps.get(item.value ?? 0) ?? 0,
+      label: `${date}: ${item.value === undefined ? "no data" : shown}`,
+    });
+  }
+  const entry = (date: string): DayEntry => {
+    const hit = resolved.get(date);
+    if (hit) return hit;
+    return {
+      row: { [p.group!]: date, count: 0, ...(y ? { [y]: p.agg === "sum" ? 0 : null } : {}) },
+      value: emptyVal,
+      shown: emptyShown,
+      step: 0,
+      label: `${date}: ${emptyVal === undefined ? "no data" : emptyShown}`,
+    };
+  };
   return {
-    row,
-    value,
-    show,
-    step: (date) => steps.get(value(date) ?? 0) ?? 0,
-    label: (date) => `${date}: ${value(date) === undefined ? "no data" : show(date)}`,
+    entry,
     tally(date) {
-      if (value(date) === undefined) return "no data";
-      const noun = p.label ?? (y ? undefined : value(date) === 1 ? "entry" : "entries");
-      return noun ? `${show(date)} ${noun}` : show(date);
+      const e = entry(date);
+      if (e.value === undefined) return "no data";
+      const noun = p.label ?? (y ? undefined : e.value === 1 ? "entry" : "entries");
+      return noun ? `${e.shown} ${noun}` : e.shown;
     },
   };
 }
@@ -92,57 +139,73 @@ function arrowKeys(root: Element, across: number, down: number): void {
 /** A date as "Fri Nov 20". */
 function dayName(date: string): string {
   const [y, m, d] = date.split("-").map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }).replace(",", "");
+  return localeDate(new Date(y, m - 1, d), "cal:dn", CAL_DAY_NAME).replace(",", "");
 }
 
 /** A day's own look and what it picks: its tooltip text, its shade, today's outline, and its row for `select` or the side sheet. */
-function markDay(el: Element, p: Panel, ctx: PanelCtx, days: Days, date: string, today: string): void {
-  const label = days.label(date);
+function markDay(el: Element, p: Panel, ctx: PanelCtx, info: DayEntry, date: string, today: string, canPick: boolean): void {
   el.setAttribute("data-date", date);
-  const step = days.step(date);
-  if (step) el.classList.add(`gz-step-${step}`);
+  if (info.step) el.classList.add(`gz-step-${info.step}`);
   if (date === today) el.classList.add("gz-today");
-  if (picks(p, ctx)) {
-    selectable(el, p, ctx, days.row(date), label);
+  if (canPick) {
+    selectable(el, p, ctx, info.row, info.label);
   } else {
     el.setAttribute("role", "img");
-    el.setAttribute("aria-label", label);
+    el.setAttribute("aria-label", info.label);
   }
 }
 
 function drawMonth(el: HTMLElement, p: Panel, ctx: PanelCtx, days: Days, year: number, month: number): void {
   const grid = el.createDiv({ cls: "gz-cal-grid" });
   arrowKeys(grid, 1, 7);
+  const canPick = picks(p, ctx);
   // 5 January 2026 is a Monday.
-  for (let i = 0; i < 7; i++) grid.createDiv({ cls: "gz-cal-dow", text: new Date(2026, 0, 5 + i).toLocaleDateString(undefined, { weekday: "short" }) });
+  for (let i = 0; i < 7; i++) grid.createDiv({ cls: "gz-cal-dow", text: localeDate(new Date(2026, 0, 5 + i), "cal:wds", CAL_WD_SHORT) });
   const lead = (new Date(year, month, 1).getDay() + 6) % 7;
   for (let i = 0; i < lead; i++) grid.createDiv({ cls: "gz-cal-blank" });
   const today = stampParts(ctx.now).date;
   for (let d = 1, last = new Date(year, month + 1, 0).getDate(); d <= last; d++) {
-    const date = dayKey(year, month, d);
-    const cell = grid.createDiv({ cls: "gz-cal-day", attr: { title: days.label(date) } });
+    const date = formatDateYmd(year, month, d);
+    const info = days.entry(date);
+    const cell = grid.createDiv({ cls: "gz-cal-day", attr: { title: info.label } });
     cell.createSpan({ cls: "gz-cal-num", text: String(d) });
-    const v = days.value(date);
-    if (v) cell.createSpan({ cls: "gz-cal-val", text: days.show(date) });
-    markDay(cell, p, ctx, days, date, today);
+    if (info.value) cell.createSpan({ cls: "gz-cal-val", text: info.shown });
+    markDay(cell, p, ctx, info, date, today, canPick);
   }
 }
 
-function drawYear(el: HTMLElement, p: Panel, ctx: PanelCtx, days: Days, year: number, width: number): void {
+interface YearGeometry {
+  resize(width: number): void;
+}
+
+function drawYear(el: HTMLElement, p: Panel, ctx: PanelCtx, days: Days, year: number, width: number): YearGeometry {
   // Weeks run Monday to Sunday down each column; the first column holds 1 January.
-  const offset = (new Date(year, 0, 1).getDay() + 6) % 7;
-  const cells: { date: string; col: number; row: number; month?: string }[] = [];
-  for (let n = 0, d = new Date(year, 0, 1); d.getFullYear() === year; d = new Date(year, 0, 1 + ++n)) {
-    cells.push({
-      date: dayKey(year, d.getMonth(), d.getDate()),
-      col: Math.floor((n + offset) / 7),
-      row: (n + offset) % 7,
-      month: d.getDate() === 1 ? d.toLocaleDateString(undefined, { month: "short" }) : undefined,
-    });
+  const first = new Date(year, 0, 1);
+  const offset = (first.getDay() + 6) % 7;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const totalDays = leap ? 366 : 365;
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const cells = new Array<{ date: string; col: number; row: number; month?: string }>(totalDays);
+  let n = 0;
+  for (let m = 0; m < 12; m++) {
+    const dim = monthDays[m];
+    const monLabel = localeDate(new Date(year, m, 1), "cal:ms", CAL_MON_SHORT);
+    for (let d = 1; d <= dim; d++) {
+      const idx = n + offset;
+      cells[n] = {
+        date: formatDateYmd(year, m, d),
+        col: (idx / 7) | 0,
+        row: idx % 7,
+        month: d === 1 ? monLabel : undefined,
+      };
+      n++;
+    }
   }
   const weeks = cells[cells.length - 1].col + 1;
-  const size = Math.max(MIN_CELL, Math.floor((width - (weeks - 1) * GAP) / weeks));
+  const sizeOf = (w: number) => Math.max(MIN_CELL, Math.floor((w - (weeks - 1) * GAP) / weeks));
+  let size = sizeOf(width);
   const at = (i: number) => i * (size + GAP);
+  const doc = el.ownerDocument;
   const scroller = el.createDiv({ cls: "gz-cal-scroll" });
   const root = svg("svg", {
     width: at(weeks) - GAP, height: TOP + at(7) - GAP, class: "gz-cal-year", role: "group", "aria-label": String(year),
@@ -151,30 +214,78 @@ function drawYear(el: HTMLElement, p: Panel, ctx: PanelCtx, days: Days, year: nu
   // around the heatmap: Chromium puts an SVG element that listens for the focus in the Tab order.
   arrowKeys(scroller, 7, 1);
   const today = stampParts(ctx.now).date;
-  for (const c of cells) {
-    if (c.month) svg("text", { x: at(c.col), y: TOP - 7, class: "gz-heat-month" }, root).textContent = c.month;
-    const rect = svg("rect", { x: at(c.col), y: TOP + at(c.row), width: size, height: size, rx: 2, class: "gz-cal-day" }, root);
-    svg("title", {}, rect).textContent = days.label(c.date);
-    markDay(rect, p, ctx, days, c.date, today);
-    if (c.date > today && !days.step(c.date)) rect.classList.add("gz-future");
+  const canPick = picks(p, ctx);
+  const monthEls: { el: SVGElement; col: number }[] = [];
+  const rectEls = new Array<{ el: SVGElement; col: number; row: number }>(cells.length);
+  let todayCol = -1;
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    if (c.date === today) todayCol = c.col;
+    if (c.month) {
+      const t = doc.createElementNS(NS, "text");
+      t.setAttribute("x", String(at(c.col)));
+      t.setAttribute("y", String(TOP - 7));
+      t.setAttribute("class", "gz-heat-month");
+      t.textContent = c.month;
+      root.appendChild(t);
+      monthEls.push({ el: t, col: c.col });
+    }
+    const info = days.entry(c.date);
+    const rect = doc.createElementNS(NS, "rect");
+    rect.setAttribute("x", String(at(c.col)));
+    rect.setAttribute("y", String(TOP + at(c.row)));
+    rect.setAttribute("width", String(size));
+    rect.setAttribute("height", String(size));
+    rect.setAttribute("rx", "2");
+    rect.setAttribute("class", "gz-cal-day");
+    const title = doc.createElementNS(NS, "title");
+    title.textContent = info.label;
+    rect.appendChild(title);
+    root.appendChild(rect);
+    markDay(rect, p, ctx, info, c.date, today, canPick);
+    if (c.date > today && !info.step) rect.classList.add("gz-future");
+    rectEls[i] = { el: rect, col: c.col, row: c.row };
   }
   const show = drawCaption(el, p, days, today);
   const dayOf = (e: Event) => (e.target as Element).closest?.("[data-date]")?.getAttribute("data-date");
   for (const [type, on] of [["mouseover", root], ["focusin", scroller]] as const) on.addEventListener(type, (e) => { const date = dayOf(e); if (date) show(date); });
   for (const [type, on] of [["mouseleave", root], ["focusout", scroller]] as const) on.addEventListener(type, () => show(today));
   // Too narrow for the whole year (a phone), it opens scrolled to show today rather than January.
-  const now = cells.find((c) => c.date === today);
-  if (now) scroller.scrollLeft = Math.max(0, at(now.col + 1) + 4 * (size + GAP) - width);
+  if (todayCol >= 0) scroller.scrollLeft = Math.max(0, at(todayCol + 1) + 4 * (size + GAP) - width);
+  return {
+    resize(nextWidth: number) {
+      const nextSize = sizeOf(nextWidth);
+      if (nextSize !== size) {
+        size = nextSize;
+        root.setAttribute("width", String(at(weeks) - GAP));
+        root.setAttribute("height", String(TOP + at(7) - GAP));
+        const sizeStr = String(size);
+        for (let i = 0; i < monthEls.length; i++) monthEls[i].el.setAttribute("x", String(at(monthEls[i].col)));
+        for (let i = 0; i < rectEls.length; i++) {
+          const r = rectEls[i];
+          r.el.setAttribute("x", String(at(r.col)));
+          r.el.setAttribute("y", String(TOP + at(r.row)));
+          r.el.setAttribute("width", sizeStr);
+          r.el.setAttribute("height", sizeStr);
+        }
+      }
+      if (todayCol >= 0) scroller.scrollLeft = Math.max(0, at(todayCol + 1) + 4 * (size + GAP) - nextWidth);
+    },
+  };
 }
 
 /** Under the heatmap: the day pointed at (else today) and what it came to, then what the shades mean. Returns what shows a day there. */
 function drawCaption(el: HTMLElement, p: Panel, days: Days, today: string): (date: string) => void {
   const cap = el.createDiv({ cls: "gz-heat-cap" });
   const at = cap.createSpan({ cls: "gz-heat-at" });
+  const dayEl = at.createEl("b");
+  const tallyEl = at.createSpan();
+  let lastDate = "";
   const show = (date: string) => {
-    at.empty();
-    at.createEl("b", { text: dayName(date) });
-    at.createSpan({ text: ` · ${days.tally(date)}` });
+    if (date === lastDate) return;
+    lastDate = date;
+    dayEl.textContent = dayName(date);
+    tallyEl.textContent = ` · ${days.tally(date)}`;
   };
   show(today);
   const key = cap.createSpan({ cls: "gz-heat-key" });
@@ -221,6 +332,8 @@ export const calendar: ViewDef = {
   mount(el, p, ctx, key): PanelHandle {
     let last: unknown;
     let width: number | undefined;
+    let cachedDays: Days | undefined;
+    let yearGeom: YearGeometry | undefined;
     // The month (or year) shown lives here, not in the page, so a data reload keeps it.
     let [year, month] = [ctx.now.getFullYear(), ctx.now.getMonth()];
     const yearly = p.layout === "year";
@@ -241,16 +354,21 @@ export const calendar: ViewDef = {
         if (nav === focus) b.focus();
       };
       button("prev", "‹", () => move(-1), `Previous ${unit}`);
-      head.createSpan({ cls: "gz-cal-title", text: yearly ? String(year) : new Date(year, month, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" }) });
+      head.createSpan({ cls: "gz-cal-title", text: yearly ? String(year) : localeDate(new Date(year, month, 1), "cal:my", CAL_MON_YEAR) });
       button("next", "›", () => move(1), `Next ${unit}`);
       button("today", "Today", () => { [year, month] = [ctx.now.getFullYear(), ctx.now.getMonth()]; });
-      const days = daysOf(p, last, ctx.now);
-      if (yearly) drawYear(el, p, ctx, days, year, width ?? ctx.width(key));
-      else drawMonth(el, p, ctx, days, year, month);
+      const days = (cachedDays ??= daysOf(p, last, ctx.now));
+      if (yearly) yearGeom = drawYear(el, p, ctx, days, year, width ?? ctx.width(key));
+      else { yearGeom = undefined; drawMonth(el, p, ctx, days, year, month); }
     };
     return {
-      update(data) { last = data; draw(); },
-      resize(w) { width = w; if (yearly) draw(); },
+      update(data) { last = data; cachedDays = undefined; draw(); },
+      resize(w) {
+        width = w;
+        if (!yearly) return;
+        if (yearGeom) yearGeom.resize(w);
+        else draw();
+      },
     };
   },
 };

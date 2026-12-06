@@ -13,4 +13,8 @@ const notes: GalleryNote[] = ["Apps", "Components", "Kinds"].flatMap((folder) =>
   .sort()
   .map((file) => ({ path: `${folder}/${file}`, text: readFileSync(new URL(`${folder}/${file}`, gallery), "utf8") })));
 
+export function getGalleryNotes(): GalleryNote[] {
+  return notes;
+}
+
 export default notes;

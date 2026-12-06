@@ -1,5 +1,5 @@
-import { extent, fillWith, getPath, rowsOf, toNumber, type Row } from "../data.ts";
-import { display, formatErrors, formatFor, formatWith, labelOf, mapped } from "../format.ts";
+import { compilePath, extent, fillWith, getPath, rowsOf, toNumber, type Row } from "../data.ts";
+import { display, formatErrors, formatFor, formatWith, labelOf, localeDate, mapped } from "../format.ts";
 import type { Panel } from "../spec.ts";
 import { DAY, periodStart, toTime, wallTime } from "../time.ts";
 import { CELL_KINDS, drawCell } from "./cells.ts";
@@ -53,8 +53,15 @@ function numeric(p: Panel, c: string, v: unknown): boolean {
 /** A column of plain numbers (gaps allowed), edited or not: what a ledger totals. */
 function numbers(p: Panel, c: string, rows: Row[]): boolean {
   if (cellKind(p, c)) return false;
-  const values = rows.map((r) => getPath(r, c)).filter((v) => v !== undefined && v !== null && v !== "");
-  return values.length > 0 && values.every((v) => numeric(p, c, v));
+  const get = compilePath(c);
+  let found = false;
+  for (let i = 0; i < rows.length; i++) {
+    const v = get(rows[i]);
+    if (v === undefined || v === null || v === "") continue;
+    if (!numeric(p, c, v)) return false;
+    found = true;
+  }
+  return found;
 }
 
 /** A column of plain numbers that isn't edited, whose heading sits over them on the right. */
@@ -83,10 +90,14 @@ const dateOnly = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.
 const dateFormat = (p: Panel, field: string) => (typeof p.format === "string" ? undefined : formatFor(p, field));
 
 /** Whether no value of a date field carries a time of day, so a day's rows need no clock. */
-const datesOnly = (rows: Row[], field: string) => rows.every((r) => {
-  const v = getPath(r, field);
-  return toTime(v) === undefined || dateOnly(v);
-});
+function datesOnly(rows: Row[], field: string): boolean {
+  const get = compilePath(field);
+  for (let i = 0; i < rows.length; i++) {
+    const v = get(rows[i]);
+    if (toTime(v) !== undefined && !dateOnly(v)) return false;
+  }
+  return true;
+}
 
 function inOrder(times: number[]): boolean {
   let up = true, down = true;
@@ -110,7 +121,12 @@ export function ledgerBy(p: Panel, rows: Row[], columns?: readonly string[]): Le
   const fields = new Set([sorted, !columns || columns.includes("at") ? "at" : undefined]);
   for (const field of fields) {
     if (field === undefined) continue;
-    const times = rows.map((r) => toTime(getPath(r, field))).filter((t): t is number => t !== undefined);
+    const get = compilePath(field);
+    const times: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const t = toTime(get(rows[i]));
+      if (t !== undefined) times.push(t);
+    }
     // Sorting by the field already puts the rows in its order.
     if (times.length < rows.length * DATED || (field !== sorted && !inOrder(times))) continue;
     const [first, last] = extent(times);
@@ -140,31 +156,43 @@ function ledgerLook(p: Panel, rows: Row[], columns: string[], edited: Map<string
   return { ledger, clock, dropped };
 }
 
-/** The start of the day or week a row's date falls in, as lived; undefined when it has none. */
-function bucketOf(ledger: Ledger, row: Row): number | undefined {
-  const t = wallTime(getPath(row, ledger.field));
-  return t === undefined ? undefined : periodStart(t, ledger.per);
-}
+const WD_SHORT: Intl.DateTimeFormatOptions = { weekday: "short" };
+const WD_LONG: Intl.DateTimeFormatOptions = { weekday: "long" };
+const MON_SHORT: Intl.DateTimeFormatOptions = { month: "short" };
 
 /** `Fri Nov 20`, or `Nov 2` without the weekday; the year follows when it isn't this one. */
 function shortDate(t: number, now: Date, weekday: boolean): string {
   const d = new Date(t);
-  const part = (o: Intl.DateTimeFormatOptions) => d.toLocaleDateString(undefined, o);
-  const text = `${weekday ? `${part({ weekday: "short" })} ` : ""}${part({ month: "short" })} ${d.getDate()}`;
+  const text = `${weekday ? `${localeDate(d, "r:wds", WD_SHORT)} ` : ""}${localeDate(d, "r:ms", MON_SHORT)} ${d.getDate()}`;
   return d.getFullYear() === now.getFullYear() ? text : `${text}, ${d.getFullYear()}`;
 }
 
 /** A group's heading: Today, Yesterday, a weekday or a date; This week, Last week or the week's first day. */
-function whenText(start: number, per: Ledger["per"], now: Date): string {
-  const t = now.getTime();
+function whenText(start: number, per: Ledger["per"], now: Date, nowPeriodStart: number): string {
   if (per === "week") {
-    const weeks = Math.round((periodStart(t, "week") - start) / (7 * DAY));
+    const weeks = Math.round((nowPeriodStart - start) / (7 * DAY));
     return weeks === 0 ? "This week" : weeks === 1 ? "Last week" : `Week of ${shortDate(start, now, false)}`;
   }
-  const days = Math.round((periodStart(t, "day") - start) / DAY);
+  const days = Math.round((nowPeriodStart - start) / DAY);
   if (days === 0) return "Today";
   if (days === 1) return "Yesterday";
-  return days > 1 && days <= 6 ? new Date(start).toLocaleDateString(undefined, { weekday: "long" }) : shortDate(start, now, true);
+  return days > 1 && days <= 6 ? localeDate(start, "r:wdl", WD_LONG) : shortDate(start, now, true);
+}
+
+/** True when rows hold more than one distinct value for field `k`. */
+function fieldDiffers(rows: Row[], k: string): boolean {
+  if (rows.length <= 1) return false;
+  const get = compilePath(k);
+  const first = get(rows[0]) ?? null;
+  const firstObj = typeof first === "object" && first !== null;
+  const firstJson = firstObj ? JSON.stringify(first) : "";
+  for (let i = 1; i < rows.length; i++) {
+    const v = get(rows[i]) ?? null;
+    if (v === first) continue;
+    if (!firstObj && (typeof v !== "object" || v === null)) return true;
+    if (JSON.stringify(v) !== (firstObj ? firstJson : JSON.stringify(first))) return true;
+  }
+  return false;
 }
 
 /**
@@ -174,17 +202,25 @@ function whenText(start: number, per: Ledger["per"], now: Date): string {
  * spans; money is money whatever its category, so a sum still does.
  */
 function totalText(p: Panel, column: string, rows: Row[], now: Date, kinds: readonly string[] = []): string {
-  const nums = rows.map((r) => toNumber(getPath(r, column))).filter((n): n is number => n !== undefined);
-  if (nums.length === 0) return "";
-  const differs = (k: string) => new Set(rows.map((r) => JSON.stringify(getPath(r, k) ?? null))).size > 1;
+  const get = compilePath(column);
+  let sum = 0;
+  let count = 0;
+  let allInt = true;
+  for (let i = 0; i < rows.length; i++) {
+    const n = toNumber(get(rows[i]));
+    if (n === undefined) continue;
+    sum += n;
+    count++;
+    if (allInt && !Number.isInteger(n)) allInt = false;
+  }
+  if (count === 0) return "";
   // Rows in different units have no total, whether or not the field that gives their unit is shown.
   const unitBy = p.fieldInfo?.[column]?.unitBy?.field;
-  if (unitBy !== undefined && differs(unitBy)) return "";
-  const sum = nums.reduce((a, b) => a + b, 0);
+  if (unitBy !== undefined && fieldDiffers(rows, unitBy)) return "";
   if (/[$€£¥]/.test(formatFor(p, column) ?? "")) return display(p, column, sum, now);
-  if (kinds.some(differs)) return "";
-  const mean = sum / nums.length;
-  const wholes = nums.every(Number.isInteger) && Number.isInteger(Math.round(mean * 10) / 10);
+  for (let i = 0; i < kinds.length; i++) if (fieldDiffers(rows, kinds[i])) return "";
+  const mean = sum / count;
+  const wholes = allInt && Number.isInteger(Math.round(mean * 10) / 10);
   return `avg ${display({ ...p, decimals: p.decimals ?? (wholes ? 0 : 1) }, column, mean, now)}`;
 }
 
@@ -207,26 +243,40 @@ interface Grouping {
 function grouping(ledger: Ledger, now: Date, rows: Row[], heading: () => HTMLElement, totalOf: (rows: Row[]) => string): Grouping {
   const buckets: (number | undefined)[] = [];
   const groups: { total: HTMLElement; members: number[] }[] = [];
-  const retotal = (g: (typeof groups)[number]) => g.total.setText(totalOf(g.members.map((i) => rows[i])));
+  const nowPeriodStart = periodStart(now.getTime(), ledger.per);
+  const getField = compilePath(ledger.field);
+  const bucketFor = (row: Row): number | undefined => {
+    const t = wallTime(getField(row));
+    return t === undefined ? undefined : periodStart(t, ledger.per);
+  };
+  const retotal = (g: (typeof groups)[number]) => {
+    const memberRows = new Array<Row>(g.members.length);
+    for (let j = 0; j < g.members.length; j++) memberRows[j] = rows[g.members[j]];
+    g.total.setText(totalOf(memberRows));
+  };
   let at: number | undefined;
   return {
     enter(i) {
-      const bucket = bucketOf(ledger, rows[i]);
+      const bucket = bucketFor(rows[i]);
       buckets.push(bucket);
       if (bucket !== undefined && bucket !== at) {
         at = bucket;
         const head = heading();
-        head.createSpan({ cls: "gz-ledger-when", text: whenText(bucket, ledger.per, now) });
+        head.createSpan({ cls: "gz-ledger-when", text: whenText(bucket, ledger.per, now, nowPeriodStart) });
         groups.push({ total: head.createSpan({ cls: "gz-ledger-total" }), members: [] });
       }
       // Rows with no date before the first dated one have no group.
       const group = groups.at(-1);
       if (!group) return;
       group.members.push(i);
-      retotal(group);
     },
-    retotal() { groups.forEach(retotal); },
-    holds: (next) => buckets.every((b, i) => bucketOf(ledger, next[i]) === b),
+    retotal() {
+      for (let i = 0; i < groups.length; i++) retotal(groups[i]);
+    },
+    holds: (next) => {
+      for (let i = 0; i < buckets.length; i++) if (bucketFor(next[i]) !== buckets[i]) return false;
+      return true;
+    },
   };
 }
 
@@ -298,6 +348,9 @@ function editType(p: Panel, field: string, rows: Row[]): string | string[] {
 interface Drawn {
   columns: string[];
   keys: unknown[];
+  rows: Row[];
+  filterTotal?: number;
+  filterQuery?: string;
   patch(rows: Row[]): boolean;
 }
 
@@ -308,6 +361,8 @@ interface RowEnv {
   p: Panel;
   ctx: PanelCtx;
   columns: string[];
+  getters: Map<string, (r: unknown) => unknown>;
+  kinds: Map<string, string | undefined>;
   edited: Map<string, string | string[]>;
   /** The rows as last shown: buttons and inputs read their row here, so it stays current. */
   current: Row[];
@@ -337,22 +392,67 @@ function column(box: HTMLElement, env: RowEnv, c: string, i: number, title = fal
   const type = env.edited.get(c);
   if (c === env.lead) box.addClass("gz-lead");
   if (c === env.clock) {
+    let prevText: string | undefined;
+    let prevClock = false;
     return (row) => {
-      box.empty();
       const when = clockText(env, row, c);
-      if (when === undefined) fillCell(box, env.p, env.ctx, row, c);
-      else box.setText(when);
-      box.classList.toggle("gz-ledger-time", when !== undefined);
+      if (when !== undefined) {
+        if (!prevClock) box.empty();
+        if (!prevClock || prevText !== when) {
+          box.setText(when);
+          prevText = when;
+        }
+        if (!prevClock) {
+          box.classList.add("gz-ledger-time");
+          prevClock = true;
+        }
+        return;
+      }
+      prevClock = false;
+      prevText = undefined;
+      box.empty();
+      fillCell(box, env.p, env.ctx, row, c);
+      box.classList.remove("gz-ledger-time");
     };
   }
-  if (type === undefined) return (row) => { box.empty(); fillCell(box, env.p, env.ctx, row, c, title); };
+  if (type === undefined) {
+    const kind = env.kinds.get(c);
+    const canLink = c === "name" || title;
+    let prevText: string | undefined;
+    let prevNum: boolean | undefined;
+    const get = env.getters.get(c) ?? compilePath(c);
+    return (row) => {
+      if (!kind) {
+        const v = get(row);
+        const note = canLink ? rowNote(env.p, row) : undefined;
+        if (!note) {
+          const text = display(env.p, c, v, env.ctx.now, "cell");
+          const isNum = numeric(env.p, c, v);
+          if (prevText !== text) {
+            box.setText(text);
+            prevText = text;
+          }
+          if (prevNum !== isNum) {
+            box.classList.toggle("gz-num", isNum);
+            prevNum = isNum;
+          }
+          return;
+        }
+      }
+      prevText = undefined;
+      prevNum = undefined;
+      box.empty();
+      fillCell(box, env.p, env.ctx, row, c, title);
+    };
+  }
   // A cell has no label of its own; anything but a number, date or time is edited as one line of text.
   const show = fieldControl(box, type, (value) => env.ctx.editRow(env.current[i], c, value), {
     cls: "gz-edit", label: c, input: (t) => (["number", "date", "time"].includes(t) ? t : "text"),
   });
   if (type === "number") box.addClass("gz-num");
+  const get = env.getters.get(c) ?? compilePath(c);
   return (row) => {
-    show(getPath(row, c));
+    show(get(row));
     conflictChip(box, row, c, (value) => env.ctx.editRow(env.current[i], c, value));
   };
 }
@@ -375,7 +475,9 @@ export function rowFields(p: Panel, row: Row): [field: string, type?: string | s
  * its cell draws it. Returns what shows the row's new values, which leaves a field being typed in alone.
  */
 export function fieldBox(box: HTMLElement, p: Panel, ctx: PanelCtx, row: Row, field: string, type?: string | string[]): (row: Row) => void {
-  const env: RowEnv = { p, ctx, columns: [field], edited: new Map(type === undefined || ctx.readOnly || ctx.theirs?.(row) ? [] : [[field, type]]), current: [row] };
+  const getters = new Map([[field, compilePath(field)]]);
+  const kinds = new Map([[field, cellKind(p, field)]]);
+  const env: RowEnv = { p, ctx, columns: [field], getters, kinds, edited: new Map(type === undefined || ctx.readOnly || ctx.theirs?.(row) ? [] : [[field, type]]), current: [row] };
   const show = column(box, env, field, 0);
   show(row);
   return (next) => {
@@ -434,15 +536,16 @@ interface Filter {
   set(query: string): void;
 }
 
-/** Whether a row's cells, as shown or as kept, hold every word of the query. */
-function matches(p: Panel, columns: string[], r: Row, query: string, now: Date): boolean {
-  const said = columns.map((c) => {
-    const v = getPath(r, c);
-    if (v === undefined || v === null) return "";
+/** Searchable text of a row across the shown columns, cached per row for interactive filtering. */
+function rowSearchText(p: Panel, columns: string[], getters: ((r: unknown) => unknown)[], r: Row, now: Date): string {
+  const parts: string[] = [];
+  for (let i = 0; i < columns.length; i++) {
+    const v = getters[i](r);
+    if (v === undefined || v === null) continue;
     const raw = typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : "";
-    return `${raw} ${display(p, c, v, now, "text")}`;
-  }).join(" ").toLowerCase();
-  return query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => said.includes(w));
+    parts.push(`${raw} ${display(p, columns[i], v, now, "text")}`);
+  }
+  return parts.join(" ").toLowerCase();
 }
 
 function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: Arrivals, filter?: Filter): Drawn | undefined {
@@ -474,8 +577,16 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
   const edited = new Map(ctx.readOnly ? [] : (p.edit ?? []).map((f) => [f, editType(p, f, rows)] as const));
   const cards = p.layout === "cards";
   const look = cards ? {} : ledgerLook(p, rows, all, edited);
+  const shownCols = all.filter((c) => c !== look.dropped);
+  const getters = new Map<string, (r: unknown) => unknown>();
+  const kinds = new Map<string, string | undefined>();
+  for (let i = 0; i < shownCols.length; i++) {
+    const c = shownCols[i];
+    getters.set(c, compilePath(c));
+    kinds.set(c, cellKind(p, c));
+  }
   const env: RowEnv = {
-    p, ctx, columns: all.filter((c) => c !== look.dropped), edited, current: [...rows], ledger: look.ledger, clock: look.clock,
+    p, ctx, columns: shownCols, getters, kinds, edited, current: [...rows], ledger: look.ledger, clock: look.clock,
   };
   if (!cards) env.lead = env.columns.find((c) => c !== look.ledger?.field && !cellKind(p, c) && !edited.has(c) && !numericColumn(p, c, rows, edited));
   let parent: HTMLElement;
@@ -493,6 +604,7 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
     if (look.ledger) {
       const span = env.columns.length + (p.action ? 1 : 0);
       const by = env.columns.find((c) => c !== look.ledger!.field && numbers(p, c, rows));
+      const choices = by === undefined ? [] : choiceColumns(p, env.columns);
       // The total ends under the column it adds up; the heading's line runs on under the columns after it.
       const upTo = by === undefined ? span : env.columns.indexOf(by) + 1;
       groups = grouping(
@@ -503,7 +615,7 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
           if (upTo < span) tr.createEl("th", { attr: { colspan: span - upTo } }).createDiv({ cls: "gz-ledger-head" });
           return head;
         },
-        (of) => (by === undefined ? "" : totalText(p, by, of, ctx.now, choiceColumns(p, env.columns))),
+        (of) => (by === undefined ? "" : totalText(p, by, of, ctx.now, choices)),
       );
     }
   }
@@ -517,24 +629,30 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
     const repick = selectable(drawn.el, p, ctx, r, undefined, true);
     updates.push((row) => {
       drawn.show(row);
+      drawn.el.classList.remove("gz-fresh");
       drawn.el.classList.toggle("gz-arrived", ctx.arrived?.(row) ?? false);
       repick(row);
     });
-  });
+  }, () => groups?.retotal());
   // Rows shown later, behind "Show all", are not new then.
   news.fresh.clear();
   const shape = JSON.stringify(look);
-  return {
+  const drawnRef: Drawn = {
     columns: all,
     keys: news.keys,
+    rows: [...rows],
+    filterTotal: filter?.total,
+    filterQuery: filter?.query,
     patch(next) {
       if (JSON.stringify(cards ? {} : ledgerLook(p, next, all, edited)) !== shape || (groups && !groups.holds(next))) return false;
       env.current.splice(0, env.current.length, ...next);
-      next.forEach((r, i) => updates[i]?.(r));
+      drawnRef.rows = [...next];
+      for (let i = 0; i < next.length; i++) updates[i]?.(next[i]);
       groups?.retotal();
       return true;
     },
   };
+  return drawnRef;
 }
 
 export const table: ViewDef = {
@@ -587,14 +705,42 @@ export const table: ViewDef = {
     const memory = rowMemory();
     let all: Row[] = [];
     let query = "";
+    let searchRows: Row[] | undefined;
+    let searchCols: string[] | undefined;
+    let searchCache = new WeakMap<Row, string>();
     const draw = (rows: Row[], news: Arrivals) => {
       const long = rows.length > FILTER_FROM;
       if (!long) query = "";
-      const shown = query ? rows.filter((r) => matches(p, columnsOf(p, rows), r, query, ctx.now)) : rows;
+      const cols = rows.length ? columnsOf(p, rows) : [];
+      let shown = rows;
+      if (query && rows.length) {
+        const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+        if (words.length) {
+          if (searchRows !== rows || !searchCols || !sameList(searchCols, cols)) {
+            searchRows = rows;
+            searchCols = cols;
+            searchCache = new WeakMap<Row, string>();
+          }
+          const getters = cols.map(compilePath);
+          shown = rows.filter((r) => {
+            let said = searchCache.get(r);
+            if (said === undefined) {
+              said = rowSearchText(p, cols, getters, r, ctx.now);
+              searchCache.set(r, said);
+            }
+            for (let i = 0; i < words.length; i++) if (!said.includes(words[i])) return false;
+            return true;
+          });
+        }
+      }
       const keys = shown.map(rowKey);
       const sees = { ...news, keys };
       // The same rows back after a write are updated in place, so focus and typing in other cells stay.
-      if (drawn && p.edit && keys.every((k) => k !== undefined) && sameList(drawn.keys, keys) && sameList(drawn.columns, columnsOf(p, rows)) && drawn.patch(shown)) return;
+      const sameFilter = (!long && drawn?.filterTotal === undefined)
+        || (long && drawn?.filterTotal === rows.length && drawn?.filterQuery === query);
+      const canPatch = drawn !== undefined && sameFilter && sameList(drawn.columns, cols)
+        && ((keys.every((k) => k !== undefined) && sameList(drawn.keys, keys)) || sameList(drawn.rows, shown));
+      if (canPatch && drawn!.patch(shown)) return;
       // Typing in the filter box, the box drawn again keeps the focus and the caret.
       const typing = el.ownerDocument.activeElement?.classList.contains("gz-filter-input") && el.contains(el.ownerDocument.activeElement);
       memory.stop();
@@ -683,10 +829,12 @@ export const list: ViewDef = {
         const ledger = ledgerBy(p, rows);
         const ul = el.createEl("ul", { cls: ledger ? "gz-list gz-ledger" : "gz-list" });
         roving(ul, UP_DOWN);
-        const by = ledger && itemFields(p, rows).find((f) => f !== ledger.field && numbers(p, f, rows));
+        const fields = ledger ? itemFields(p, rows) : [];
+        const by = ledger ? fields.find((f) => f !== ledger.field && numbers(p, f, rows)) : undefined;
+        const choices = by !== undefined ? choiceColumns(p, fields) : [];
         const groups = ledger && grouping(
           ledger, ctx.now, rows, () => ul.createEl("li", { cls: "gz-ledger-group" }),
-          (of) => (by === undefined ? "" : totalText(p, by, of, ctx.now, choiceColumns(p, itemFields(p, rows)))),
+          (of) => (by === undefined ? "" : totalText(p, by, of, ctx.now, choices)),
         );
         let i = 0;
         shownRows(el, rows, (r) => {
@@ -699,7 +847,7 @@ export const list: ViewDef = {
           else li.setText(text);
           rowAction(li, p, ctx, () => r);
           selectable(li, p, ctx, r, undefined, true);
-        });
+        }, () => groups?.retotal());
         news.fresh.clear();
       },
       destroy: memory.stop,

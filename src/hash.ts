@@ -1,7 +1,7 @@
-/** FNV-1a over a string's UTF-16 code units, as an unsigned 32-bit number. */
-export function fnv1a(text: string, seed = 0x811c9dc5): number {
+/** FNV-1a over a string's UTF-16 code units (or a slice [start, end) without copying), as an unsigned 32-bit number. */
+export function fnv1a(text: string, seed = 0x811c9dc5, start = 0, end = text.length): number {
   let h = seed;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  for (let i = start; i < end; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
   return h >>> 0;
 }
 

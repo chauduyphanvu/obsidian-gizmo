@@ -216,7 +216,12 @@ export class ResponseHistory {
       for (const folder of folders) {
         const d = folder.slice(folder.lastIndexOf("/") + 1);
         const lines = await this.adapter.read(`${folder}/index.jsonl`).then(readLines, () => []);
-        for (const l of lines) out.set(l.k, [...(out.get(l.k) ?? []), { ...l, d }]);
+        for (let i = 0; i < lines.length; i++) {
+          const l = lines[i];
+          let arr = out.get(l.k);
+          if (!arr) out.set(l.k, (arr = []));
+          arr.push({ ...l, d });
+        }
       }
       for (const lines of out.values()) lines.sort((a, b) => a.at - b.at || (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
       return out;

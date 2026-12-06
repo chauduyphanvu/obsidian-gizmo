@@ -43,6 +43,7 @@ export function registerRowLines(plugin: GizmoPlugin): RowLines | undefined {
     index: () => plugin.background?.captureIndex() ?? { names: new Map(), clashes: new Map() },
     home: (path, shortcut) => plugin.background?.rowHome(path, shortcut),
     rows: async (dataPath, list) => (await ledger.state(dataPath)).lists.get(list)?.rows ?? [],
+    rowById: async (dataPath, list, id) => (await ledger.state(dataPath)).rowById(list, id),
     async set(home, row, changes, note) {
       const s = store(home);
       const made: Change[] = [];
@@ -80,6 +81,7 @@ export function registerRowLines(plugin: GizmoPlugin): RowLines | undefined {
   });
   plugin.registerEvent(app.workspace.on("file-open", see));
   plugin.registerEvent(app.vault.on("rename", (file, oldPath) => sync.renamed(oldPath, file.path)));
+  plugin.registerEvent(app.vault.on("delete", (file) => sync.deleted(file.path)));
 
   // An edit typed here: read once the typing has stopped.
   const waiting = new Map<string, number>();
@@ -108,16 +110,25 @@ export function registerRowLines(plugin: GizmoPlugin): RowLines | undefined {
   const rewrite = async () => {
     const only = new Set(changed);
     changed.clear();
-    for (const path of sync.notes()) {
+    const notes = sync.notes();
+    if (!notes.length) return;
+    const openByPath = new Map<string, MarkdownView[]>();
+    for (const leaf of app.workspace.getLeavesOfType("markdown")) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file) {
+        const list = openByPath.get(leaf.view.file.path);
+        if (list) list.push(leaf.view);
+        else openByPath.set(leaf.view.file.path, [leaf.view]);
+      }
+    }
+    for (const path of notes) {
       // A note being typed in is read when the typing stops; writing it now could land mid-word.
       if (waiting.has(path)) continue;
       const file = app.vault.getFileByPath(path);
       if (!file) continue;
       // An open editor can hold an edit Obsidian hasn't saved yet. Read from disk, its line would look
       // out of date, and writing it again would merge with the edit and double the words typed.
-      for (const leaf of app.workspace.getLeavesOfType("markdown")) {
-        if (leaf.view instanceof MarkdownView && leaf.view.file?.path === path) await leaf.view.save();
-      }
+      const views = openByPath.get(path);
+      if (views) for (const v of views) await v.save();
       if (waiting.has(path)) continue;
       const text = await app.vault.read(file);
       const next = await sync.rewritten(path, text, only);

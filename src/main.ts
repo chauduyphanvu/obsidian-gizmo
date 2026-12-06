@@ -82,6 +82,8 @@ export default class GizmoPlugin extends Plugin {
   private sourceLeaves = new WeakMap<WorkspaceLeaf, string>();
   /** The "Show the app" action in the header of each tab showing an app note's text. */
   private showAppActions = new WeakMap<MarkdownView, HTMLElement>();
+  /** Pending post-delete timers waiting to check if a deleted app's data stayed behind. */
+  private deleteTimers = new Set<number>();
   private unloading = false;
 
   /** The settings in use. */
@@ -123,7 +125,7 @@ export default class GizmoPlugin extends Plugin {
       this.dataLayer.fileChanged(file.path);
       // The map says when the policy note no longer matches what was applied.
       if (isPolicyPath(file.path)) this.grantsChanged();
-      this.syncShowAppActions();
+      this.syncShowAppActions(file);
     }));
     // Notes that change reach the data layer through the metadata event above; any other file only through here.
     this.registerEvent(this.app.vault.on("modify", (file) => {
@@ -145,9 +147,17 @@ export default class GizmoPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("delete", (file) => {
       const data = this.background?.dataPathOf(file.path);
       this.dataLayer.fileDeleted(file.path);
+      this.since.drop(file.path);
+      this.setHeadline(file.path, undefined);
       if (isPolicyPath(file.path)) this.grantsChanged();
       // A sync's rename brings the note back as a create within moments: only a delete that stays alone is told.
-      if (data !== undefined) window.setTimeout(() => this.dataStays(file.path, data), DATA_STAYS_MS);
+      if (data !== undefined) {
+        const timer = window.setTimeout(() => {
+          this.deleteTimers.delete(timer);
+          if (!this.unloading) this.dataStays(file.path, data);
+        }, DATA_STAYS_MS);
+        this.deleteTimers.add(timer);
+      }
     }));
     // A rename made here: everything kept for the app follows it, data.json included.
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
@@ -157,6 +167,12 @@ export default class GizmoPlugin extends Plugin {
       if (moveKeys(this.store, oldPath, file.path)) void this.saveSettings();
       void this.activity.rename(oldPath, file.path);
       this.since.marks.move(oldPath, file.path);
+      this.since.move(oldPath, file.path);
+      const oldHeadline = this.headlines.get(oldPath);
+      if (oldHeadline !== undefined) {
+        this.headlines.delete(oldPath);
+        this.setHeadline(file.path, oldHeadline);
+      }
       this.background?.renamed(oldPath, file.path);
     }));
     registerEmbeds(this);
@@ -225,6 +241,8 @@ export default class GizmoPlugin extends Plugin {
   onunload(): void {
     // Turned off: another device takes over background work now.
     void this.beat?.leave();
+    for (const timer of this.deleteTimers) window.clearTimeout(timer);
+    this.deleteTimers.clear();
     this.dataLayer?.dispose();
     // Without this, open app tabs turn into empty placeholders when the plugin is turned off.
     this.unloading = true;
@@ -312,18 +330,21 @@ export default class GizmoPlugin extends Plugin {
    * setViewState, so app notes are routed to the app view there.
    */
   private routeAppNotes(): void {
-    const wantsApp = (leaf: WorkspaceLeaf, state: ViewState) => this.wantsApp(leaf, state);
+    let wants: ((leaf: WorkspaceLeaf, state: ViewState) => boolean) | null = (leaf, state) => this.wantsApp(leaf, state);
     const proto = WorkspaceLeaf.prototype;
     // Taken off the prototype unbound, as it is there: the wrapper calls it on each leaf.
     const original = Object.getOwnPropertyDescriptor(proto, "setViewState")!.value as WorkspaceLeaf["setViewState"];
     const wrapper = function (this: WorkspaceLeaf, state: ViewState, eState?: unknown) {
-      const next = wantsApp(this, state) ? { ...state, type: VIEW_TYPE } : state;
+      const next = wants?.(this, state) ? { ...state, type: VIEW_TYPE } : state;
       return original.call(this, next, eState);
     };
     proto.setViewState = wrapper;
     // If another plugin wrapped setViewState after us, putting ours back would drop theirs;
-    // our wrapper then stays in place and passes everything through once `unloading` is set.
-    this.register(() => { if (proto.setViewState === wrapper) proto.setViewState = original; });
+    // our wrapper then stays in place and releases the plugin reference so it can be collected.
+    this.register(() => {
+      wants = null;
+      if (proto.setViewState === wrapper) proto.setViewState = original;
+    });
   }
 
   /** For markdown views already open when the plugin loads. */
@@ -411,10 +432,11 @@ export default class GizmoPlugin extends Plugin {
    * Gives each tab showing an app note's text (Source mode, Live Preview or Reading) a "Show the app"
    * action, once, and takes it from a tab whose note isn't an app, or no longer is.
    */
-  private syncShowAppActions(): void {
+  private syncShowAppActions(onlyFile?: TFile): void {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
       if (!(view instanceof MarkdownView)) continue;
+      if (onlyFile && view.file !== onlyFile) continue;
       const wanted = !this.unloading && !!view.file && this.isApp(view.file);
       const action = this.showAppActions.get(view);
       if (wanted && !action) {

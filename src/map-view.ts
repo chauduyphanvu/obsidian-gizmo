@@ -166,19 +166,33 @@ export class MapView extends ItemView {
 
   /** The data notes that gizmo blocks you allowed keep in a note of their own choosing (`store`). */
   private async blockStores(embeds: MapEmbed[]): Promise<string[]> {
-    const out: string[] = [];
+    if (!embeds.length) return [];
+    const byHost = new Map<string, MapEmbed[]>();
     for (const embed of embeds) {
-      const file = this.app.vault.getFileByPath(embed.hostPath);
-      const source = file ? gizmoBlocks(await this.app.vault.cachedRead(file)).find((b) => blockKey(embed.hostPath, b) === embed.key) : undefined;
-      let block: ReturnType<typeof parseHosted> | undefined;
-      try {
-        block = source === undefined ? undefined : parseHosted(parseYaml(source));
-      } catch {
-        continue;
-      }
-      const store = block && "kind" in block && block.kind === "embed" ? block.definition.store : undefined;
-      if (typeof store === "string") out.push(dataPathOf(store, embed.hostPath, vaultStorePath(this.app)));
+      const list = byHost.get(embed.hostPath);
+      if (list) list.push(embed);
+      else byHost.set(embed.hostPath, [embed]);
     }
+    const storePath = vaultStorePath(this.app);
+    const out: string[] = [];
+    await Promise.all([...byHost].map(async ([hostPath, list]) => {
+      const file = this.app.vault.getFileByPath(hostPath);
+      if (!file) return;
+      const blocks = gizmoBlocks(await this.app.vault.cachedRead(file));
+      const byKey = new Map<string, string>();
+      for (const b of blocks) byKey.set(blockKey(hostPath, b), b);
+      for (const embed of list) {
+        const source = byKey.get(embed.key);
+        if (source === undefined) continue;
+        try {
+          const block = parseHosted(parseYaml(source));
+          const store = block && "kind" in block && block.kind === "embed" ? block.definition.store : undefined;
+          if (typeof store === "string") out.push(dataPathOf(store, hostPath, storePath));
+        } catch {
+          // Ignore malformed YAML.
+        }
+      }
+    }));
     return out;
   }
 

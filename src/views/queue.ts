@@ -56,7 +56,10 @@ export function queue(list: HTMLElement, items: QueueItem[], opts: QueueOpts): v
   roving(list, UP_DOWN);
   list.classList.add("gz-queue");
   const keys = ["↑↓ move", items.some((i) => i.primary) && "Enter", items.some((i) => i.secondary) && "x", items.some((i) => i.skip) && "s", opts.select && "Space", opts.all && "Shift+Enter"].filter(Boolean);
-  for (const item of items) {
+  const byEl = new WeakMap<EventTarget, number>();
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    byEl.set(item.el, idx);
     item.el.classList.add("gz-queue-row");
     item.el.setAttribute("aria-keyshortcuts", keys.slice(1).join(" "));
     rove(item.el);
@@ -89,8 +92,8 @@ export function queue(list: HTMLElement, items: QueueItem[], opts: QueueOpts): v
 
   list.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
-    const index = items.findIndex((i) => i.el === e.target);
-    if (index < 0) return;
+    const index = e.target ? byEl.get(e.target) : undefined;
+    if (index === undefined) return;
     const item = items[index];
     const act = (fn: (() => Promise<unknown>) | undefined) => {
       if (!fn) return;

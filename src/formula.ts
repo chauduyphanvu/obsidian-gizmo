@@ -1,5 +1,5 @@
-import { copyRow, getPath, toNumber, type Row } from "./data.ts";
-import { stampParts, toTime, wallTime } from "./time.ts";
+import { compilePath, copyRow, getPath, toNumber, type Row } from "./data.ts";
+import { stampDate, stampParts, toTime, wallTime } from "./time.ts";
 
 /**
  * Formulas for `compute`: a small, pure expression language over one row. Text is tokenized,
@@ -210,27 +210,58 @@ function callsPrev(n: Node): boolean {
   return false;
 }
 
+interface ParsedFormula {
+  tree: Node;
+  hasPrev: boolean;
+  vars: string[];
+  run?: Formula;
+}
+
+const PARSED_CACHE_MAX = 512;
+const parsedCache = new Map<string, ParsedFormula | { error: string }>();
+
+function getParsed(text: string): ParsedFormula | { error: string } {
+  const hit = parsedCache.get(text);
+  if (hit) return hit;
+  let entry: ParsedFormula | { error: string };
+  if (text.length > MAX_LENGTH) {
+    entry = { error: `the formula is longer than ${MAX_LENGTH} characters` };
+  } else {
+    try {
+      const tree = parse(tokenize(text));
+      entry = { tree, hasPrev: callsPrev(tree), vars: [...varsIn(tree, new Set())] };
+    } catch (e) {
+      if (e instanceof FormulaError) entry = { error: e.message };
+      else throw e;
+    }
+  }
+  if (parsedCache.size >= PARSED_CACHE_MAX) parsedCache.clear();
+  parsedCache.set(text, entry);
+  return entry;
+}
+
 /**
  * Whether a `compute` map's formulas read only their own row, so computing a row doesn't depend
  * on which rows come before it: none calls prev. One that can't be read counts as not.
  */
 export function computesRowByRow(compute: Record<string, string | number>): boolean {
-  return Object.values(compute).every((text) => {
-    try {
-      return !callsPrev(parse(tokenize(String(text))));
-    } catch {
-      return false;
-    }
-  });
+  for (const text of Object.values(compute)) {
+    const p = getParsed(String(text));
+    if ("error" in p || p.hasPrev) return false;
+  }
+  return true;
 }
 
 /** The row fields a tree reads, by their first name, and the `$names` it reads; fields are "*" when `field()` names one only as it runs. */
 function readsOf(n: Node, out: { fields: Set<string> | "*"; vars: Map<string, { name: string; path: string }> }): void {
-  if (n.k === "field" && out.fields !== "*") out.fields.add(n.path.split(".")[0]);
+  if (n.k === "field" && out.fields !== "*") {
+    const dot = n.path.indexOf(".");
+    out.fields.add(dot < 0 ? n.path : n.path.slice(0, dot));
+  }
   if (n.k === "var") out.vars.set(`${n.name}.${n.path}`, { name: n.name, path: n.path });
   if (n.k === "call" && n.fn === "field") out.fields = "*";
   const kids = n.k === "unary" ? [n.a] : n.k === "binary" ? [n.a, n.b] : n.k === "call" ? n.args : [];
-  for (const k of kids) readsOf(k, out);
+  for (let i = 0; i < kids.length; i++) readsOf(kids[i], out);
 }
 
 /**
@@ -239,14 +270,14 @@ function readsOf(n: Node, out: { fields: Set<string> | "*"; vars: Map<string, { 
  * each; undefined when it can't be read.
  */
 export function formulaReads(text: string): { fields: string[] | "*"; vars: { name: string; path: string }[] } | undefined {
-  try {
-    const out = { fields: new Set<string>() as Set<string> | "*", vars: new Map<string, { name: string; path: string }>() };
-    readsOf(parse(tokenize(text)), out);
-    return { fields: out.fields === "*" ? "*" : [...out.fields], vars: [...out.vars.values()] };
-  } catch {
-    return undefined;
-  }
+  const p = getParsed(text);
+  if ("error" in p) return undefined;
+  const out = { fields: new Set<string>() as Set<string> | "*", vars: new Map<string, { name: string; path: string }>() };
+  readsOf(p.tree, out);
+  return { fields: out.fields === "*" ? "*" : [...out.fields], vars: [...out.vars.values()] };
 }
+
+const UNIT_WORDS: Record<string, string> = { "+": "add", "-": "subtract", "<": "compare", ">": "compare", "<=": "compare", ">=": "compare", "==": "compare", "!=": "compare" };
 
 /**
  * The unit a formula's result is in, from the units of the fields it reads (`unitOf`), or why its
@@ -257,43 +288,53 @@ export function formulaReads(text: string): { fields: string[] | "*"; vars: { na
  * measure (kg and lb) still don't add: nothing here converts.
  */
 export function formulaUnit(text: string, unitOf: (field: string) => string | undefined): { unit?: string } | { error: string } {
-  const WORDS: Record<string, string> = { "+": "add", "-": "subtract", "<": "compare", ">": "compare", "<=": "compare", ">=": "compare", "==": "compare", "!=": "compare" };
+  const p = getParsed(text);
+  if ("error" in p) return { error: p.error };
   const agree = (units: (string | undefined)[], doing: string): string | undefined => {
-    const said = [...new Set(units.filter((u): u is string => u !== undefined))];
-    if (said.length > 1) throw new FormulaError(`can't ${doing} ${said[0]} and ${said[1]}`);
-    return said[0];
+    let first: string | undefined;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u === undefined) continue;
+      if (first === undefined) first = u;
+      else if (first !== u) throw new FormulaError(`can't ${doing} ${first} and ${u}`);
+    }
+    return first;
   };
-  const readsVar = (n: Node): boolean => n.k === "var" || (n.k === "unary" && readsVar(n.a)) || (n.k === "binary" && (readsVar(n.a) || readsVar(n.b))) || (n.k === "call" && n.args.some(readsVar));
-  const of = (n: Node): string | undefined => {
+  const of = (n: Node): { unit: string | undefined; hasVar: boolean } => {
     switch (n.k) {
-      case "field": return unitOf(n.path);
+      case "var": return { unit: undefined, hasVar: true };
+      case "field": return { unit: unitOf(n.path), hasVar: false };
       case "unary": return of(n.a);
       case "binary": {
-        const [a, b] = [of(n.a), of(n.b)];
-        if (WORDS[n.op]) {
-          const unit = agree([a, b], WORDS[n.op]);
-          return WORDS[n.op] === "compare" ? undefined : unit;
+        const ra = of(n.a), rb = of(n.b);
+        const hasVar = ra.hasVar || rb.hasVar;
+        const word = UNIT_WORDS[n.op];
+        if (word) {
+          const unit = agree([ra.unit, rb.unit], word);
+          return { unit: word === "compare" ? undefined : unit, hasVar };
         }
         // A `$name` is a number of the note's own, most often a rate: what it turns a unit into, nothing here knows.
-        if ((n.op === "*" || n.op === "/") && (readsVar(n.a) || readsVar(n.b))) return undefined;
-        if (n.op === "*") return a !== undefined && b !== undefined ? undefined : a ?? b;
-        if (n.op === "/" || n.op === "%") return b === undefined ? a : undefined;
-        return undefined;
+        if ((n.op === "*" || n.op === "/") && hasVar) return { unit: undefined, hasVar };
+        if (n.op === "*") return { unit: ra.unit !== undefined && rb.unit !== undefined ? undefined : ra.unit ?? rb.unit, hasVar };
+        if (n.op === "/" || n.op === "%") return { unit: rb.unit === undefined ? ra.unit : undefined, hasVar };
+        return { unit: undefined, hasVar };
       }
       case "call": {
         const args = n.args.map(of);
-        if (["round", "floor", "ceil", "abs", "number", "prev"].includes(n.fn)) return args[0];
-        if (["min", "max", "coalesce"].includes(n.fn)) return agree(args, n.fn === "coalesce" ? "choose between" : `take the ${n.fn} of`);
-        if (n.fn === "if") return agree(args.slice(1), "choose between");
+        let hasVar = false;
+        for (let i = 0; i < args.length; i++) if (args[i].hasVar) { hasVar = true; break; }
+        if (n.fn === "round" || n.fn === "floor" || n.fn === "ceil" || n.fn === "abs" || n.fn === "number" || n.fn === "prev") return { unit: args[0]?.unit, hasVar };
+        if (n.fn === "min" || n.fn === "max" || n.fn === "coalesce") return { unit: agree(args.map((a) => a.unit), n.fn === "coalesce" ? "choose between" : `take the ${n.fn} of`), hasVar };
+        if (n.fn === "if") return { unit: agree([args[1]?.unit, args[2]?.unit], "choose between"), hasVar };
         const named = n.args[0];
-        if (n.fn === "field" && named?.k === "lit" && typeof named.v === "string") return unitOf(named.v);
-        return undefined;
+        if (n.fn === "field" && named?.k === "lit" && typeof named.v === "string") return { unit: unitOf(named.v), hasVar };
+        return { unit: undefined, hasVar };
       }
-      default: return undefined;
+      default: return { unit: undefined, hasVar: false };
     }
   };
   try {
-    const unit = of(parse(tokenize(text)));
+    const { unit } = of(p.tree);
     return unit === undefined ? {} : { unit };
   } catch (e) {
     if (e instanceof FormulaError) return { error: e.message };
@@ -303,16 +344,16 @@ export function formulaUnit(text: string, unitOf: (field: string) => string | un
 
 /** The field paths a formula reads as written (`settled.amount`, not `settled`); undefined when it can't be read. */
 export function fieldPaths(text: string): string[] | undefined {
+  const p = getParsed(text);
+  if ("error" in p) return undefined;
   const walk = (n: Node, out: Set<string>): Set<string> => {
     if (n.k === "field") out.add(n.path);
-    for (const k of n.k === "unary" ? [n.a] : n.k === "binary" ? [n.a, n.b] : n.k === "call" ? n.args : []) walk(k, out);
+    else if (n.k === "unary") walk(n.a, out);
+    else if (n.k === "binary") { walk(n.a, out); walk(n.b, out); }
+    else if (n.k === "call") for (let i = 0; i < n.args.length; i++) walk(n.args[i], out);
     return out;
   };
-  try {
-    return [...walk(parse(tokenize(text)), new Set())];
-  } catch {
-    return undefined;
-  }
+  return [...walk(p.tree, new Set())];
 }
 
 function varsIn(n: Node, out: Set<string>): Set<string> {
@@ -332,7 +373,7 @@ function num(v: unknown): number | undefined {
 
 function str(v: unknown): string {
   if (typeof v === "string") return v;
-  if (v instanceof Date) return stampParts(v).date;
+  if (v instanceof Date) return stampDate(v);
   if (v !== null && typeof v === "object") return JSON.stringify(v);
   return String(v);
 }
@@ -376,9 +417,11 @@ const ordered = (test: (c: number) => boolean) => (a: unknown, b: unknown) => {
   return c === undefined ? null : test(c);
 };
 
+const addNum = arithmetic((x, y) => x + y);
+
 const BINARY: Record<string, (a: unknown, b: unknown) => unknown> = {
   "+": (a, b) => {
-    if (typeof a !== "string" && typeof b !== "string") return arithmetic((x, y) => x + y)(a, b);
+    if (typeof a !== "string" && typeof b !== "string") return addNum(a, b);
     if (missing(a) || missing(b)) return null;
     const x = str(a), y = str(b);
     return x.length + y.length > MAX_TEXT ? null : x + y;
@@ -397,26 +440,7 @@ const BINARY: Record<string, (a: unknown, b: unknown) => unknown> = {
 
 const DAY = 86_400_000;
 
-function onNumber(f: (n: number) => number) {
-  return ([x]: unknown[]) => {
-    const n = num(x);
-    return n === undefined ? null : f(n);
-  };
-}
-
-function onText(f: (s: string, ...rest: string[]) => unknown) {
-  return (args: unknown[]) => (args.some(missing) ? null : f(...(args.map(str) as [string, ...string[]])));
-}
-
-/** A date's parts as lived: a stamp saved abroad has the date and hour it had there. */
-function onTime(f: (d: Date) => unknown) {
-  return ([x]: unknown[]) => {
-    const t = wallTime(x);
-    return t === undefined ? null : f(new Date(t));
-  };
-}
-
-function round([x, digits]: unknown[]): unknown {
+function roundVal(x: unknown, digits: unknown): unknown {
   const n = num(x);
   const d = digits === undefined ? 0 : num(digits);
   if (n === undefined || d === undefined) return null;
@@ -426,60 +450,38 @@ function round([x, digits]: unknown[]): unknown {
   return n < 0 ? -r || 0 : r;
 }
 
-function numbersIn(args: unknown[]): number[] {
-  return args.map(num).filter((n): n is number => n !== undefined);
+function daysVal(a: unknown, b: unknown): unknown {
+  const ta = wallTime(a), tb = wallTime(b);
+  if (ta === undefined || tb === undefined) return null;
+  const da = new Date(ta), db = new Date(tb);
+  return (Date.UTC(db.getFullYear(), db.getMonth(), db.getDate()) - Date.UTC(da.getFullYear(), da.getMonth(), da.getDate())) / DAY;
 }
 
-/** Functions that take their arguments' values; if, coalesce, prev, field, today and now are compiled specially. */
-const FUNCTIONS: Record<string, (args: unknown[]) => unknown> = {
-  round,
-  floor: onNumber(Math.floor),
-  ceil: onNumber(Math.ceil),
-  abs: onNumber(Math.abs),
-  // min and max skip missing values, as a spreadsheet does, so a first row's prev() doesn't blank them.
-  min: (args) => { const ns = numbersIn(args); return ns.length ? Math.min(...ns) : null; },
-  max: (args) => { const ns = numbersIn(args); return ns.length ? Math.max(...ns) : null; },
-  number: ([x]) => toNumber(x) ?? null,
-  text: ([x]) => (missing(x) ? null : str(x)),
-  lower: onText((s) => s.toLowerCase()),
-  upper: onText((s) => s.toUpperCase()),
-  trim: onText((s) => s.trim()),
-  len: ([x]) => (missing(x) ? null : Array.isArray(x) ? x.length : str(x).length),
-  contains: ([t, part]) => {
-    if (missing(t) || missing(part)) return null;
-    return Array.isArray(t) ? t.some((v) => equal(v, part)) : str(t).includes(str(part));
-  },
-  startswith: onText((s, part) => s.startsWith(part)),
-  endswith: onText((s, part) => s.endsWith(part)),
-  replace: onText((s, from, to) => {
-    if (from === "") return s;
-    const parts = s.split(from);
-    // Known before the text is made, so it is never made when it would be too long.
-    return s.length + (parts.length - 1) * (to.length - from.length) > MAX_TEXT ? null : parts.join(to);
-  }),
-  date: onTime((d) => stampParts(d).date),
-  year: onTime((d) => d.getFullYear()),
-  month: onTime((d) => d.getMonth() + 1),
-  day: onTime((d) => d.getDate()),
-  weekday: onTime((d) => ((d.getDay() + 6) % 7) + 1),
-  hour: onTime((d) => d.getHours()),
-  days: ([a, b]) => {
-    const ta = wallTime(a), tb = wallTime(b);
-    if (ta === undefined || tb === undefined) return null;
-    const start = (t: number) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
-    return Math.round((start(tb) - start(ta)) / DAY);
-  },
-};
+let cachedNowMs = NaN;
+let cachedNowParts: { at: string; date: string; time: string } | undefined;
+
+function nowParts(now: Date): { at: string; date: string; time: string } {
+  const ms = now.getTime();
+  if (ms !== cachedNowMs || !cachedNowParts) {
+    cachedNowMs = ms;
+    cachedNowParts = stampParts(now);
+  }
+  return cachedNowParts;
+}
 
 // ---- Compiling ---------------------------------------------------------------------------------
 
 function compile(n: Node): Formula {
   switch (n.k) {
     case "lit": { const v = n.v; return () => v; }
-    case "field": { const path = n.path; return (row) => getPath(row, path); }
+    case "field": { const get = compilePath(n.path); return (row) => get(row); }
     case "var": {
       const { name, path } = n;
-      return (_row, env) => getPath(Object.hasOwn(env.vars, name) ? env.vars[name] : undefined, path);
+      const get = path ? compilePath(path) : undefined;
+      return (_row, env) => {
+        const base = Object.hasOwn(env.vars, name) ? env.vars[name] : undefined;
+        return get ? get(base) : base;
+      };
     }
     case "unary": {
       const a = compile(n.a);
@@ -498,29 +500,96 @@ function compile(n: Node): Formula {
 }
 
 function compileCall(fn: string, args: Formula[]): Formula {
+  const [a0, a1, a2] = args;
   switch (fn) {
-    case "if": { const [c, t, e] = args; return (row, env) => (truthy(c(row, env)) ? t(row, env) : e(row, env)); }
+    case "if": return (row, env) => (truthy(a0(row, env)) ? a1(row, env) : a2(row, env));
     case "coalesce":
       return (row, env) => {
-        for (const a of args) {
-          const v = a(row, env);
+        for (let i = 0; i < args.length; i++) {
+          const v = args[i](row, env);
           if (!missing(v)) return v;
         }
         return null;
       };
-    case "prev": {
-      const [a] = args;
-      return (_row, env) => (env.prev ? a(env.prev, { ...env, prev: undefined }) : null);
-    }
-    case "field": {
-      const [a] = args;
-      return (row, env) => { const k = a(row, env); return missing(k) ? null : getPath(row, str(k)); };
-    }
-    case "today": return (_row, env) => stampParts(env.now).date;
-    case "now": return (_row, env) => stampParts(env.now).at;
+    case "prev":
+      return (_row, env) => {
+        const prev = env.prev;
+        if (!prev) return null;
+        env.prev = undefined;
+        try {
+          return a0(prev, env);
+        } finally {
+          env.prev = prev;
+        }
+      };
+    case "field":
+      return (row, env) => { const k = a0(row, env); return missing(k) ? null : getPath(row, str(k)); };
+    case "today": return (_row, env) => nowParts(env.now).date;
+    case "now": return (_row, env) => nowParts(env.now).at;
+    case "round": return a1
+      ? (row, env) => roundVal(a0(row, env), a1(row, env))
+      : (row, env) => roundVal(a0(row, env), undefined);
+    case "floor": return (row, env) => { const n = num(a0(row, env)); return n === undefined ? null : Math.floor(n); };
+    case "ceil": return (row, env) => { const n = num(a0(row, env)); return n === undefined ? null : Math.ceil(n); };
+    case "abs": return (row, env) => { const n = num(a0(row, env)); return n === undefined ? null : Math.abs(n); };
+    case "min":
+      return (row, env) => {
+        let best = Infinity, found = false;
+        for (let i = 0; i < args.length; i++) {
+          const n = num(args[i](row, env));
+          if (n !== undefined) { found = true; if (n < best) best = n; }
+        }
+        return found ? best : null;
+      };
+    case "max":
+      return (row, env) => {
+        let best = -Infinity, found = false;
+        for (let i = 0; i < args.length; i++) {
+          const n = num(args[i](row, env));
+          if (n !== undefined) { found = true; if (n > best) best = n; }
+        }
+        return found ? best : null;
+      };
+    case "number": return (row, env) => toNumber(a0(row, env)) ?? null;
+    case "text": return (row, env) => { const x = a0(row, env); return missing(x) ? null : str(x); };
+    case "lower": return (row, env) => { const x = a0(row, env); return missing(x) ? null : str(x).toLowerCase(); };
+    case "upper": return (row, env) => { const x = a0(row, env); return missing(x) ? null : str(x).toUpperCase(); };
+    case "trim": return (row, env) => { const x = a0(row, env); return missing(x) ? null : str(x).trim(); };
+    case "len": return (row, env) => { const x = a0(row, env); return missing(x) ? null : Array.isArray(x) ? x.length : str(x).length; };
+    case "contains":
+      return (row, env) => {
+        const t = a0(row, env), part = a1(row, env);
+        if (missing(t) || missing(part)) return null;
+        return Array.isArray(t) ? t.some((v) => equal(v, part)) : str(t).includes(str(part));
+      };
+    case "startswith":
+      return (row, env) => {
+        const s = a0(row, env), part = a1(row, env);
+        return missing(s) || missing(part) ? null : str(s).startsWith(str(part));
+      };
+    case "endswith":
+      return (row, env) => {
+        const s = a0(row, env), part = a1(row, env);
+        return missing(s) || missing(part) ? null : str(s).endsWith(str(part));
+      };
+    case "replace":
+      return (row, env) => {
+        const v0 = a0(row, env), v1 = a1(row, env), v2 = a2(row, env);
+        if (missing(v0) || missing(v1) || missing(v2)) return null;
+        const s = str(v0), from = str(v1), to = str(v2);
+        if (from === "") return s;
+        const parts = s.split(from);
+        return s.length + (parts.length - 1) * (to.length - from.length) > MAX_TEXT ? null : parts.join(to);
+      };
+    case "date": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : stampDate(new Date(t)); };
+    case "year": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : new Date(t).getFullYear(); };
+    case "month": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : new Date(t).getMonth() + 1; };
+    case "day": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : new Date(t).getDate(); };
+    case "weekday": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : ((new Date(t).getDay() + 6) % 7) + 1; };
+    case "hour": return (row, env) => { const t = wallTime(a0(row, env)); return t === undefined ? null : new Date(t).getHours(); };
+    case "days": return (row, env) => daysVal(a0(row, env), a1(row, env));
+    default: return () => null;
   }
-  const f = FUNCTIONS[fn];
-  return (row, env) => f(args.map((a) => a(row, env)));
 }
 
 /** What a run gives back: null for missing and non-finite values, and for text longer than MAX_TEXT. */
@@ -535,27 +604,25 @@ function settle(v: unknown): unknown {
  * prev. `vars` lists the `$names` the formula reads. Messages have no location prefix.
  */
 export function compileFormula(text: string, knownVars?: ReadonlySet<string>, noPrev = false): { run: Formula; vars: string[] } | { error: string } {
-  if (text.length > MAX_LENGTH) return { error: `the formula is longer than ${MAX_LENGTH} characters` };
-  let tree: Node;
-  try {
-    tree = parse(tokenize(text));
-  } catch (e) {
-    if (e instanceof FormulaError) return { error: e.message };
-    throw e;
-  }
-  if (noPrev && callsPrev(tree)) return { error: "prev reads the row before, and a row being saved has none" };
-  const vars = [...varsIn(tree, new Set())];
-  const unknown = knownVars && vars.find((v) => !knownVars.has(v));
-  if (unknown) return { error: `$${unknown} isn't an input or param` };
-  const f = compile(tree);
-  const run: Formula = (row, env) => {
-    try {
-      return settle(f(row, env));
-    } catch {
-      return null;
+  const p = getParsed(text);
+  if ("error" in p) return p;
+  if (noPrev && p.hasPrev) return { error: "prev reads the row before, and a row being saved has none" };
+  if (knownVars) {
+    for (let i = 0; i < p.vars.length; i++) {
+      if (!knownVars.has(p.vars[i])) return { error: `$${p.vars[i]} isn't an input or param` };
     }
-  };
-  return { run, vars };
+  }
+  if (!p.run) {
+    const f = compile(p.tree);
+    p.run = (row, env) => {
+      try {
+        return settle(f(row, env));
+      } catch {
+        return null;
+      }
+    };
+  }
+  return { run: p.run, vars: p.vars };
 }
 
 /** Check-time problems with a `compute` map, as `compute.<name>: <problem>`. */
@@ -593,16 +660,28 @@ export function compileCompute(compute: Record<string, string | number>, vars: R
     const f = compileFormula(String(text));
     if ("run" in f) columns.push([name, f.run]);
   }
+  const colLen = columns.length;
+  const env: FormulaEnv = { prev: undefined, vars, now };
   const add = (source: Row, prev: Row | undefined): Row => {
     const row = copyRow(source);
-    const env: FormulaEnv = { prev, vars, now };
-    for (const [name, run] of columns) row[name] = run(row, env);
+    env.prev = prev;
+    for (let j = 0; j < colLen; j++) {
+      const [name, run] = columns[j];
+      row[name] = run(row, env);
+    }
     return row;
   };
   return (data) => {
     if (isRow(data)) return add(data, undefined);
     if (!Array.isArray(data)) return data;
+    const n = data.length;
+    const out = new Array<unknown>(n);
     let prev: Row | undefined;
-    return (data as unknown[]).map((r) => (isRow(r) ? (prev = add(r, prev)) : r));
+    for (let i = 0; i < n; i++) {
+      const r: unknown = data[i];
+      out[i] = isRow(r) ? (prev = add(r, prev)) : r;
+    }
+    env.prev = undefined;
+    return out;
   };
 }

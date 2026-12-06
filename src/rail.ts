@@ -5,6 +5,7 @@
  * reaches on past now, a mark at each what-if row, and the handle picks a day still to come.
  */
 import { describeChange, doneAt, type Entry } from "./activity.ts";
+import { localeDate } from "./format.ts";
 import { DAY } from "./time.ts";
 
 /** How many days the rail spans, today included. */
@@ -55,9 +56,11 @@ export function dayDate(t: number): string {
   return `${DAYS[new Date(t).getDay()]} ${shortDate(t)}`;
 }
 
+const CLOCK_HM: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+
 /** `8:51 AM`, or however the person's locale writes the time of day. */
 export function clock(t: number): string {
-  return new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return localeDate(t, "rail:hm", CLOCK_HM);
 }
 
 /** Today, Yesterday, a weekday within the last six days, else `Wed Nov 11`. */
@@ -90,15 +93,22 @@ export function pct(m: RailModel, t: number): number {
   return Math.round(Math.max(0, Math.min(100, p)) * 1000) / 1000;
 }
 
+/** Index of the first tick with `tick.at > t` (upper bound). */
+function upperBound(ticks: readonly Tick[], t: number): number {
+  let lo = 0, hi = ticks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (ticks[mid].at <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** The time a drag to `t` shows: the last change at or before it, the window's start before any, or now (undefined) at the track's end. */
 export function snap(m: RailModel, t: number): number | undefined {
   if (pct(m, t) >= NOW_FROM * 100) return undefined;
-  let best = m.start;
-  for (const tick of m.ticks) {
-    if (tick.at > t) break;
-    best = tick.at;
-  }
-  return best;
+  const idx = upperBound(m.ticks, t);
+  return idx > 0 ? m.ticks[idx - 1].at : m.start;
 }
 
 /**
@@ -208,6 +218,9 @@ export class TimeRail {
   private hover: Tick | undefined;
   private dragging = false;
   private timer: number | undefined;
+  private trackRect: DOMRect | undefined;
+  private lastCut = -1;
+  private lastHoverEl: HTMLElement | undefined;
   private metaFor = "";
   private show: (at: number | undefined) => void;
   /** Shown ahead: the what-if rows' times, marked on the track, and how to show the app at another time still to come. */
@@ -341,7 +354,7 @@ export class TimeRail {
   }
 
   private timeAt(x: number): number {
-    const r = this.track.getBoundingClientRect();
+    const r = this.trackRect ?? this.track.getBoundingClientRect();
     const k = r.width ? (x - r.left) / r.width : 1;
     return this.model.start + k * ((this.model.end ?? this.model.now) - this.model.start);
   }
@@ -352,9 +365,11 @@ export class TimeRail {
 
   private listen(): void {
     const track = this.track;
+    track.addEventListener("pointerenter", () => { this.trackRect = track.getBoundingClientRect(); });
     track.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
       track.setPointerCapture(e.pointerId);
+      this.trackRect = track.getBoundingClientRect();
       this.dragging = true;
       this.hover = undefined;
       this.cancel();
@@ -369,15 +384,19 @@ export class TimeRail {
         this.paint();
         return;
       }
+      const ticks = this.model.ticks;
+      if (!ticks.length) return;
       const t = this.timeAt(e.clientX);
+      const hi = upperBound(ticks, t);
       let near: Tick | undefined;
       let best = Infinity;
-      for (const tick of this.model.ticks) {
-        const d = Math.abs(tick.at - t);
-        if (d <= best) {
-          best = d;
-          near = tick;
-        }
+      if (hi > 0) {
+        const d = Math.abs(ticks[hi - 1].at - t);
+        if (d <= best) { best = d; near = ticks[hi - 1]; }
+      }
+      if (hi < ticks.length) {
+        const d = Math.abs(ticks[hi].at - t);
+        if (d <= best) { best = d; near = ticks[hi]; }
       }
       const hover = best < ((this.model.end ?? this.model.now) - this.model.start) * 0.012 ? near : undefined;
       if (hover === this.hover) return;
@@ -387,6 +406,7 @@ export class TimeRail {
     const end = (cancelled: boolean) => {
       if (!this.dragging) return;
       this.dragging = false;
+      this.trackRect = undefined;
       this.el.classList.remove("is-dragging");
       if (cancelled) this.at = this.shown;
       this.commit();
@@ -394,6 +414,7 @@ export class TimeRail {
     track.addEventListener("pointerup", () => end(false));
     track.addEventListener("pointercancel", () => end(true));
     track.addEventListener("pointerleave", () => {
+      if (!this.dragging) this.trackRect = undefined;
       if (this.dragging || !this.hover) return;
       this.hover = undefined;
       this.paint();
@@ -407,19 +428,29 @@ export class TimeRail {
 
   private drawTicks(): void {
     for (const t of this.ticks) t.el.remove();
+    for (const m of this.marks) m.remove();
+    const doc = this.track.ownerDocument;
+    const frag = doc.createDocumentFragment();
     this.ticks = this.model.ticks.map((tick) => {
-      const el = this.track.createEl("i", { cls: "gz-rail-tick" });
-      this.track.insertBefore(el, this.handle);
+      const el = doc.createElement("i");
+      el.className = "gz-rail-tick";
       el.style.left = `${pct(this.model, tick.at)}%`;
+      frag.appendChild(el);
       return { tick, el };
     });
-    for (const m of this.marks) m.remove();
-    this.marks = (this.forward?.marks ?? []).filter((t) => t > this.model.now && t <= (this.model.end ?? this.model.now)).map((t) => {
-      const el = this.track.createEl("i", { cls: "gz-rail-tick gz-rail-mark" });
-      this.track.insertBefore(el, this.handle);
+    const end = this.model.end ?? this.model.now;
+    this.marks = [];
+    for (const t of this.forward?.marks ?? []) {
+      if (t <= this.model.now || t > end) continue;
+      const el = doc.createElement("i");
+      el.className = "gz-rail-tick gz-rail-mark";
       el.style.left = `${pct(this.model, t)}%`;
-      return el;
-    });
+      frag.appendChild(el);
+      this.marks.push(el);
+    }
+    this.track.insertBefore(frag, this.handle);
+    this.lastCut = -1;
+    this.lastHoverEl = undefined;
     this.scale.empty();
     const scale = this.forward ? [{ text: shortDate(this.model.start), at: this.model.start }, { text: "Today", at: this.model.now }, { text: shortDate(this.model.end!), at: this.model.end! }] : railScale(this.model);
     for (const s of scale) this.scale.createSpan({ text: s.text }).style.left = `${pct(this.model, s.at)}%`;
@@ -435,9 +466,20 @@ export class TimeRail {
     const label = ahead ? aheadLabel(at, m.now) : railLabel(at, m.now);
     this.label.setText(this.hover ? tickLabel(this.hover) : label);
     const cur = at ?? m.now;
-    for (const { tick, el } of this.ticks) {
-      el.classList.toggle("is-later", tick.at > cur);
-      el.classList.toggle("is-hover", tick === this.hover);
+    const cut = upperBound(m.ticks, cur);
+    if (this.lastCut < 0) {
+      for (let i = 0; i < this.ticks.length; i++) this.ticks[i].el.classList.toggle("is-later", i >= cut);
+    } else if (cut < this.lastCut) {
+      for (let i = cut; i < this.lastCut; i++) this.ticks[i].el.classList.add("is-later");
+    } else if (cut > this.lastCut) {
+      for (let i = this.lastCut; i < cut; i++) this.ticks[i].el.classList.remove("is-later");
+    }
+    this.lastCut = cut;
+    const nextHoverEl = this.hover ? this.ticks.find((t) => t.tick === this.hover)?.el : undefined;
+    if (nextHoverEl !== this.lastHoverEl) {
+      this.lastHoverEl?.classList.remove("is-hover");
+      nextHoverEl?.classList.add("is-hover");
+      this.lastHoverEl = nextHoverEl;
     }
     this.handle.style.left = `${pct(m, cur)}%`;
     this.track.setAttr("aria-valuenow", Math.round(pct(m, cur)));

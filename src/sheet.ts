@@ -10,7 +10,7 @@
 import { getPath, toNumber, type Row } from "./data.ts";
 import type { Explanation } from "./explain.ts";
 import { drawParts, howWords } from "./explain-view.ts";
-import { display, labelOf } from "./format.ts";
+import { display, labelOf, localeDate } from "./format.ts";
 import { stableJson } from "./hash.ts";
 import { SHEET_PAD, sheetWidth } from "./layout.ts";
 import { rowIdOf } from "./ledger-store.ts";
@@ -173,6 +173,11 @@ export class Sheet {
   refresh(o: Opened): void {
     const s = this.shown;
     if (!s) return;
+    if (o.p === s.p && o.pick.row === s.pick.row && o.behind === s.behind && o.ctx === s.ctx) {
+      s.pick = o.pick;
+      s.explain = o.explain;
+      return;
+    }
     if (shapeOf(o) !== s.shape) return this.draw(o);
     Object.assign(s, { p: o.p, ctx: o.ctx, pick: o.pick, behind: o.behind, explain: o.explain });
     for (const show of s.fields) show(o.pick.row);
@@ -511,14 +516,20 @@ export function xText(p: Panel, row: Row, now: Date): string | undefined {
   return t === undefined ? display(p, x, v, now, "text") : periodText(t, p.view === "calendar" ? "day" : p.per, now);
 }
 
+const SHEET_MY: Intl.DateTimeFormatOptions = { month: "long", year: "numeric" };
+const SHEET_MD: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const SHEET_MDY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+const SHEET_WMD: Intl.DateTimeFormatOptions = { weekday: "long", month: "short", day: "numeric" };
+const SHEET_WMDY: Intl.DateTimeFormatOptions = { weekday: "long", month: "short", day: "numeric", year: "numeric" };
+
 /** A day as "Friday, Nov 20", a week as "Week of Nov 16", a month as "November 2026"; another year's day or week says its year. */
 function periodText(t: number, per: string | undefined, now: Date): string {
   const d = new Date(t);
-  const year = d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" as const };
+  const sameYear = d.getFullYear() === now.getFullYear();
   if (per === "year") return String(d.getFullYear());
-  if (per === "month") return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-  if (per === "week") return `Week of ${d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...year })}`;
-  return d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", ...year });
+  if (per === "month") return localeDate(d, "sh:my", SHEET_MY);
+  if (per === "week") return `Week of ${sameYear ? localeDate(d, "sh:md", SHEET_MD) : localeDate(d, "sh:mdy", SHEET_MDY)}`;
+  return sameYear ? localeDate(d, "sh:wmd", SHEET_WMD) : localeDate(d, "sh:wmdy", SHEET_WMDY);
 }
 
 /** What the sheet says under the title: the panel's detail filled in, else for a day, bar, slice or dot its value as the panel shows it. */

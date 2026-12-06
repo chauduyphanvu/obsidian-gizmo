@@ -28,19 +28,34 @@ function headLines(editor: Editor): string[] {
  * nothing is fetched.
  */
 class KeySuggest extends EditorSuggest<Suggestion> {
+  private last: { path: string; line: number; ch: number; count: number; lineText: string; result: ReturnType<typeof suggestionsAt> } | undefined;
+
   onTrigger(cursor: EditorPosition, editor: Editor, file: TFile | null): EditorSuggestTriggerInfo | null {
     const found = this.at(headLines(editor), cursor, file);
     return found ? { start: found.from, end: cursor, query: found.prefix } : null;
   }
 
   getSuggestions(context: EditorSuggestContext): Suggestion[] {
+    const path = context.file?.path ?? "";
+    const lineText = context.editor.getLine(context.end.line);
+    if (
+      this.last
+      && this.last.path === path
+      && this.last.line === context.end.line
+      && this.last.ch === context.end.ch
+      && this.last.lineText === lineText
+    ) {
+      return this.last.result?.suggestions ?? [];
+    }
     return this.at(headLines(context.editor), context.end, context.file)?.suggestions ?? [];
   }
 
   /** What to offer at the cursor; the keys as typed are read as YAML, or as Obsidian last read them while they aren't YAML yet. */
   private at(lines: string[], cursor: EditorPosition, file: TFile | null) {
     const keys = () => frontmatterOf(lines.join("\n"), parseYaml) ?? (file ? this.app.metadataCache.getFileCache(file)?.frontmatter : undefined);
-    return suggestionsAt(lines, cursor.line, cursor.ch, keys);
+    const result = suggestionsAt(lines, cursor.line, cursor.ch, keys);
+    this.last = { path: file?.path ?? "", line: cursor.line, ch: cursor.ch, count: lines.length, lineText: lines[cursor.line] ?? "", result };
+    return result;
   }
 
   renderSuggestion(suggestion: Suggestion, el: HTMLElement): void {

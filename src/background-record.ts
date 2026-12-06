@@ -30,6 +30,8 @@ export class Recorder {
   private sampling = new Set<string>();
   /** Problems already told this session. */
   private told = new Set<string>();
+  /** Last observed sample timestamp per job, keyed by ledger version to skip reading unchanged lists. */
+  private lastAt = new Map<string, { version: number; at: number }>();
 
   constructor(env: BackgroundEnv, evaluate: Background["evaluate"], say: (message: string) => void) {
     this.env = env;
@@ -49,11 +51,20 @@ export class Recorder {
     this.sampling.add(key);
     try {
       const now = this.env.now();
+      const nowMs = now.getTime();
+      const ledger = this.env.data.ledger;
+      if (ledger) {
+        const cached = this.lastAt.get(key);
+        if (cached && cached.version === ledger.version(entry.dataPath) && nowMs - cached.at < job.everyMs) return;
+      }
       // The newest sample any device took counts, whichever device took it.
       const deps = this.env.actionDeps(entry.path, entry.dataPath);
-      const kept = this.env.data.ledger ? await storeOf(deps).rows(job.list) : resolveList(job.list, this.env.frontmatter(entry.dataPath), this.env.frontmatter(entry.path) ?? {});
+      const kept = ledger ? await storeOf(deps).rows(job.list) : resolveList(job.list, this.env.frontmatter(entry.dataPath), this.env.frontmatter(entry.path) ?? {});
       const last = lastSample(kept);
-      if (last !== undefined && now.getTime() - last < job.everyMs) return;
+      if (last !== undefined) {
+        if (ledger) this.lastAt.set(key, { version: ledger.version(entry.dataPath), at: last });
+        if (nowMs - last < job.everyMs) return;
+      }
       const r = await this.evaluate(entry.path, entry.spec.recorded[job.block], true);
       if (!("panel" in r)) return;
       const row = oneRow(r.rows);
@@ -64,10 +75,16 @@ export class Recorder {
       const refused = refusal(entry.spec.expect, job.list, sample, now);
       if (refused) return this.problem(entry, `data.${job.block}: not recorded: ${refused}`, opened);
       // One id per interval: two devices sampling the same interval keep one row.
-      await storeOf(deps).add(job.list, sample, { cap: MAX_SAMPLES, id: ledgerRowId(`sample\n${entry.path}\n${job.list}\n${Math.floor(now.getTime() / job.everyMs)}`) });
+      await storeOf(deps).add(job.list, sample, { cap: MAX_SAMPLES, id: ledgerRowId(`sample\n${entry.path}\n${job.list}\n${Math.floor(nowMs / job.everyMs)}`) });
+      if (ledger) this.lastAt.set(key, { version: ledger.version(entry.dataPath), at: nowMs });
     } finally {
       this.sampling.delete(key);
     }
+  }
+
+  clear(): void {
+    this.told.clear();
+    this.lastAt.clear();
   }
 
   /** A problem only data can show: told once a session, and again whenever the app is opened. */

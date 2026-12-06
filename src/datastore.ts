@@ -179,18 +179,23 @@ export function frontmatterStore(
         const touched = new Set<string>();
         const done: BatchDone[] = [];
         // The ids of each list's rows, as they stand once the batch's adds with ids are in.
-        const seeded = new Map<string, string[]>();
+        const seeded = new Map<string, { list: string[]; set: Set<string> }>();
         for (const e of edits) {
           const l = listOf(e.list);
           if (e.op === "add") {
             if (e.id !== undefined) {
-              const ids = seeded.get(e.list) ?? idsIn(fm, e.list);
-              seeded.set(e.list, ids);
-              if (ids.includes(e.id) || (e.was !== undefined && ids.includes(e.was))) {
+              let s = seeded.get(e.list);
+              if (!s) {
+                const arr = idsIn(fm, e.list);
+                s = { list: arr, set: new Set(arr) };
+                seeded.set(e.list, s);
+              }
+              if (s.set.has(e.id) || (e.was !== undefined && s.set.has(e.was))) {
                 done.push({ row: e.row, already: "there" });
                 continue;
               }
-              ids.push(e.id);
+              s.list.push(e.id);
+              s.set.add(e.id);
             }
             l.added.push(e.row);
             done.push({ row: e.row });
@@ -208,12 +213,14 @@ export function frontmatterStore(
             done.push({ row: l.places[at!] as Row });
           } else {
             // Its place as the list reads at this point of the batch, which putting it back needs.
-            done.push({ row: stored as Row, index: l.places.slice(0, at).filter((r) => r !== undefined).length });
+            let idx = 0;
+            for (let k = 0; k < at!; k++) if (l.places[k] !== undefined) idx++;
+            done.push({ row: stored as Row, index: idx });
             l.places[at!] = undefined;
           }
         }
         for (const [name, l] of lists) fm[name] = [...l.places.filter((r) => r !== undefined), ...l.added];
-        for (const [name, ids] of seeded) keepIds(fm, name, ids);
+        for (const [name, s] of seeded) keepIds(fm, name, s.list);
         result = done;
       });
       return result;
@@ -263,7 +270,7 @@ export function ledgerStore(ledger: Ledger, dataPath: string, appFm: () => Recor
       if (opts?.id) {
         const state = await ledger.state(dataPath, appFm());
         // A row another run already added under this id stays as it is.
-        if (state.lists.get(list)?.rows.some((r) => rowIdOf(r) === id)) return { already: true, id };
+        if (state.rowById(list, id) !== undefined) return { already: true, id };
         // One added before and then undone or deleted stays out: another add of it would change nothing.
         if (state.gone(list, id)) return { already: true, gone: true, id };
       }
@@ -271,16 +278,16 @@ export function ledgerStore(ledger: Ledger, dataPath: string, appFm: () => Recor
       return { event, id };
     },
     async set(list, ref, field, value) {
-      const rows = (await ledger.state(dataPath, appFm())).lists.get(list)?.rows ?? [];
-      const row = rows.find((r) => rowIdOf(r) === ref.id);
+      const state = await ledger.state(dataPath, appFm());
+      const row = ref.id !== undefined ? state.rowById(list, ref.id) : undefined;
       if (!ref.id || !row) return { refused: "gone" };
       // Written from what was shown: when another device changed it meanwhile, both are kept as a conflict.
       const [event] = await ledger.write(dataPath, [{ op: "set", l: list, row: ref.id, f: field, v: value, from: ref.shown[field] }]);
       return { row: { ...row, [field]: value }, event };
     },
     async delete(list, ref) {
-      const rows = (await ledger.state(dataPath, appFm())).lists.get(list)?.rows ?? [];
-      const row = rows.find((r) => rowIdOf(r) === ref.id);
+      const state = await ledger.state(dataPath, appFm());
+      const row = ref.id !== undefined ? state.rowById(list, ref.id) : undefined;
       if (!ref.id || !row) return { refused: "gone" };
       // Undoing this event puts the row back under its id, so edits made elsewhere still find it.
       const [event] = await ledger.write(dataPath, [{ op: "del", l: list, row: ref.id }]);

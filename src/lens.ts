@@ -35,12 +35,13 @@ export function registerLenses(plugin: GizmoPlugin): LensIndex {
     stacks.delete(view);
   };
 
-  const sync = () => {
+  const sync = (onlyPath?: string) => {
     const views = new Set<MarkdownView>();
     app.workspace.iterateAllLeaves((leaf) => { if (leaf.view instanceof MarkdownView) views.add(leaf.view); });
     for (const [view, stack] of stacks) if (!views.has(view)) drop(view, stack);
     for (const view of views) {
       const path = view.file?.path;
+      if (onlyPath !== undefined && path !== onlyPath) continue;
       let stack = stacks.get(view);
       if (!stack) {
         if (!path || index.lensesFor(path).length === 0) continue;
@@ -54,17 +55,18 @@ export function registerLenses(plugin: GizmoPlugin): LensIndex {
     }
   };
 
-  app.workspace.onLayoutReady(sync);
-  plugin.registerEvent(app.workspace.on("file-open", sync));
-  plugin.registerEvent(app.workspace.on("layout-change", sync));
+  app.workspace.onLayoutReady(() => sync());
+  plugin.registerEvent(app.workspace.on("file-open", () => sync()));
+  plugin.registerEvent(app.workspace.on("layout-change", () => sync()));
   plugin.registerEvent(app.workspace.on("active-leaf-change", () => {
     sync();
-    for (const stack of stacks.values()) stack.recheck();
   }));
   // Registered after the plugin's own handlers, so the data layer already knows the change.
   plugin.registerEvent(app.metadataCache.on("changed", (file) => {
+    const before = index.scopeOf(file.path);
     index.changed(file.path);
-    sync();
+    const after = index.scopeOf(file.path);
+    sync(before !== after ? undefined : file.path);
   }));
   plugin.registerEvent(app.vault.on("delete", (file) => {
     if (file instanceof TFile) index.deleted(file.path);

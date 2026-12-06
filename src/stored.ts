@@ -28,7 +28,17 @@ export interface StoredData {
 /** The settings kept as maps of entries, merged entry by entry; anything else is merged as one value. */
 const MAPS = ["grants", "folded", "linkKeys", "answerTo", "captureKeys", "leftAlone", "writers"] as const;
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!same(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
 /**
  * One value changed on either side since `base`: the side that changed it wins; when both did, this
@@ -109,6 +119,7 @@ export class SettingsFile {
   private settingsBase: StoredData = { grants: {} };
   /** Saves and reloads of data.json, one after another. */
   private settingsQueue: Promise<unknown> = Promise.resolve();
+  private pendingSave: Promise<void> | undefined;
 
   constructor(io: SettingsIO) {
     this.io = io;
@@ -134,7 +145,9 @@ export class SettingsFile {
    * over what is on disk now, entry by entry, so what another device saved meanwhile isn't lost.
    */
   save(): Promise<void> {
-    return this.queueSettings(async () => {
+    if (this.pendingSave) return this.pendingSave;
+    const p = this.queueSettings(async () => {
+      this.pendingSave = undefined;
       const local = structuredClone(this.data);
       const merged = mergeSettings(this.settingsBase, await this.readSettings(), local);
       await this.io.save(merged);
@@ -142,6 +155,8 @@ export class SettingsFile {
       // What changed here while this was written stays; what came from disk comes in.
       this.data = mergeSettings(local, merged, this.data);
     });
+    this.pendingSave = p;
+    return p;
   }
 
   /** data.json as it is on disk; one that can't be read (a sync caught mid-write) counts as unchanged since last read. */

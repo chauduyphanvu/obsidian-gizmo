@@ -112,6 +112,8 @@ export class Shortcuts {
   private commands = "";
   /** When each `then` ran in the last hour, by source app and target shortcut; and each shortcut's link runs. */
   private runs = new Map<string, number[]>();
+  /** Cached capture index, invalidated when apps change. */
+  private cachedCapture: CaptureIndex | undefined;
   /** A link without its key is waiting for the person's answer. */
   private asking = false;
 
@@ -128,7 +130,19 @@ export class Shortcuts {
 
   /** The names a capture line can start with, from every app's shortcuts. */
   captureIndex(): CaptureIndex {
-    return captureTargets(this.apps.values());
+    return (this.cachedCapture ??= captureTargets(this.apps.values()));
+  }
+
+  /** Drops the cached capture index after the app map changes. */
+  invalidateCaptureIndex(): void {
+    this.cachedCapture = undefined;
+  }
+
+  /** Clears cached state when the background stops. */
+  clear(): void {
+    this.cachedCapture = undefined;
+    this.runs.clear();
+    this.commands = "";
   }
 
   /** What a capture line would run and, worked out by a dry run, what that would change and tell. */

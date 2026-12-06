@@ -20,16 +20,63 @@ export function copyRow(row: Row): Row {
   return out;
 }
 
+const INT_PART = /^-?\d+$/;
+
+/** Pre-compiles a dotted path getter so hot loops never re-split or re-regex per row. */
+export function compilePath(path: string | undefined): (data: unknown) => unknown {
+  if (!path) return (data) => data;
+  if (!path.includes(".")) {
+    const idx = INT_PART.test(path) ? Number(path) : undefined;
+    if (idx !== undefined) {
+      return (data) => {
+        if (data === null || data === undefined) return undefined;
+        if (Array.isArray(data)) return (data as unknown[])[idx < 0 ? data.length + idx : idx];
+        return typeof data === "object" ? (data as Row)[path] : undefined;
+      };
+    }
+    return (data) => (data !== null && typeof data === "object" && !Array.isArray(data) ? (data as Row)[path] : undefined);
+  }
+  const parts = path.split(".");
+  const indices = parts.map((p) => (INT_PART.test(p) ? Number(p) : undefined));
+  return (data) => {
+    if (data !== null && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, path)) {
+      return (data as Row)[path];
+    }
+    let cur: unknown = data;
+    for (let j = 0; j < parts.length; j++) {
+      if (cur === null || cur === undefined) return undefined;
+      const idx = indices[j];
+      if (idx !== undefined && Array.isArray(cur)) {
+        cur = cur[idx < 0 ? cur.length + idx : idx];
+      } else if (typeof cur === "object") {
+        cur = (cur as Row)[parts[j]];
+      } else {
+        return undefined;
+      }
+    }
+    return cur;
+  };
+}
+
 export function getPath(data: unknown, path: string | undefined): unknown {
   if (!path) return data;
   // A key that itself contains dots ("Adj. Close", or a total stored under its field's path) wins.
   if (data !== null && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, path)) {
     return (data as Row)[path];
   }
+  if (!path.includes(".")) {
+    if (Array.isArray(data) && INT_PART.test(path)) {
+      const i = Number(path);
+      return data[i < 0 ? data.length + i : i];
+    }
+    return data !== null && typeof data === "object" ? (data as Row)[path] : undefined;
+  }
   let cur: unknown = data;
-  for (const part of path.split(".")) {
+  const parts = path.split(".");
+  for (let j = 0; j < parts.length; j++) {
     if (cur === null || cur === undefined) return undefined;
-    if (Array.isArray(cur) && /^-?\d+$/.test(part)) {
+    const part = parts[j];
+    if (Array.isArray(cur) && INT_PART.test(part)) {
       const i = Number(part);
       cur = cur[i < 0 ? cur.length + i : i];
     } else if (typeof cur === "object") {
@@ -43,8 +90,12 @@ export function getPath(data: unknown, path: string | undefined): unknown {
 
 export function toNumber(v: unknown): number | undefined {
   if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
-  if (typeof v === "string" && v.trim() !== "") {
-    const n = Number(v.replace(/,/g, ""));
+  if (typeof v === "string") {
+    const len = v.length;
+    if (len === 0) return undefined;
+    const trimmed = v.charCodeAt(0) <= 32 || v.charCodeAt(len - 1) <= 32 ? v.trim() : v;
+    if (trimmed.length === 0) return undefined;
+    const n = Number(trimmed.includes(",") ? trimmed.replace(/,/g, "") : trimmed);
     return Number.isFinite(n) ? n : undefined;
   }
   if (typeof v === "boolean") return v ? 1 : 0;
@@ -67,18 +118,20 @@ export interface Point { x: unknown; y: number }
 export function seriesOf(data: unknown, x: string, y: string): Point[] {
   const xs = getPath(data, x);
   const ys = getPath(data, y);
-  let points: { x: unknown; y: unknown }[];
-  if (Array.isArray(xs) && Array.isArray(ys)) {
-    points = (xs as unknown[]).map((xv, i) => ({ x: xv, y: (ys as unknown[])[i] }));
-  } else if (Array.isArray(data)) {
-    points = data.map((row) => ({ x: getPath(row, x), y: getPath(row, y) }));
-  } else {
-    points = [];
-  }
   const out: Point[] = [];
-  for (const p of points) {
-    const n = toNumber(p.y);
-    if (n !== undefined) out.push({ x: p.x, y: n });
+  if (Array.isArray(xs) && Array.isArray(ys)) {
+    for (let i = 0; i < xs.length; i++) {
+      const n = toNumber(ys[i]);
+      if (n !== undefined) out.push({ x: xs[i], y: n });
+    }
+  } else if (Array.isArray(data)) {
+    const getX = compilePath(x);
+    const getY = compilePath(y);
+    for (let i = 0; i < data.length; i++) {
+      const row: unknown = data[i];
+      const n = toNumber(getY(row));
+      if (n !== undefined) out.push({ x: getX(row), y: n });
+    }
   }
   return out;
 }
@@ -131,15 +184,27 @@ export function matches(value: unknown, cond: string | number | boolean, now: Da
 }
 
 export function compileWhere(where: NonNullable<Panel["where"]>, now: Date): (row: unknown) => boolean {
-  const tests = Object.entries(where).map(([path, cond]) => [path, compileCondition(cond, now)] as const);
-  return (row) => tests.every(([path, test]) => test(getPath(row, path)));
+  const entries = Object.entries(where);
+  if (entries.length === 1) {
+    const get0 = compilePath(entries[0][0]);
+    const test0 = compileCondition(entries[0][1], now);
+    return (row) => test0(get0(row));
+  }
+  const getters = entries.map(([path]) => compilePath(path));
+  const tests = entries.map(([, cond]) => compileCondition(cond, now));
+  return (row) => {
+    for (let i = 0; i < tests.length; i++) {
+      if (!tests[i](getters[i](row))) return false;
+    }
+    return true;
+  };
 }
 
 export function filterRows(rows: unknown[], where: Panel["where"], now: Date): unknown[] {
   return where ? rows.filter(compileWhere(where, now)) : rows;
 }
 
-function sortKey(v: unknown): number | string {
+export function sortKey(v: unknown): number | string {
   return toTime(v) ?? toNumber(v) ?? (v === undefined || v === null ? "" : textOf(v).toLowerCase());
 }
 
@@ -147,13 +212,20 @@ function sortKey(v: unknown): number | string {
 export function sortRows(rows: unknown[], sort: string | undefined): unknown[] {
   if (!sort) return rows;
   const desc = sort.startsWith("-");
-  const path = desc ? sort.slice(1) : sort;
-  const keyed = rows.map((row) => ({ row, key: sortKey(getPath(row, path)) }));
+  const get = compilePath(desc ? sort.slice(1) : sort);
+  const n = rows.length;
+  const keyed = new Array<{ row: unknown; key: number | string }>(n);
+  for (let i = 0; i < n; i++) {
+    const row = rows[i];
+    keyed[i] = { row, key: sortKey(get(row)) };
+  }
   keyed.sort((a, b) => {
     const cmp = a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     return desc ? -cmp : cmp;
   });
-  return keyed.map((k) => k.row);
+  const out = new Array<unknown>(n);
+  for (let i = 0; i < n; i++) out[i] = keyed[i].row;
+  return out;
 }
 
 /**
@@ -161,18 +233,38 @@ export function sortRows(rows: unknown[], sort: string | undefined): unknown[] {
  * no rows is 0, but rows that all lack the field have no sum: that is more likely a typo than a zero.
  */
 export function aggregate(rows: unknown[], field: string | undefined, agg: Agg, of?: (row: unknown) => boolean): unknown {
-  if (agg === "count") return rows.length;
-  if (agg === "sum" && rows.length === 0) return 0;
-  if (agg === "share") return rows.length ? rows.filter(of ?? (() => false)).length / rows.length : undefined;
-  const values = rows.map((r) => getPath(r, field));
-  if (agg === "first") return values[0];
-  if (agg === "last") return values[values.length - 1];
-  const nums = values.map(toNumber).filter((n): n is number => n !== undefined);
-  if (nums.length === 0) return undefined;
-  if (agg === "sum") return nums.reduce((a, b) => a + b, 0);
-  if (agg === "avg") return nums.reduce((a, b) => a + b, 0) / nums.length;
-  const [min, max] = extent(nums);
-  return agg === "min" ? min : max;
+  const n = rows.length;
+  if (agg === "count") return n;
+  if (agg === "sum" && n === 0) return 0;
+  if (agg === "share") {
+    if (n === 0) return undefined;
+    if (!of) return 0;
+    let hits = 0;
+    for (let i = 0; i < n; i++) if (of(rows[i])) hits++;
+    return hits / n;
+  }
+  if (n === 0) return undefined;
+  if (agg === "first") return getPath(rows[0], field);
+  if (agg === "last") return getPath(rows[n - 1], field);
+  const get = compilePath(field);
+  if (agg === "sum" || agg === "avg") {
+    let total = 0, count = 0;
+    for (let i = 0; i < n; i++) {
+      const v = toNumber(get(rows[i]));
+      if (v !== undefined) { total += v; count++; }
+    }
+    return count === 0 ? undefined : agg === "sum" ? total : total / count;
+  }
+  let best = agg === "min" ? Infinity : -Infinity;
+  let found = false;
+  for (let i = 0; i < n; i++) {
+    const v = toNumber(get(rows[i]));
+    if (v !== undefined) {
+      found = true;
+      if (agg === "min" ? v < best : v > best) best = v;
+    }
+  }
+  return found ? best : undefined;
 }
 
 /** Min and max without spreading, which overflows the call stack on very long arrays. */
@@ -242,32 +334,74 @@ export function fillTemplate(template: string, ctx: unknown, decimals?: number):
 }
 
 export function parseCSV(text: string): Row[] {
+  const len = text.length;
+  if (len === 0) return [];
   const lines: string[][] = [];
-  let field = "", row: string[] = [], quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+  let hasContent = false;
+  let segStart = 0;
+
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
     if (quoted) {
-      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
-      else if (ch === '"') quoted = false;
-      else field += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ",") { row.push(field); field = ""; }
-    else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i++;
-      row.push(field); field = "";
-      if (row.some((c) => c !== "")) lines.push(row);
+      if (code === 34) { // '"'
+        if (i > segStart) field += text.slice(segStart, i);
+        if (i + 1 < len && text.charCodeAt(i + 1) === 34) {
+          field += '"';
+          i++;
+          segStart = i + 1;
+        } else {
+          quoted = false;
+          segStart = i + 1;
+        }
+      }
+    } else if (code === 34) { // '"'
+      if (i > segStart) field += text.slice(segStart, i);
+      quoted = true;
+      segStart = i + 1;
+    } else if (code === 44) { // ','
+      const val = field.length === 0 ? text.slice(segStart, i) : field + text.slice(segStart, i);
+      if (val.length !== 0) hasContent = true;
+      row.push(val);
+      field = "";
+      segStart = i + 1;
+    } else if (code === 10 || code === 13) { // '\n' | '\r'
+      const val = field.length === 0 ? text.slice(segStart, i) : field + text.slice(segStart, i);
+      if (val.length !== 0) hasContent = true;
+      row.push(val);
+      field = "";
+      if (hasContent) lines.push(row);
       row = [];
-    } else field += ch;
+      hasContent = false;
+      if (code === 13 && i + 1 < len && text.charCodeAt(i + 1) === 10) i++;
+      segStart = i + 1;
+    }
   }
-  row.push(field);
-  if (row.some((c) => c !== "")) lines.push(row);
-  const [header, ...body] = lines;
-  if (!header) return [];
-  return body.map((cells) => Object.fromEntries(header.map((h, i) => {
-    const raw = cells[i] ?? "";
-    const n = toNumber(raw);
-    return [h.trim(), n ?? raw];
-  })));
+  const tail = field.length === 0 ? text.slice(segStart) : field + text.slice(segStart);
+  if (tail.length !== 0) hasContent = true;
+  row.push(tail);
+  if (hasContent) lines.push(row);
+
+  if (lines.length === 0) return [];
+  const rawHeader = lines[0];
+  const cols = rawHeader.length;
+  const header = new Array<string>(cols);
+  for (let c = 0; c < cols; c++) header[c] = rawHeader[c].trim();
+
+  const out = new Array<Row>(lines.length - 1);
+  for (let r = 1; r < lines.length; r++) {
+    const cells = lines[r];
+    const obj: Row = {};
+    for (let c = 0; c < cols; c++) {
+      const raw = cells[c] ?? "";
+      const n = toNumber(raw);
+      obj[header[c]] = n ?? raw;
+    }
+    out[r - 1] = obj;
+  }
+  return out;
 }
 
 /** The XML declaration, other processing instructions, comments and a doctype that may come before a feed's root. */

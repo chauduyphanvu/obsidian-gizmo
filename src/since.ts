@@ -8,6 +8,7 @@
 import type { Entry, LogStore } from "./activity.ts";
 import { recordJobs } from "./background-record.ts";
 import { EXPECT_MISSED } from "./background-rhythms.ts";
+import { localeDate } from "./format.ts";
 import { importedFile } from "./import.ts";
 import { isPlainObject } from "./keys.ts";
 import { compareEvents, eventId, parseStamp, undoneEvents, type LedgerEvent } from "./ledger.ts";
@@ -85,13 +86,17 @@ export function arrivals(notes: readonly { events: readonly LedgerEvent[]; recor
 /** How many sources the line names before the rest are counted together. */
 const NAMED = 3;
 
+const SINCE_WEEKDAY: Intl.DateTimeFormatOptions = { weekday: "short" };
+const SINCE_MD: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+const SINCE_MDY: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric" };
+
 /** When the person last looked, as the line says it: `18:02` today, `Tue 18:02` this week, else `Nov 19`. */
 function markText(t: number, now: Date): string {
   const d = new Date(t);
   const time = stampParts(d).time;
   if (t >= new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) return time;
-  if (t >= new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6).getTime()) return `${d.toLocaleDateString("en-US", { weekday: "short" })} ${time}`;
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }) });
+  if (t >= new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6).getTime()) return `${localeDate(d, "wd", SINCE_WEEKDAY, "en-US")} ${time}`;
+  return d.getFullYear() !== now.getFullYear() ? localeDate(d, "mdy", SINCE_MDY, "en-US") : localeDate(d, "md", SINCE_MD, "en-US");
 }
 
 /**
@@ -233,5 +238,18 @@ export class Since {
     const n = [...a.from.values()].reduce((sum, x) => sum + x, 0);
     this.counts.set(path, { key, n });
     return n;
+  }
+
+  /** Drops cached sidebar counts for a deleted app note. */
+  drop(path: string): void {
+    this.counts.delete(path);
+  }
+
+  /** Moves cached sidebar counts when an app note is renamed. */
+  move(from: string, to: string): void {
+    const kept = this.counts.get(from);
+    if (!kept) return;
+    this.counts.delete(from);
+    this.counts.set(to, kept);
   }
 }

@@ -2,7 +2,7 @@ import { Notice, Platform } from "obsidian";
 import { actionDepsOf } from "./actions.ts";
 import { Background, TICK_MS, type StatusItem } from "./background.ts";
 import { DEVICE_FOLDERS, Heartbeat, PRIORITY, UNSEEN_MS, deviceFile, otherShareStates, otherTriggers, whereYouAre } from "./device.ts";
-import { obsidianAppEnv, obsidianWrites, pluginFile, pluginFiles, vaultFrontmatter, vaultNotes } from "./host.ts";
+import { obsidianAppEnv, obsidianWrites, pluginFile, pluginFiles, vaultFrontmatter, vaultNotes, vaultStorePath } from "./host.ts";
 import { openMap } from "./map-view.ts";
 import { dropKeys } from "./identity.ts";
 import type GizmoPlugin from "./main.ts";
@@ -13,7 +13,7 @@ import { captureNamesOf, destinationsOf, writersOf } from "./stored.ts";
 import { openInstall } from "./share-command.ts";
 import { openInvite } from "./invite-command.ts";
 import { openNext } from "./next-command.ts";
-import { isApp, isKind, notePath, storeTarget } from "./store.ts";
+import { isApp, isKind } from "./store.ts";
 import { localZone } from "./time.ts";
 import { awayRanges } from "./away.ts";
 
@@ -24,6 +24,7 @@ import { awayRanges } from "./away.ts";
 export function registerBackground(plugin: GizmoPlugin): Background {
   const app = plugin.app;
   const frontmatter = vaultFrontmatter(app);
+  const storePath = vaultStorePath(app);
   // An env without a tab: actions never ask for the source view, the only thing a leaf is for.
   const envFor = (path: string) => {
     const file = app.vault.getFileByPath(path);
@@ -42,11 +43,18 @@ export function registerBackground(plugin: GizmoPlugin): Background {
     data: plugin.dataLayer,
     frontmatter,
     notes: vaultNotes(app),
-    appPaths: () => app.vault.getMarkdownFiles().filter((f) => isApp(frontmatter(f.path)) || isKind(frontmatter(f.path))).map((f) => f.path),
+    appPaths: () => {
+      const out: string[] = [];
+      for (const f of app.vault.getMarkdownFiles()) {
+        const fm = app.metadataCache.getFileCache(f)?.frontmatter;
+        if (isApp(fm) || isKind(fm)) out.push(f.path);
+      }
+      return out;
+    },
     isGranted: (path, wanted, asked) => plugin.isGranted(path, wanted, true, asked),
     granted: (path) => plugin.granted(path),
     policy: () => plugin.store.policy,
-    storePath: (store, from) => envFor(from)?.storePath(store, from) ?? notePath(storeTarget(store)),
+    storePath,
     actionDeps(appPath, dataPath, actor) {
       const env = envFor(appPath);
       if (!env) throw new Error(`can't find ${appPath}`);
@@ -198,12 +206,17 @@ export function registerBackground(plugin: GizmoPlugin): Background {
   return bg;
 }
 
+let osModule: { hostname(): string } | null | undefined;
+
 /** The computer Obsidian runs on, by name; empty where there's none to ask (a phone). */
 function hostName(): string {
   try {
-    const os = (window as unknown as { require?: (m: string) => { hostname(): string } }).require?.("os");
-    return os?.hostname() ?? "";
+    if (osModule === undefined) {
+      osModule = (window as unknown as { require?: (m: string) => { hostname(): string } }).require?.("os") ?? null;
+    }
+    return osModule?.hostname() ?? "";
   } catch {
+    osModule = null;
     return "";
   }
 }

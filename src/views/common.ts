@@ -75,13 +75,16 @@ export function busy(button: HTMLButtonElement, work: () => Promise<unknown>): v
 /** Rows drawn at first; the rest wait behind a "Show all" button so big queries stay cheap. */
 export const ROW_CAP = 200;
 
-export function shownRows(el: HTMLElement, rows: Row[], draw: (r: Row) => void): void {
-  rows.slice(0, ROW_CAP).forEach(draw);
+export function shownRows(el: HTMLElement, rows: Row[], draw: (r: Row) => void, after?: () => void): void {
+  const end = Math.min(rows.length, ROW_CAP);
+  for (let i = 0; i < end; i++) draw(rows[i]);
+  after?.();
   if (rows.length <= ROW_CAP) return;
   const more = el.createEl("button", { cls: "gz-small gz-more", text: `Show all ${rows.length}` });
   more.addEventListener("click", () => {
     more.remove();
-    rows.slice(ROW_CAP).forEach(draw);
+    for (let i = ROW_CAP; i < rows.length; i++) draw(rows[i]);
+    after?.();
   });
 }
 
@@ -449,8 +452,17 @@ export function mountView(def: ViewDef, el: HTMLElement, p: Panel, ctx: PanelCtx
  * picking it keeps that one instead. Drawn again with each new row, so a settled cell drops it.
  */
 export function conflictChip(box: HTMLElement, row: Row, field: string, pick: (value: unknown) => unknown): void {
-  box.querySelector(":scope > .gz-conflict")?.remove();
-  const other = conflictsOf(row).filter((c) => c.field === field).at(-1);
+  for (let c = box.firstElementChild; c; ) {
+    const next = c.nextElementSibling;
+    if (c.classList.contains("gz-conflict")) c.remove();
+    c = next;
+  }
+  const conflicts = conflictsOf(row);
+  if (!conflicts.length) return;
+  let other: (typeof conflicts)[number] | undefined;
+  for (let i = conflicts.length - 1; i >= 0; i--) {
+    if (conflicts[i].field === field) { other = conflicts[i]; break; }
+  }
   if (!other) return;
   const shown = typeof other.value === "string" ? other.value : JSON.stringify(other.value);
   const chip = box.createEl("button", { cls: "gz-conflict", text: `or ${shown}`, attr: { title: "Another device set this at the same time; pick it to keep that instead" } });
@@ -708,7 +720,8 @@ export function rove(el: Element): void {
   }
   MEMBERS.set(el, group);
   const stop = group.stop;
-  if (!stop || !group.root.contains(stop) || (el.classList.contains("gz-selected") && !stop.classList.contains("gz-selected"))) setStop(group, el);
+  const stopAlive = stop !== undefined && (stop.parentElement === el.parentElement || group.root.contains(stop));
+  if (!stop || !stopAlive || (el.classList.contains("gz-selected") && !stop.classList.contains("gz-selected"))) setStop(group, el);
   else el.setAttribute("tabindex", "-1");
 }
 
@@ -727,25 +740,59 @@ export interface PointsTable {
  * drawing hidden, since the marks and the summary say it; any other chart is one image. `points`,
  * when given, follows the chart as a visually hidden table, to step through every value.
  */
-export function describeChart(root: SVGElement, summary: string, points?: PointsTable): void {
+export function describeChart(root: SVGElement, summary: string, points?: PointsTable, reuseBox?: HTMLElement): HTMLElement | undefined {
   root.setAttribute("aria-label", summary);
-  const marks = root.querySelector("[tabindex]") !== null;
-  root.setAttribute("role", marks ? "group" : "img");
-  if (marks) for (const child of root.children) if (!child.hasAttribute("tabindex")) child.setAttribute("aria-hidden", "true");
-  const parent = root.parentElement;
-  if (!points || !parent) return;
-  // A table grows to fit its cells whatever its width, so a box around it is what hides it.
-  const box = parent.createDiv({ cls: "gz-sr-only" });
-  parent.insertBefore(box, root.nextSibling);
-  const table = box.createEl("table");
-  table.createEl("caption", { text: points.caption });
-  const head = table.createEl("thead").createEl("tr");
-  for (const text of points.head) head.createEl("th", { text, attr: { scope: "col" } });
-  const body = table.createEl("tbody");
-  for (const row of points.rows) {
-    const tr = body.createEl("tr");
-    row.forEach((text, i) => (i === 0 ? tr.createEl("th", { text, attr: { scope: "row" } }) : tr.createEl("td", { text })));
+  let marks = false;
+  for (let c = root.firstElementChild; c; c = c.nextElementSibling) {
+    if (c.hasAttribute("tabindex")) { marks = true; break; }
   }
+  root.setAttribute("role", marks ? "group" : "img");
+  if (marks) {
+    for (let c = root.firstElementChild; c; c = c.nextElementSibling) {
+      if (!c.hasAttribute("tabindex")) c.setAttribute("aria-hidden", "true");
+    }
+  }
+  const parent = root.parentElement;
+  if (!parent) return undefined;
+  if (reuseBox) {
+    parent.insertBefore(reuseBox, root.nextSibling);
+    return reuseBox;
+  }
+  if (!points) return undefined;
+  // Build the entire visually hidden table detached, then insert once.
+  const doc = parent.ownerDocument;
+  const box = doc.createElement("div");
+  box.className = "gz-sr-only";
+  const table = doc.createElement("table");
+  const caption = doc.createElement("caption");
+  caption.textContent = points.caption;
+  table.appendChild(caption);
+  const thead = doc.createElement("thead");
+  const headTr = doc.createElement("tr");
+  for (let i = 0; i < points.head.length; i++) {
+    const th = doc.createElement("th");
+    th.setAttribute("scope", "col");
+    th.textContent = points.head[i];
+    headTr.appendChild(th);
+  }
+  thead.appendChild(headTr);
+  table.appendChild(thead);
+  const tbody = doc.createElement("tbody");
+  for (let r = 0; r < points.rows.length; r++) {
+    const row = points.rows[r];
+    const tr = doc.createElement("tr");
+    for (let i = 0; i < row.length; i++) {
+      const cell = doc.createElement(i === 0 ? "th" : "td");
+      if (i === 0) cell.setAttribute("scope", "row");
+      cell.textContent = row[i];
+      tr.appendChild(cell);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  box.appendChild(table);
+  parent.insertBefore(box, root.nextSibling);
+  return box;
 }
 
 type Control = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
@@ -777,15 +824,38 @@ export function fieldControl(
     const select = parent.createEl("select", { cls: look.cls ? `dropdown ${look.cls}` : "dropdown" });
     if (look.label) select.setAttr("aria-label", look.label);
     let options: unknown[] = [];
+    let optionEls: HTMLOptionElement[] = [];
+    let selectedIdx = -1;
     select.addEventListener("change", () => void run(select, options[Number(select.value)]));
     return (v) => {
       // A value that isn't one of the choices (or none yet) is still shown as it is.
-      options = type.some((c) => c === v) ? type : [v ?? "", ...type];
+      const target = v ?? "";
+      const next = type.some((c) => c === v) ? type : [target, ...type];
+      const sameOpts = next.length === options.length && next.every((o, i) => o === options[i]);
+      const idx = next.indexOf(target);
+      if (sameOpts && optionEls.length === next.length) {
+        if (selectedIdx !== idx) {
+          if (selectedIdx >= 0 && optionEls[selectedIdx]) {
+            optionEls[selectedIdx].removeAttribute("selected");
+            optionEls[selectedIdx].selected = false;
+          }
+          if (idx >= 0 && optionEls[idx]) {
+            optionEls[idx].setAttr("selected", "");
+            optionEls[idx].selected = true;
+          }
+          selectedIdx = idx;
+        }
+        return;
+      }
+      options = next;
+      optionEls = [];
+      selectedIdx = idx;
       select.empty();
-      options.forEach((o, i) => {
-        const option = select.createEl("option", { text: String(o), value: String(i) });
-        if (o === (v ?? "")) option.setAttr("selected", "");
-      });
+      for (let i = 0; i < options.length; i++) {
+        const option = select.createEl("option", { text: String(options[i]), value: String(i) });
+        if (i === idx) option.setAttr("selected", "");
+        optionEls.push(option);
+      }
     };
   }
   if (type === "checkbox") {

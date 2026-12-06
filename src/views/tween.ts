@@ -38,8 +38,11 @@ export class CountUp {
       start ??= t;
       const k = Math.min(1, (t - start) / COUNT_MS);
       const n = k === 1 ? to! : from! + (to! - from!) * (1 - (1 - k) ** 3);
-      this.shown = steps ? Math.round(n) : n;
-      draw(this.shown);
+      const next = steps ? Math.round(n) : n;
+      if (next !== this.shown || k === 1) {
+        this.shown = next;
+        draw(this.shown);
+      }
       if (k === 1) this.stop();
       else this.frame = win.requestAnimationFrame(step);
     };
@@ -56,6 +59,7 @@ export class CountUp {
   stop(): void {
     if (this.frame) this.win?.cancelAnimationFrame(this.frame);
     this.frame = 0;
+    this.win = undefined;
     this.el?.classList.remove("gz-counting");
     this.el = undefined;
   }

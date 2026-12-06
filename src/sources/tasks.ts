@@ -61,16 +61,25 @@ function scan(lines: string[]): Found[] {
   }
   let fence: string | undefined;
   for (; i < lines.length; i++) {
-    const l = lines[i].replace(/\r$/, "");
-    const f = l.match(FENCE);
-    if (fence) {
-      if (f && f[1][0] === fence[0] && f[1].length >= fence.length && l.trim() === f[1]) fence = undefined;
+    const raw = lines[i];
+    const l = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    let first = 0;
+    while (first < l.length && (l.charCodeAt(first) === 32 || l.charCodeAt(first) === 9)) first++;
+    const fc = l.charCodeAt(first);
+    if (fc === 96 || fc === 126) { // '`' or '~'
+      const f = l.match(FENCE);
+      if (fence) {
+        if (f && f[1][0] === fence[0] && f[1].length >= fence.length && l.trim() === f[1]) fence = undefined;
+        continue;
+      }
+      if (f) {
+        fence = f[1];
+        continue;
+      }
+    } else if (fence) {
       continue;
     }
-    if (f) {
-      fence = f[1];
-      continue;
-    }
+    if (!l.includes("[")) continue;
     const m = l.match(TASK);
     if (m) out.push({ line: i, at: m[1].length, status: m[2], text: m[3].trimEnd() });
   }
@@ -79,17 +88,26 @@ function scan(lines: string[]): Found[] {
 
 /** Every task in a note's text, nested ones included. */
 export function parseTasks(text: string): Task[] {
-  return scan(text.split("\n")).map(({ line, status, text: t }) => {
+  const found = scan(text.split("\n"));
+  const out = new Array<Task>(found.length);
+  for (let i = 0; i < found.length; i++) {
+    const { line, status, text: t } = found[i];
     const date = (re: RegExp) => {
       const m = t.match(re);
       return m ? m[1] ?? m[2] : null;
     };
-    const tags = [...t.matchAll(TAG)].map((m) => m[1]).filter((tag) => !/^\d+$/.test(tag)).map((tag) => `#${tag}`);
-    return {
+    const tags: string[] = [];
+    if (t.includes("#")) {
+      for (const m of t.matchAll(TAG)) {
+        if (!/^\d+$/.test(m[1])) tags.push(`#${m[1]}`);
+      }
+    }
+    out[i] = {
       text: t, done: status === "x" || status === "X", status, line,
       due: date(DATES.due), completed: date(DATES.completed), scheduled: date(DATES.scheduled), start: date(DATES.start), created: date(DATES.created), tags,
     };
-  });
+  }
+  return out;
 }
 
 /** A task's text without its done date, in either form: what it read before it was ticked. */
