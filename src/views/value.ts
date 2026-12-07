@@ -1,4 +1,4 @@
-import { compareWindows, splitByWindow, type Windows } from "../compare.ts";
+import { compareErrors, compareWindows, splitByWindow, type Windows } from "../compare.ts";
 import { AGGS, compileWhere, formatValue, matches, rowsOf, toNumber, valueOf } from "../data.ts";
 import { DAY, daysUntil, periodStart, shiftPeriod } from "../time.ts";
 import { display, formatErrors, formatFor, formatWith, localeDate } from "../format.ts";
@@ -10,7 +10,7 @@ import type { PanelCtx, PanelHandle, ViewDef } from "./registry.ts";
 import { CountUp } from "./tween.ts";
 
 function checkAgg(p: Panel): string[] {
-  if (p.agg && !AGGS.includes(p.agg)) return [`agg must be one of ${AGGS.join(", ")}`];
+  if (p.agg && (typeof p.agg !== "string" || !AGGS.includes(p.agg))) return [`agg must be one of ${AGGS.join(", ")}`];
   if (p.agg === "streak") return p.group && p.per ? [] : ["agg: streak needs group (a date field) and per"];
   if (p.group) return [`${p.view} can't group rows; for one period use where (e.g. where: {at: this week}) with agg`];
   return [];
@@ -26,21 +26,8 @@ const ZERO_OVER_NONE = ["count", "sum", "streak"];
  */
 function emptyNote(p: Panel, data: unknown, now: Date): string | undefined {
   if (!noRows(data)) return undefined;
-  const agg = p.agg ?? (p.field ? "last" : "count");
+  const agg = typeof p.agg === "string" ? p.agg : p.field ? "last" : "count";
   return p.empty !== undefined || !ZERO_OVER_NONE.includes(agg) ? emptyText(p, now, "Nothing here yet", true) : undefined;
-}
-
-function checkCompare(p: Panel): string[] {
-  if (p.compare === undefined) return [];
-  if (p.compare !== "previous") return ["compare must be previous"];
-  if (p.agg === "streak") return ["compare doesn't work with streak"];
-  // Whether a where is a date window is in its words, not in when it's read.
-  const now = new Date(0);
-  if (compareWindows(p.where, now)) return [];
-  // Only the panel's own where is opened up to the window before, so one in a block above can't be compared.
-  return (p.upstream ?? []).some((stage) => compareWindows(stage.where, now))
-    ? ["compare needs the date window in this panel's own where"]
-    : ["compare needs a date window in where, e.g. where: {at: this week}"];
 }
 
 /**
@@ -222,7 +209,7 @@ function drawNumber(el: HTMLElement, p: Panel, ctx: PanelCtx, slot: AnswerSlot, 
   if (note || text === "—") whyEmpty(el, p, ctx, noteLine);
   if (fig.parentElement) explainable(fig.parentElement, p, ctx);
   const alert = alertOn(p, value, current, now);
-  if (alert) drawStatus(el, sentence(alert));
+  if (alert) drawStatus(el, sentence(alert), ctx.alertStatus);
   count.to(el, countable(p, value), (n) => fig.setText(display(p, p.field, n, now)), wholeSteps(p));
 }
 
@@ -242,11 +229,26 @@ function alertOn(p: Panel, value: unknown, data: unknown, now: Date): string | u
 
 const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** A line under an answer that says a declared line was crossed, in the error colour with a warning icon. */
-function drawStatus(el: HTMLElement, text: string): void {
+/**
+ * A line under an answer that says a declared line was crossed, in the error colour with a warning
+ * icon. With `open`, the alert's line opens its status.
+ */
+function drawStatus(el: HTMLElement, text: string, open?: () => void): void {
   const status = el.createDiv({ cls: "gz-ans-status" });
   warningIcon(status);
   status.append(text);
+  if (!open) return;
+  status.addClass("gz-ans-status-open");
+  status.setAttr("role", "button");
+  status.setAttr("tabindex", "0");
+  status.setAttr("aria-haspopup", "dialog");
+  status.setAttr("title", "Why it tells you, or doesn't");
+  status.addEventListener("click", () => open());
+  status.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    open();
+  });
 }
 
 /**
@@ -303,8 +305,8 @@ function drawProgress(el: HTMLElement, p: Panel, ctx: PanelCtx, slot: AnswerSlot
     }
   }
   const alert = alertOn(p, n, data, now);
-  if (over) drawStatus(el, `Over the limit by ${exact(n - max)}${alert ? ` · ${alert}` : ""}`);
-  else if (alert) drawStatus(el, sentence(alert));
+  if (over) drawStatus(el, `Over the limit by ${exact(n - max)}${alert ? ` · ${alert}` : ""}`, alert ? ctx.alertStatus : undefined);
+  else if (alert) drawStatus(el, sentence(alert), ctx.alertStatus);
   const before = count.shown;
   fill.style.width = width(n);
   if (count.to(el, countable(p, n), (x) => fig?.setText(display(p, p.field, x, now)), wholeSteps(p))) {
@@ -349,7 +351,7 @@ export const number: ViewDef = {
   keys: [...DATA_KEYS, ...GROUP_KEYS, "field", "agg", "of", "label", "unit", "decimals", "format", "values", "compare", "pin", "alert", "then", "shortcut", "empty"],
   span: 1,
   needsSource: true,
-  validate: (p) => [...checkAgg(p), ...formatErrors(p), ...checkCompare(p)],
+  validate: (p) => [...checkAgg(p), ...formatErrors(p), ...compareErrors(p)],
   examples: [
     { panel: { view: "number", source: "weights", field: "weight", agg: "avg", unit: "kg" } },
     { panel: { view: "number", source: "spending", field: "amount", agg: "sum", format: "$0,0.00" } },
@@ -422,7 +424,7 @@ export const text: ViewDef = {
     if (p.label) el.createDiv({ cls: "gz-label gz-ans-label", text: p.label });
     if (p.empty !== undefined && noRows(data)) whyEmpty(el, p, ctx);
     const alert = alertOn(p, value, data, ctx.now);
-    if (alert) drawStatus(el, sentence(alert));
+    if (alert) drawStatus(el, sentence(alert), ctx.alertStatus);
   }),
 };
 

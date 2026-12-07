@@ -20,6 +20,19 @@ function placed(list: unknown[]): unknown[] {
 
 const filled = (v: unknown) => v !== undefined && v !== null && v !== "";
 
+/** The field a stopwatch's row keeps while its session runs (see startSession in actions.ts); Stop takes it out. */
+export const RUNNING = "running";
+
+/** Whether a saved row is a stopwatch's session still running, which nothing counts until it stops. */
+export function isOpenRow(row: unknown): boolean {
+  return isPlainObject(row) && row[RUNNING] === true;
+}
+
+/** A list without its sessions still running; the same list when none is. */
+function closed(value: unknown): unknown {
+  return Array.isArray(value) && value.some(isOpenRow) ? value.filter((r) => !isOpenRow(r)) : value;
+}
+
 /**
  * A kind's rows on the lines `lines` keeps (every row for `all`), a planned row's line read at `at`
  * when shown ahead (see lineAt). A row that a logged row settled or pairs with (its `matched` names
@@ -108,8 +121,13 @@ export const list: SourceDef = {
     const kind = kindName(layer.host.frontmatter(files.appPath)) === p.source;
     // Ahead, a planned row's line depends on the time each reader reads at, so lines are kept after the shared copy.
     const early = kind && !ahead ? keptLines(p.lines) : undefined;
-    const pick = (value: unknown) => (kind && !ahead && Array.isArray(value) ? onLines(value, p.lines) : value);
-    const key = `list\n${files.dataPath}\n${files.appPath}\n${p.source}${early ? `\n${early.key}` : kind && !ahead ? "\nall" : ""}`;
+    // Only a stopwatch, whose session it is, sees a row still running: no count, sum, streak or alert does.
+    const open = p.view === "timer";
+    const pick = (value: unknown) => {
+      const lined = kind && !ahead && Array.isArray(value) ? onLines(value, p.lines) : value;
+      return open ? lined : closed(lined);
+    };
+    const key = `list\n${files.dataPath}\n${files.appPath}\n${p.source}${early ? `\n${early.key}` : kind && !ahead ? "\nall" : ""}${open ? "\nopen" : ""}`;
     if (ledger) {
       const devices = files.devices;
       layer.noteApp(files.dataPath, files.appPath, devices);

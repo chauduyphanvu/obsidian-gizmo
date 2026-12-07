@@ -21,6 +21,8 @@ import { notePath, storeTarget } from "./store.ts";
 import { awayFor, awayRanges } from "./away.ts";
 import type { SinceEnv } from "./since.ts";
 import { vaultWrites, type VaultFiles, type VaultWrites } from "./vault-ops.ts";
+import { lineOf } from "./yamlpos.ts";
+import { openWatchStatus } from "./map-view.ts";
 
 /** A note's frontmatter by its path, from Obsidian's metadata cache. */
 export function vaultFrontmatter(app: App): (path: string) => Record<string, unknown> | undefined {
@@ -299,7 +301,12 @@ export function obsidianAppEnv(plugin: GizmoPlugin, leaf: WorkspaceLeaf | undefi
     trigger: async (from, then, ctx) => plugin.background?.runThen(from, then, ctx),
     now: () => new Date(),
     opened: (path) => plugin.background?.opened(path),
-    alerts: plugin.background?.alerts,
+    alerts: plugin.background && {
+      list: () => plugin.background?.alerts.list() ?? [],
+      subscribe: (cb) => plugin.background?.alerts.subscribe(cb) ?? (() => {}),
+      status: (item) => openWatchStatus(plugin, item.appPath, item.key),
+    },
+    alertStatus: (appPath, key) => openWatchStatus(plugin, appPath, key),
     asks: appAsks(plugin),
     headline: (path, text) => plugin.setHeadline(path, text),
     tryFirst: () => void tryVaultApp(plugin, file.path),
@@ -318,6 +325,19 @@ export function obsidianAppEnv(plugin: GizmoPlugin, leaf: WorkspaceLeaf | undefi
     },
     since: plugin.since,
     away: (path) => awayFor(awayRanges(plugin.store.away), path),
+    breaks: plugin.background && {
+      list: (path) => plugin.background?.breaksOf(path) ?? [],
+      subscribe: (cb) => plugin.background?.onIndexChange(cb) ?? (() => {}),
+    },
+    showProblem(path, problem) {
+      const target = app.vault.getFileByPath(path);
+      if (!target || !leaf) return;
+      void app.vault.cachedRead(target).then(async (text) => {
+        const line = lineOf(text.split(/\r?\n/), problem);
+        if (line === undefined) await plugin.editSource(leaf, target);
+        else await plugin.showSourceAt(leaf, target, line);
+      });
+    },
   };
 }
 
@@ -345,7 +365,7 @@ export function obsidianUndoIO(plugin: GizmoPlugin): UndoIO {
   return {
     frontmatter: vaultFrontmatter(app),
     updateFrontmatter: (path, fn) => w.updateFrontmatter(path, fn),
-    setTaskDone: (path, line, text, done) => w.setTaskDone(path, line, text, done),
+    setTaskDone: (path, line, text, done, opts) => w.setTaskDone(path, line, text, done, opts),
     undoEvents: async (dataPath, events) => {
       const ledger = plugin.dataLayer.ledger;
       if (ledger) await ledgerStore(ledger, dataPath).undo(events);

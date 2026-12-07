@@ -375,6 +375,19 @@ export function refsIn(value: unknown): string[] {
   return [...namesIn(value, EMPTY_NAMES)];
 }
 
+/** Every reference in an already-parsed value, each with the path it reads (see refsIn). */
+export function refsOf(value: unknown, out: InputRef[] = []): InputRef[] {
+  if (value instanceof InputRef) out.push(value);
+  else if (value instanceof InputText) {
+    for (const p of value.parts) if (p instanceof InputRef) out.push(p);
+  } else if (Array.isArray(value)) {
+    for (const v of value) refsOf(v, out);
+  } else if (isPlainObject(value) && !(value instanceof Date)) {
+    for (const k in value) if (Object.hasOwn(value, k)) refsOf(value[k], out);
+  }
+  return out;
+}
+
 function asText(v: unknown): string | undefined {
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);

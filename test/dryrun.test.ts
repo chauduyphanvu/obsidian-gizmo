@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dryLines } from "../src/background-shortcuts.ts";
 import { Overlay } from "../src/dryrun.ts";
+import { CANT_REPEAT } from "../src/sources/tasks.ts";
 import { fakeBackground } from "./support/fakes.ts";
 
 type Notes = Parameters<typeof fakeBackground>[0];
@@ -112,6 +113,17 @@ test("the overlay: copies made on first touch, notes made and refused as the vau
   assert.equal(await overlay.setTaskDone("Daily.md", 3, "Water the plants", true), true);
   assert.match((await overlay.text("Daily.md"))!, /- \[x\] Water the plants/);
   assert.deepEqual(overlay.touched, ["Daily.md", "Log.md", "Books/Dune.md"]);
+});
+
+test("the overlay ticks a repeating task as a real tick does, its next occurrence above it, and refuses one Gizmo can't follow", async () => {
+  const text = "- [ ] Bins out 🔁 every week 📅 2026-12-01\n- [ ] Call mum 🔁 every weekday\n";
+  const overlay = new Overlay({ frontmatter: () => undefined, text: async () => text, exists: () => true });
+  assert.equal(await overlay.setTaskDone("Tasks.md", 0, "Bins out 🔁 every week 📅 2026-12-01", true), true);
+  assert.match((await overlay.text("Tasks.md"))!, /^- \[ \] Bins out 🔁 every week 📅 2026-12-08\n- \[x\] Bins out 🔁 every week 📅 2026-12-01 ✅ \d{4}-\d{2}-\d{2}\n- \[ \] Call mum/);
+  const after = await overlay.text("Tasks.md");
+  await assert.rejects(overlay.setTaskDone("Tasks.md", 2, "Call mum 🔁 every weekday", true), { message: CANT_REPEAT });
+  assert.equal(await overlay.text("Tasks.md"), after);
+  assert.deepEqual(overlay.touched, ["Tasks.md"]);
 });
 
 test("a dry run starts a form from the values a link that names no field would save, with each field's type", async () => {

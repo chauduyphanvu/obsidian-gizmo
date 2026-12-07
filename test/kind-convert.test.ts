@@ -145,7 +145,7 @@ test("what can't be done safely is said, and nothing is offered", () => {
 
 test("a list with a field called line, matched or by can't become a kind until the field is renamed", () => {
   const text = "---\napp: Runs\npanels:\n  - view: form\n    save: runs\n    fields: {km: number, line: text}\n---\n";
-  assert.deepEqual(plan("Apps/Runs.md", text, "runs"), { error: 'fields can\'t have "line": Gizmo keeps line, matched, by, writer, imported on each row of a kind; rename that field of runs first' });
+  assert.deepEqual(plan("Apps/Runs.md", text, "runs"), { error: 'fields can\'t have "line": Gizmo keeps line, matched, by, writer, imported, again on each row of a kind; rename that field of runs first' });
 });
 
 test("the rows carried into a new kind keep their ids, and leave behind any field Gizmo keeps on a kind's rows", () => {

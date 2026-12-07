@@ -5,7 +5,7 @@ import type { AppEntry, Background, BackgroundEnv, StatusItem } from "./backgrou
 import { compileWhere, matches, rowsOf, type Row } from "./data.ts";
 import { alertRowsText } from "./format.ts";
 import { stableJson } from "./hash.ts";
-import type { Then } from "./spec.ts";
+import type { Panel, Then } from "./spec.ts";
 import type { AlertFeed, AlertItem } from "./alert-keys.ts";
 
 /** What watching apps' pinned and alerting panels needs of the Background. */
@@ -109,9 +109,8 @@ export class Watch {
       const { shown } = r;
       if (p.pin === "status") this.pins.set(key, { appPath: entry.path, text: `${title}: ${shown}`, title: entry.name });
       if (p.alert === undefined) continue;
-      const rows = typeof p.alert === "string" ? undefined : rowsOf(r.rows).filter(compileWhere(p.alert, now));
+      const { on, rows } = alertState(p, r.value, r.rows, now);
       const matching = rows?.length;
-      const on = matching === undefined ? matches(r.value, p.alert as string, now) : matching > 0;
       // Whether it was told is kept with what alerts ran for, so a restart doesn't tell it again.
       const fired = await this.fired.state();
       const toldKey = `${key}\ntold`;
@@ -130,7 +129,7 @@ export class Watch {
         continue;
       }
       const text = matching === undefined ? shown : `${matching} ${matching === 1 ? "row" : "rows"}`;
-      this.active.set(key, { appPath: entry.path, app: entry.name, title, text });
+      this.active.set(key, { appPath: entry.path, key, app: entry.name, title, text });
       // Told when it turns true, not again until it has been false, a restart between included.
       if (was !== true) {
         const told = `${entry.name}: ${title}${matching === undefined ? ` ${text}` : `: ${alertRowsText(p, rows!, now)}`}`;
@@ -231,6 +230,13 @@ export class Watch {
       .sort((a, b) => a.path.localeCompare(b.path))
       .flatMap((e) => e.watched.flatMap((w) => (items.has(w.key) ? [items.get(w.key)!] : [])));
   }
+}
+
+/** Whether a panel's alert holds for its value, or (an alert on rows) for which of its rows. */
+export function alertState(p: Panel, value: unknown, data: unknown, now: Date): { on: boolean; rows?: Row[] } {
+  if (typeof p.alert === "string") return { on: matches(value, p.alert, now) };
+  const rows = rowsOf(data).filter(compileWhere(p.alert!, now));
+  return { on: rows.length > 0, rows };
 }
 
 /**

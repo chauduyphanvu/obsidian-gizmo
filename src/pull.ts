@@ -6,12 +6,14 @@
  */
 import { copyRow, getPath, toNumber, type Row } from "./data.ts";
 import { explain } from "./explain.ts";
-import { formulaReads } from "./formula.ts";
+import type { Stage } from "./expand.ts";
+import { formulaReads, rowFormula } from "./formula.ts";
 import { lineOf } from "./kind.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { isWhatIf } from "./row-marks.ts";
-import type { Panel } from "./spec.ts";
-import { THIS } from "./template.ts";
+import type { AppSpec, Panel } from "./spec.ts";
+import { InputRef, InputText, THIS, parseInputs, refsOf } from "./template.ts";
+import { stableJson } from "./hash.ts";
 import { isPlainObject } from "./keys.ts";
 
 export type Knob =
@@ -23,16 +25,97 @@ export type Knob =
 /** The most knobs offered for one figure; each is solved for when a target is typed. */
 export const MAX_KNOBS = 12;
 
+/** What a formula's `$names` read: for each, the reference `bound` gives its name, with the path read inside it added. */
+function formulaRefs(text: string, bound: (name: string) => unknown): InputRef[] {
+  return (formulaReads(text)?.vars ?? []).flatMap((v) => {
+    const ref = bound(v.name);
+    return ref instanceof InputRef ? [new InputRef(ref.input, [ref.path, v.path].filter(Boolean).join("."))] : [];
+  });
+}
 
 /** The `$this` properties the formulas of a panel and of the blocks above it read. */
 function propertiesRead(p: Panel): string[] {
   const out = new Set<string>();
+  const bound = (name: string) => (name === THIS ? new InputRef(THIS) : undefined);
   for (const stage of [...(p.upstream ?? []), p]) {
     for (const text of Object.values(stage.compute ?? {})) {
-      for (const v of formulaReads(String(text))?.vars ?? []) if (v.name === THIS && v.path) out.add(v.path);
+      for (const ref of formulaRefs(String(text), bound)) if (ref.path) out.add(ref.path);
     }
   }
   return [...out];
+}
+
+/** Keys that bind what formulas read, or hold the blocks above: what they hold is read through the keys they serve. */
+const BINDING = new Set(["vars", "rowVars", "upstream"]);
+
+/**
+ * Each reference a panel's or a data block's parsed keys make, with the key it is in. A formula's
+ * are the `$names` it reads, as the keys bind them: a `compute` formula's in `vars`, a `row`
+ * formula's in `rowVars`.
+ */
+export function refsByKey(keys: Record<string, unknown>): [key: string, ref: InputRef][] {
+  const bound = (vars: unknown) => (name: string) => (isPlainObject(vars) ? vars[name] : undefined);
+  const out: [string, InputRef][] = [];
+  for (const [key, value] of Object.entries(keys)) {
+    if (BINDING.has(key)) continue;
+    const refs = key === "compute" && isPlainObject(value)
+      ? Object.values(value).flatMap((text) => formulaRefs(String(text), bound(keys.vars)))
+      : key === "row" && isPlainObject(value)
+        ? Object.values(value).flatMap((v) => {
+          const formula = rowFormula(v);
+          return formula === undefined ? refsOf(v) : formulaRefs(formula, bound(keys.rowVars));
+        })
+        : refsOf(value);
+    for (const ref of refs) out.push([key, ref]);
+  }
+  return out;
+}
+
+/** A data block's keys as typed, with `names` read as references, and its formulas' `$names` bound to them. */
+export function parsedBlock(keys: Record<string, unknown>, names: ReadonlySet<string>): Record<string, unknown> {
+  const vars = Object.fromEntries([...names].map((n) => [n, new InputRef(n)]));
+  return { ...(parseInputs(keys, names) as Record<string, unknown>), vars, rowVars: vars };
+}
+
+/**
+ * Each property of its note that an app's keys read as `$this.<name>`, in the order first read,
+ * with where each is read: "the alert of The month lands at", "the compute of readings". What a
+ * panel takes from one of the app's data blocks (a key, or an entry of a `where` or `compute`) is
+ * the block's. A path into a property (`$this.address.city`) reads no property a field can set,
+ * and is left out.
+ */
+export function propertiesUsed(spec: AppSpec): Map<string, string[]> {
+  const blocks = Object.entries(spec.blocks).map(([name, keys]) => [name, parsedBlock(keys, new Set([THIS]))] as const);
+  const blockOf = (key: string, value: unknown, entry?: string) => {
+    const json = stableJson(value);
+    return blocks.find(([, b]) => {
+      const typed = entry === undefined ? b[key] : isPlainObject(b[key]) ? b[key][entry] : undefined;
+      return typed !== undefined && stableJson(typed) === json;
+    })?.[0];
+  };
+  const out = new Map<string, string[]>();
+  const add = (keys: Record<string, unknown>, of: (key: string, value: unknown, entry?: string) => string) => {
+    for (const [key, value] of Object.entries(keys)) {
+      if (BINDING.has(key)) continue;
+      const map = isPlainObject(value) && !(value instanceof InputRef || value instanceof InputText);
+      for (const [entry, v] of map ? Object.entries(value) : [[undefined, value] as const]) {
+        const use = `the ${key} of ${of(key, v, entry)}`;
+        for (const [, ref] of refsByKey({ [key]: entry === undefined ? v : { [entry]: v }, vars: keys.vars, rowVars: keys.rowVars })) {
+          if (ref.input !== THIS || !ref.path || ref.path.includes(".")) continue;
+          const uses = out.get(ref.path);
+          if (!uses) out.set(ref.path, [use]);
+          else if (!uses.includes(use)) uses.push(use);
+        }
+      }
+    }
+  };
+  for (const ps of [...spec.panels, ...Object.values(spec.expected), ...Object.values(spec.recorded)]) {
+    const t = ps.template;
+    const name = typeof t.title === "string" ? t.title : ps.label || "the panel";
+    add(t, (key, value, entry) => blockOf(key, value, entry) ?? name);
+    for (const stage of (t.upstream ?? []) as Stage[]) add(stage.keys, () => stage.block);
+  }
+  return out;
 }
 
 /** The panel reading `value` where a knob is. */

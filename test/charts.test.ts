@@ -142,6 +142,20 @@ test("bars for several series sit side by side; zero draws nothing", () => {
   assert.notEqual(a.split("V")[0], b.split("V")[0]);
 });
 
+test("a chart with an agg set draws a series for each of its columns, by its label and in its field's format", () => {
+  const readings = [{ what: "weight", value: 80.4 }, { what: "weight", value: 79.6 }, { what: "pulse", value: 62 }];
+  const keys = { source: "s", group: "what", agg: { low: "min value", high: "max value" }, labels: { high: "Highest" }, format: { value: "0.0" } };
+  const p = checkPanel({ view: "bar", ...keys }, true).panel as Panel;
+  const el = draw(bar, { view: "bar", ...keys }, compilePipeline(p, ctx.now)(readings));
+  assert.deepEqual([...el.querySelectorAll(".gz-legend-name")].map(text), ["low", "Highest"]);
+  assert.equal(el.querySelectorAll("path.gz-bar").length, 4);
+  assert.deepEqual([...el.querySelectorAll(".gz-sr-only tr")].map((tr) => [...tr.children].map(text)), [
+    ["what", "low", "Highest"], ["pulse", "62.0", "62.0"], ["weight", "79.6", "80.4"],
+  ]);
+  const lines = draw(line, { view: "line", source: "s", group: "what", agg: { low: "min value", high: "max value" } }, compilePipeline(p, ctx.now)(readings));
+  assert.equal(lines.querySelectorAll("path.gz-line").length, 2);
+});
+
 test("a pie shows six slices at most, folding the smallest into Other", () => {
   const rows = ["a", "b", "c", "d", "e", "f", "g", "h"].map((genre, i) => ({ genre, count: 10 - i }));
   const slices = slicesOf(rows, "genre", "count");

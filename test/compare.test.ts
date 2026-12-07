@@ -9,6 +9,7 @@ import { checkPanel, readSpec, type Panel } from "../src/spec.ts";
 import { bar, line, renderChart } from "../src/views/chart.ts";
 import type { PanelCtx, ViewDef } from "../src/views/registry.ts";
 import { number } from "../src/views/value.ts";
+import { table } from "../src/views/rows.ts";
 import { fakeEnv } from "./support/fakes.ts";
 
 // Wednesday 18 November 2026.
@@ -217,6 +218,95 @@ test("compare is checked", () => {
   assert.deepEqual(errors({ compare: "previous", where: { at: "upcoming" } }), ["compare needs a date window in where, e.g. where: {at: this week}"]);
   assert.deepEqual(errors({ compare: "previous", group: "at", per: "day", agg: "streak", where: { at: "this week" } }), ["compare doesn't work with streak"]);
   assert.deepEqual(checkPanel({ view: "progress", source: "s", compare: "previous" }, true).errors, ['"compare" doesn\'t apply to progress']);
+});
+
+// ---- compare, group by group ----------------------------------------------------------------------
+
+// On Wednesday Nov 18 at noon, this month is set against Oct 1 to Oct 18 noon.
+const BY_CATEGORY = [
+  { at: "2026-10-03T09:00", amount: 40, category: "food" },
+  { at: "2026-10-10T09:00", amount: 900, category: "travel" },
+  { at: "2026-10-17T09:00", amount: 20, category: "food" },
+  { at: "2026-10-25T09:00", amount: 500, category: "food" },
+  { at: "2026-11-02T09:00", amount: 30, category: "food" },
+  { at: "2026-11-12T09:00", amount: 45, category: "food" },
+  { at: "2026-11-15T09:00", amount: 700, category: "home" },
+];
+const MONTHLY = { source: "s", where: { at: "this month" }, group: "category", columns: ["category", "amount"], agg: "sum", compare: "previous" };
+
+test("grouped, compare sets each group's figure against the same part of the window before, joined by the group", () => {
+  const p = checkPanel({ view: "table", ...MONTHLY }, true).panel as Panel;
+  // Oct 25 is in the load, which opens to Oct 1, but past the point in October that now is in November.
+  assert.deepEqual(compilePipeline(p, NOW)(BY_CATEGORY), [
+    { category: "food", count: 2, amount: 75, before: 60, change: 15 },
+    { category: "home", count: 1, amount: 700, before: null, change: null },
+    { category: "travel", count: null, amount: null, before: 900, change: null },
+  ]);
+  // The rows are the groups already, each with its figure before: nothing reads them by window again.
+  assert.deepEqual(splitByWindow(p, [{ category: "food", amount: 75 }], NOW), { current: [{ category: "food", amount: 75 }] });
+  // With no total, the count is what is compared; with an agg set, its first column.
+  const counted = checkPanel({ view: "table", source: "s", where: { at: "this month" }, group: "category", compare: "previous" }, true).panel as Panel;
+  assert.deepEqual((compilePipeline(counted, NOW)(BY_CATEGORY) as Record<string, unknown>[]).map((r) => [r.category, r.count, r.before, r.change]), [["food", 2, 2, 0], ["home", 1, null, null], ["travel", null, 1, null]]);
+  const set = checkPanel({ view: "table", source: "s", where: { at: "this month" }, group: "category", agg: { most: "max amount", n: "count" }, compare: "previous" }, true).panel as Panel;
+  assert.deepEqual((compilePipeline(set, NOW)(BY_CATEGORY) as Record<string, unknown>[])[0], { category: "food", count: 2, most: 45, n: 2, before: 40, change: 5 });
+});
+
+test("a grouped compare table shows before and change after its columns, in the compared column's format; they can be placed, labelled and sorted by", () => {
+  const cellsOf = (el: Element) => [...el.querySelectorAll("tbody tr")].map((tr) => [...tr.querySelectorAll("td")].map(text_));
+  const headsOf = (el: Element) => [...el.querySelectorAll("thead th")].map(text_);
+  const el = draw(table, { ...MONTHLY, format: { amount: "$0,0.00" } }, compilePipeline(checkPanel({ view: "table", ...MONTHLY }, true).panel as Panel, NOW)(BY_CATEGORY));
+  assert.deepEqual(headsOf(el), ["category", "amount", "before", "change"]);
+  assert.deepEqual(cellsOf(el), [
+    ["food", "$75.00", "$60.00", "$15.00"],
+    ["home", "$700.00", "—", "—"],
+    ["travel", "—", "$900.00", "—"],
+  ]);
+  const keys = { ...MONTHLY, columns: ["category", "change", "amount"], labels: { change: "Since last month" }, sort: "-change" };
+  const placed = draw(table, keys, compilePipeline(checkPanel({ view: "table", ...keys }, true).panel as Panel, NOW)(BY_CATEGORY));
+  assert.deepEqual(headsOf(placed), ["category", "Since last month", "amount"]);
+  assert.deepEqual(cellsOf(placed)[0], ["food", "15", "75"]);
+});
+
+test("a grouped compare bar marks each bar's height before with a quiet tick, said with the bar and in the table of points", () => {
+  const keys = { source: "s", where: { at: "this month" }, group: "category", y: "amount", agg: "sum", compare: "previous", format: { amount: "$0,0" } };
+  const rows = compilePipeline(checkPanel({ view: "bar", ...keys }, true).panel as Panel, NOW)(BY_CATEGORY);
+  const el = draw(bar, keys, rows);
+  const ticks = [...el.querySelectorAll("line.gz-before")];
+  assert.equal(ticks.length, 2, "food and travel were there before; home wasn't");
+  assert.ok(ticks.every((t) => t.classList.contains("gz-goal")), "drawn as the goal line is");
+  // Travel was only there before: it keeps its place on the axis for its tick, with no bar.
+  assert.deepEqual([...el.querySelectorAll("text.gz-axis")].slice(-3).map(text_), ["food", "home", "travel"]);
+  assert.equal(el.querySelectorAll("path.gz-bar").length, 2);
+  // Above the chart, the last group with a bar, not travel's bare name.
+  assert.equal(text_(el.querySelector(".gz-readout")), "home · $700");
+  const summary = el.querySelector("svg")!.getAttribute("aria-label") ?? "";
+  assert.match(summary, /food \$75 \(before \$60\), home \$700/);
+  const table_ = [...el.querySelectorAll("table tr")].map((tr) => [...tr.querySelectorAll("th, td")].map(text_));
+  assert.deepEqual(table_.slice(1), [["food", "$75", "$60"], ["home", "$700", "–"], ["travel", "–", "$900"]]);
+  assert.equal(table_[0].at(-1), "before");
+});
+
+test("compare on a table or bar is checked: groups that aren't periods, the date window its own, no stack and no share", () => {
+  // A key left out, not one written empty, which a strict panel takes as typed.
+  const errors = (view: string, keys: Record<string, unknown>) => {
+    const typed = Object.fromEntries(Object.entries({ view, ...MONTHLY, ...keys }).filter(([, v]) => v !== undefined));
+    return checkPanel(typed, true).errors;
+  };
+  const chart = { columns: undefined, y: "amount" };
+  assert.deepEqual(errors("table", {}), []);
+  assert.deepEqual(errors("bar", chart), []);
+  assert.deepEqual(errors("table", { group: undefined, columns: ["at", "amount"], agg: undefined }), ["compare on a table needs group, e.g. group: category"]);
+  assert.deepEqual(errors("table", { group: "at", per: "week", columns: ["at", "amount"] }), ["compare works on groups, not periods; leave out per"]);
+  assert.deepEqual(errors("table", { where: { category: "food" } }), ["compare needs a date window in where, e.g. where: {at: this week}"]);
+  assert.deepEqual(errors("bar", { ...chart, y: ["amount", "tip"], stack: true }), ["compare doesn't work with stack"]);
+  assert.deepEqual(errors("table", { columns: undefined, agg: "share", of: { category: "food" } }), ["compare doesn't work with share"]);
+  assert.deepEqual(errors("table", { columns: undefined, agg: "streak" }), ["agg: streak only works on number and progress", "compare doesn't work with streak"]);
+  assert.deepEqual(errors("line", chart), ['"compare" doesn\'t apply to line']);
+  const { where: _, ...noWindow } = MONTHLY;
+  const inBlock = readSpec({ app: "x", data: { month: { source: "s", where: { at: "this month" } } }, panels: [{ view: "table", ...noWindow, source: "month" }] })!;
+  assert.deepEqual(inBlock.errors, []);
+  const above = readSpec({ app: "x", data: { month: { source: "s", where: { at: "this month" } }, food: { source: "month" } }, panels: [{ view: "table", ...noWindow, source: "food" }] })!;
+  assert.deepEqual(above.errors, ["panel 1: compare needs the date window in this panel's own where"]);
 });
 
 // ---- goal -----------------------------------------------------------------------------------------

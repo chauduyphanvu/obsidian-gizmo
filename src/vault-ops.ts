@@ -36,8 +36,8 @@ export interface VaultWrites {
   appendLine(path: string, line: string): Promise<boolean>;
   /** Makes a note; its text, or false when one is already there. Never overwrites. */
   createNote(path: string, frontmatter: Record<string, unknown>, body: string): Promise<string | false>;
-  /** Ticks or unticks a task; false, writing nothing, when it can't be found for sure. */
-  setTaskDone(path: string, line: number, text: string, done: boolean): Promise<boolean>;
+  /** Ticks or unticks a task; false, writing nothing, when it can't be found for sure. `repeat: false` adds no next occurrence (see tickLine). */
+  setTaskDone(path: string, line: number, text: string, done: boolean, opts?: { repeat?: boolean }): Promise<boolean>;
   /** Changes an existing note's text in one read-and-write; false when the note is gone. */
   processText(path: string, fn: (text: string) => string): Promise<boolean>;
   /** Moves a note to the trash while `unchanged(text)` holds. */
@@ -115,15 +115,15 @@ export function vaultWrites(files: VaultFiles, yaml: (fm: Record<string, unknown
       }
       return text;
     }),
-    setTaskDone: (given, line, text, done) => queued(given, async (path) => {
+    setTaskDone: (given, line, text, done, opts) => queued(given, async (path) => {
       if (!files.exists(path)) return false;
-      let ticked = false;
+      let ticked: ReturnType<typeof tickLine>;
       const written = await unlessVanished(path, () => process(path, (data) => {
-        const next = tickLine(data, line, text, done);
-        ticked = next !== undefined;
-        return next ?? data;
+        ticked = tickLine(data, line, text, done, undefined, opts?.repeat);
+        return typeof ticked === "string" ? ticked : data;
       }));
-      return written && ticked;
+      if (typeof ticked === "object") throw new Error(ticked.refused);
+      return written && ticked !== undefined;
     }),
     processText: (given, fn) => queued(given, async (path) => {
       if (!files.exists(path)) return false;

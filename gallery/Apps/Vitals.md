@@ -36,20 +36,9 @@ data:
       ago: days(at, today())
       n30: if(first, 0, prev(n30)) + if(ago < 30, 1, 0)
       s30: if(first, 0, prev(s30)) + if(ago < 30, value, 0)
-      low30: min(if(first, "", prev(low30)), if(ago < 30, value, ""))
-      high30: max(if(first, "", prev(high30)), if(ago < 30, value, ""))
-      off30: if(first, 0, prev(off30)) + if(ago < 30 && off, 1, 0)
-      n90: if(first, 0, prev(n90)) + if(ago < 90, 1, 0)
-      s90: if(first, 0, prev(s90)) + if(ago < 90, value, 0)
-      low90: min(if(first, "", prev(low90)), if(ago < 90, value, ""))
-      high90: max(if(first, "", prev(high90)), if(ago < 90, value, ""))
-      off90: if(first, 0, prev(off90)) + if(ago < 90 && off, 1, 0)
       nb: if(first, 0, prev(nb)) + if(ago >= 30 && ago < 60, 1, 0)
       sb: if(first, 0, prev(sb)) + if(ago >= 30 && ago < 60, value, 0)
       avg30: if(n30 > 0, round(s30 / n30, 1), "")
-      avg90: if(n90 > 0, round(s90 / n90, 1), "")
-      range30: if(n30 > 0, text(low30) + " to " + text(high30), "")
-      range90: if(n90 > 0, text(low90) + " to " + text(high90), "")
       change: if(n30 > 0 && nb > 0, round(s30 / n30 - sb / nb, 1), "")
       moved: 'if(change == "", "", if(change == 0, "steady", if(change < 0, "down ", "up ") + text(abs(change)) + if((change < 0) == (what != "sleep"), ", the right way", ", the wrong way")))'
     group: rank
@@ -186,17 +175,21 @@ tabs:
       empty: Nothing logged yet
     - view: table
       title: Each measure, last 30 days
-      source: measures
-      agg: last
-      columns: [what, n30, avg30, range30, off30]
-      labels: {what: Measure, n30: Readings, avg30: Average, range30: Range, off30: Off target}
+      source: readings
+      where: {at: last 30 days}
+      group: rank
+      agg: {what: last what, readings: count, average: avg value, low: min value, high: max value, off: sum off}
+      columns: [what, readings, average, low, high, off]
+      labels: {what: Measure, readings: Readings, average: Average, low: Low, high: High, off: Off target}
       empty: Nothing measured in the last 30 days.
     - view: table
       title: Each measure, last 90 days
-      source: measures
-      agg: last
-      columns: [what, n90, avg90, range90, off90]
-      labels: {what: Measure, n90: Readings, avg90: Average, range90: Range, off90: Off target}
+      source: readings
+      where: {at: last 90 days}
+      group: rank
+      agg: {what: last what, readings: count, average: avg value, low: min value, high: max value, off: sum off}
+      columns: [what, readings, average, low, high, off]
+      labels: {what: Measure, readings: Readings, average: Average, low: Low, high: High, off: Off target}
       empty: Nothing measured in the last 90 days.
     - view: table
       title: Off target, last 90 days

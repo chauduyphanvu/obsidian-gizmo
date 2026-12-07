@@ -24,7 +24,10 @@ import { Background, type AlertNotice } from "../../src/background.ts";
 import { dryLines, type ShortcutResult } from "../../src/background-shortcuts.ts";
 import { parseLine, swallowed } from "../../src/capture.ts";
 import { captureCovers } from "../../src/links.ts";
-import { gizmodEnv } from "./host.ts";
+import { gizmodEnv, pluginFiles } from "./host.ts";
+import { otherTriggerFiles } from "../../src/device.ts";
+import { buildMap } from "../../src/map.ts";
+import { vaultReport } from "../../src/vault-check.ts";
 import { isPlainObject } from "../../src/keys.ts";
 
 const run = promisify(execFile);
@@ -283,6 +286,21 @@ export async function serve(opts: ServeOptions): Promise<Served> {
   }, TICK_MS);
   log(`gizmod ${id} reads ${vaultPath}; ${env.beat.isRunner() ? "it runs background work" : `${env.beat.runner?.name ?? "another device"} runs background work`}`);
 
+  /** Each alert, state rule and rhythm of every app, with why it tells you or doesn't (see alert-status.ts). */
+  const alertStatuses = async () => {
+    const apps = bg.list();
+    const states = new Map(buildMap(apps, env.store().grants, [], await env.activity.list()).apps.map((a) => [a.path, a.state]));
+    const others = await otherTriggerFiles(pluginFiles(env.pluginDir), id).catch(() => []);
+    const out: { app: string; path: string; title: string; lines: string[] }[] = [];
+    for (const a of apps) {
+      for (const w of a.watches ?? []) {
+        const lines = await bg.watchStatus(a.path, w.key, { state: states.get(a.path) ?? "not-opened", beats: env.beat.beats, me: id, others, push: !!opts.ntfyUrl });
+        if (lines) out.push({ app: a.name, path: a.path, title: w.title, lines });
+      }
+    }
+    return out.sort((x, y) => x.app.localeCompare(y.app) || x.path.localeCompare(y.path));
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reply = (status: number, body: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
@@ -330,6 +348,8 @@ export async function serve(opts: ServeOptions): Promise<Served> {
         return reply(200, {
           device: id, vault: vaultPath, runsBackground: env.beat.isRunner(), runner: env.beat.runner?.name, apps: bg.list().length,
           paused: bg.paused().map((p) => ({ app: p.name, path: p.path, reason: p.reason, since: new Date(p.since).toISOString() })),
+          alerts: await alertStatuses(),
+          check: vaultReport(await bg.vaultFacts({ me: id, beats: env.beat.beats })),
         });
       }
       if ((req.method === "POST" && parts[0] === "run") || (req.method === "GET" && parts[0] === "get")) {
@@ -488,7 +508,21 @@ function flag(args: string[], name: string): string | undefined {
 
 const fieldsOf = (args: string[]) => Object.fromEntries(args.filter((a) => a.includes("=")).map((a) => [a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)]));
 
-async function client(method: string, path: string, body?: unknown): Promise<number> {
+/** GET /status as the command line prints it: who runs background work, what is paused, each alert's lines, and the vault's check. */
+export function statusText(body: Record<string, unknown>): string {
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  const out = [`gizmod ${text(body.device)} reads ${text(body.vault)}.`];
+  out.push(body.runsBackground ? "It runs background work." : body.runner ? `${text(body.runner)} runs background work.` : "No device runs background work.");
+  for (const p of (body.paused ?? []) as { app: string; reason: string }[]) out.push(`Paused: ${p.app}: ${p.reason}.`);
+  for (const a of (body.alerts ?? []) as { app: string; title: string; lines: string[] }[]) {
+    out.push("", `${a.app} · ${a.title}`, ...a.lines.map((l) => `  ${l}`));
+  }
+  const check = (body.check ?? []) as { text: string; open?: string }[];
+  if (check.length) out.push("", "Check the vault", ...check.map((i) => `  ${i.text}${i.open ? ` (${i.open})` : ""}`));
+  return out.join("\n");
+}
+
+async function client(method: string, path: string, body?: unknown, show: (reply: Record<string, unknown>) => string = (r) => JSON.stringify(r, null, 2)): Promise<number> {
   const port = Number(process.env.GIZMOD_PORT ?? DEFAULT_PORT);
   const token = readFileSync(join(homeDir(), "token"), "utf8").trim();
   const res = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -499,7 +533,8 @@ async function client(method: string, path: string, body?: unknown): Promise<num
     console.error(`gizmod isn't answering on port ${port}`);
     return 1;
   }
-  print(JSON.stringify(await res.json(), null, 2));
+  const reply = await res.json() as Record<string, unknown>;
+  print(res.ok ? show(reply) : JSON.stringify(reply, null, 2));
   return res.ok ? 0 : 1;
 }
 
@@ -523,7 +558,7 @@ export async function main(args: string[]): Promise<number> {
     case "dry": return client("POST", `/dry/${enc(rest[0])}/${enc(rest[1])}`, fieldsOf(rest.slice(2)));
     case "get": return client("GET", `/get/${enc(rest[0])}/${enc(rest[1])}`);
     case "do": return client("POST", "/do", { line: rest.join(" ") });
-    case "status": return client("GET", "/status");
+    case "status": return client("GET", "/status", undefined, statusText);
     case "install": {
       const vault = flag(rest, "vault");
       if (!vault) throw new Error("install needs --vault <path>");

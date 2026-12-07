@@ -5,6 +5,7 @@ data:
     source: "[[Spend]]"
     lines: planned
     where: {matched: "", trip: ""}
+    labels: {note: Bill, amount: Amount}
   soon:
     source: bills
     where: {at: next 30 days}
@@ -15,6 +16,8 @@ data:
     source: "[[Spend]]"
     lines: planned
     where: {at: next 365 days, matched: "", trip: ""}
+    field: amount
+    agg: sum
   renewals:
     source: "[[Renewal]]"
     lines: planned
@@ -55,14 +58,12 @@ tabs:
       source: late
       sort: at
       columns: [note, amount]
-      labels: {note: Bill, amount: Amount}
       empty: No bill is overdue.
     - view: table
       title: Coming up
       source: soon
       sort: at
       columns: [note, amount]
-      labels: {note: Bill, amount: Amount}
       edit: true
       empty: No bill planned in the next 30 days. Plan one with its day, e.g. 15.49 STREAMFLIX fun @+30d.
     - view: table
@@ -77,8 +78,6 @@ tabs:
     - view: number
       title: The next 12 months
       source: year
-      field: amount
-      agg: sum
       label: in bills planned
     - view: bar
       title: Each month's bills
@@ -86,7 +85,6 @@ tabs:
       group: at
       per: month
       y: amount
-      agg: sum
       format: "$0,0"
       labels: {amount: Planned}
     - view: table
@@ -94,7 +92,6 @@ tabs:
       source: year
       group: note
       columns: [note, count, amount]
-      agg: sum
       sort: -amount
       labels: {note: Bill, count: Times, amount: In 12 months}
       empty: No bill planned in the next 12 months.

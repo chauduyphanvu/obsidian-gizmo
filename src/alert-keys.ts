@@ -2,9 +2,10 @@ import type { Panel } from "./spec.ts";
 import { secretIds } from "./template.ts";
 import { isFigure, typedFields } from "./panel.ts";
 
-/** One alert that is true now: the app it belongs to, its panel's title, and its value. */
+/** One alert that is true now: the app it belongs to, its key (see Background.watchStatus), its panel's title, and its value. */
 export interface AlertItem {
   appPath: string;
+  key: string;
   app: string;
   title: string;
   text: string;
@@ -15,6 +16,8 @@ export interface AlertFeed {
   list(): AlertItem[];
   /** Calls back on every change; returns what stops it. */
   subscribe(cb: () => void): () => void;
+  /** Opens an alert's status (see alert-status.ts); absent where there is no window to open it in. */
+  status?(item: AlertItem): void;
 }
 
 export const SHORTCUT = /^[a-z0-9-]+$/;

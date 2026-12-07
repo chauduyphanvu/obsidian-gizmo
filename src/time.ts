@@ -396,6 +396,20 @@ export function daysInMonth(y: number, m: number): number {
   return new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
 }
 
+/**
+ * A date (`YYYY-MM-DD`) n days, weeks, months or years on: calendar arithmetic, the same in every
+ * zone. A month or a year keeps its day, or takes the last day of a shorter month (Jan 31 and a month is Feb 28).
+ */
+export function stepDate(date: string, per: Per, n: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const months = per === "month" ? n : per === "year" ? 12 * n : 0;
+  const ny = y + Math.floor((m - 1 + months) / 12);
+  const nm = (((m - 1 + months) % 12) + 12) % 12;
+  const days = per === "day" ? n : per === "week" ? 7 * n : 0;
+  const t = new Date(Date.UTC(ny, nm, Math.min(d, daysInMonth(ny, nm)) + days));
+  return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`;
+}
+
 /** A moment's date, `YYYY-MM-DD`, locally or in a zone. */
 export function dayIn(t: number, zone?: string): string {
   const x = calendarOf(zone).fields(t);

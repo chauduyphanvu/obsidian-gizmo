@@ -3,17 +3,21 @@ import { refusal, type Expectation } from "./expect.ts";
 import type { Change } from "./activity.ts";
 import { textHash } from "./hash.ts";
 import { fillTemplate, fillWith, formatValue, getPath, toNumber, type Row } from "./data.ts";
-import { stampOf, stampParts } from "./time.ts";
-import { saveTarget, type Panel } from "./spec.ts";
+import { stampOf, stampParts, toTime } from "./time.ts";
+import { saveTarget, type Panel, type SaveTarget } from "./spec.ts";
 import { appendPath, basename, defaultDataPath, withoutDefinition } from "./store.ts";
-import { frontmatterStore, type DataStore } from "./datastore.ts";
+import { frontmatterStore, type DataStore, type Edit, type RowRef } from "./datastore.ts";
+import { ROW_INDEX } from "./row-marks.ts";
+import { RUNNING } from "./sources/list.ts";
 import { startOf } from "./keys.ts";
 import { ROW_FIELDS } from "./kind.ts";
 import { hasRule, ruleOf, settledBy } from "./match.ts";
 import { rowIdOf } from "./ledger-store.ts";
+import { rowId } from "./ledger.ts";
+import { plannedAgain } from "./capture.ts";
 import { compileFormula, formulaReads, rowFormula, type FormulaEnv } from "./formula.ts";
 import { readRef } from "./template.ts";
-import { checklistList, formFields, keptFields } from "./panel.ts";
+import { checklistList, elapsedFields, formFields, keptFields } from "./panel.ts";
 import { asField } from "./units.ts";
 
 /**
@@ -40,6 +44,8 @@ export interface ActionDeps {
    * at `at`. A row saved to a kind for a time still to come is planned; one for now or before is logged.
    */
   plan?: Date[];
+  /** How long after each time it's done the next row is planned (`3 months`), kept on the planned row a kind saves. */
+  again?: string;
   /** Saves for a what-if: a row saved to a kind is planned, whatever its time, until Keep makes it real. */
   whatIf?: boolean;
   /** A note's properties: a kind's `match:` settles the planned row a logged row matches. */
@@ -134,7 +140,8 @@ async function saveToKind(target: { name: string; at: string }, saved: Row, deps
   const own = Object.fromEntries(Object.entries(saved).filter(([k]) => !ROW_FIELDS.includes(k)));
   const rows = (deps.plan ?? [undefined]).map((t): Row => {
     const at = t ?? deps.at;
-    return { ...own, ...(t && { at: stampOf(t) }), ...((deps.whatIf || (at && at.getTime() > now)) && { line: "planned" }) };
+    const planned = deps.whatIf || (at && at.getTime() > now);
+    return { ...own, ...(t && { at: stampOf(t) }), ...(planned && { line: "planned", ...(deps.again && { again: deps.again }) }) };
   });
   if (rows.length > 1) {
     const done = await store.batch(rows.map((row) => ({ op: "add", list: target.name, row })));
@@ -152,8 +159,16 @@ async function saveToKind(target: { name: string; at: string }, saved: Row, deps
   const plan = settledBy(row, await store.rows(target.name), rule);
   const id = plan && rowIdOf(plan);
   if (!plan || id === undefined) return;
-  const set = await store.set(target.name, { id, shown: plan }, "matched", added.id);
-  if ("row" in set) changes.push({ kind: "row-edited", path: store.dataPath, list: target.name, row: set.row, field: "matched", from: plan.matched, to: added.id, ...(set.event && { event: set.event }) });
+  const edits: Edit[] = [{ op: "set", list: target.name, ref: { id, shown: plan }, field: "matched", value: added.id }];
+  // As accepting a writer's row does: its id comes from the row it follows, so two devices settling that row plan one next row.
+  const next = plannedAgain(plan, row);
+  const nextId = rowId(`again\n${id}`);
+  if (next) edits.push({ op: "add", list: target.name, row: next, id: nextId });
+  const done = await store.batch(edits);
+  if ("refused" in done) return;
+  const [set, more] = done;
+  changes.push({ kind: "row-edited", path: store.dataPath, list: target.name, row: set.row, field: "matched", from: plan.matched, to: added.id, ...(set.event && { event: set.event }) });
+  if (more && !more.already) changes.push({ kind: "row-added", path: store.dataPath, list: target.name, row: more.row, ...(more.event && { event: more.event }), id: nextId });
 }
 
 /** Characters Obsidian won't take in a file name. */
@@ -329,6 +344,96 @@ export async function tickItem(p: Panel, item: string, deps: ActionDeps): Promis
   if (!ticked) return { ok: true, already: true };
   const logged = deps.log?.(p.title ?? p.label ?? list, [{ kind: "checklist", path: deps.dataPath, list, item, checked: true, ...(ticked.event && { event: ticked.event }) }]);
   return { ok: true, ...(logged && { logged }) };
+}
+
+/** Where a stopwatch saves: its check makes that a list or a kind. */
+type ListTarget = Extract<SaveTarget, { kind: "list" }>;
+
+/** What the activity log calls a stopwatch's writes. */
+const sessionName = (p: Panel) => p.title ?? p.label ?? "Timer";
+
+/** A saved row as a panel was given it, to find again where it is kept. */
+function refOf(row: Row): RowRef {
+  const index = (row as Record<symbol, unknown>)[ROW_INDEX];
+  return { id: rowIdOf(row), index: typeof index === "number" ? index : undefined, shown: row };
+}
+
+/** A stopwatch's write that threw, said as a save that failed. */
+function failed(deps: ActionDeps, e: unknown): ActionResult {
+  const message = (e as Error).message;
+  return stopped(deps, message, `Couldn't save: ${message}`);
+}
+
+/**
+ * Starts a stopwatch's session: saves an open row into the list or kind its `save` names, at now,
+ * with what its `row` fixes and RUNNING; the fields that read `{elapsed}` wait for Stop, and so do
+ * the app's rules, as the row isn't done. Kept in the activity log.
+ */
+export async function startSession(p: Panel, deps: ActionDeps): Promise<ActionResult> {
+  const target = p.target as ListTarget;
+  const when = deps.now();
+  const stamp = { ...stampParts(when), at: stampOf(when) };
+  const waiting = elapsedFields(p);
+  const fixed = Object.fromEntries(Object.entries(p.row ?? {}).filter(([f]) => !waiting.includes(f)));
+  const typed = asTyped(fillRow(fixed, stamp, { prev: undefined, vars: p.rowVars ?? {}, now: when }), p.targetFields);
+  if ("error" in typed) return stopped(deps, typed.error, `Not saved: ${typed.error}`);
+  const row: Row = { ...typed.row, at: stamp.at, [RUNNING]: true };
+  try {
+    const store = storeFor(deps, target);
+    const { event, id } = await store.add(target.name, row);
+    const logged = deps.log?.(sessionName(p), [{ kind: "row-added", path: store.dataPath, list: target.name, row, ...(event && { event }), ...(id !== undefined && { id }) }]) ?? undefined;
+    return { ok: true, ...(logged && { logged }) };
+  } catch (e) {
+    return failed(deps, e);
+  }
+}
+
+/**
+ * Stops a stopwatch's session: on its open row, each field that reads `{elapsed}` (else `minutes`)
+ * takes the whole minutes since the row's `at`, at least 1, and RUNNING goes, in one write kept in
+ * the activity log. The app's rules about its own lists apply to the row it leaves.
+ */
+export async function stopSession(p: Panel, open: Row, deps: ActionDeps): Promise<ActionResult & { minutes?: number }> {
+  const target = p.target as ListTarget;
+  const now = deps.now();
+  const start = toTime(open.at) ?? now.getTime();
+  const minutes = Math.max(1, Math.round((now.getTime() - start) / 60_000));
+  const stamp = { ...stampParts(new Date(start)), at: open.at };
+  const templates = Object.fromEntries(elapsedFields(p).map((f) => [f, p.row?.[f] ?? "{elapsed}"]));
+  const typed = asTyped(fillRow(templates, { ...open, ...stamp, elapsed: minutes }, { prev: undefined, vars: p.rowVars ?? {}, now }), p.targetFields);
+  if ("error" in typed) return stopped(deps, typed.error, `Not saved: ${typed.error}`);
+  const sets: [string, unknown][] = [...Object.entries(typed.row), [RUNNING, undefined]];
+  if (target.at === undefined || target.at === deps.appPath) {
+    const left: Row = { ...open, ...typed.row };
+    delete left[RUNNING];
+    const refused = refusal(deps.expect ?? [], target.name, left, now);
+    if (refused) return stopped(deps, refused, `Not saved: ${refused}`);
+  }
+  try {
+    const store = storeFor(deps, target);
+    const ref = refOf(open);
+    const done = await store.batch(sets.map(([field, value]): Edit => ({ op: "set", list: target.name, ref, field, value })));
+    if ("refused" in done) return stopped(deps, done.refused === "gone" ? "That row is gone; reload" : "That row has changed; reload");
+    const changes = sets.map(([field, to], i): Change => ({ kind: "row-edited", path: store.dataPath, list: target.name, row: done[i].row, field, from: open[field], to, ...(done[i].event && { event: done[i].event }) }));
+    const logged = deps.log?.(sessionName(p), changes) ?? undefined;
+    return { ok: true, minutes, ...(logged && { logged }) };
+  } catch (e) {
+    return failed(deps, e);
+  }
+}
+
+/** Discards a stopwatch's session left running: deletes its open row, kept in the activity log so Undo brings it back. */
+export async function discardSession(p: Panel, open: Row, deps: ActionDeps): Promise<ActionResult> {
+  const target = p.target as ListTarget;
+  try {
+    const store = storeFor(deps, target);
+    const r = await store.delete(target.name, refOf(open));
+    if ("refused" in r) return stopped(deps, r.refused === "gone" ? "That row is gone; reload" : "That row has changed; reload");
+    const logged = deps.log?.(sessionName(p), [{ kind: "row-deleted", path: store.dataPath, list: target.name, row: r.row, ...(r.index !== undefined && { index: r.index }), ...(r.event && { event: r.event }) }]) ?? undefined;
+    return { ok: true, ...(logged && { logged }) };
+  } catch (e) {
+    return failed(deps, e);
+  }
 }
 
 /**

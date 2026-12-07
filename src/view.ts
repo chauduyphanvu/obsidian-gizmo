@@ -14,6 +14,7 @@ import { TimeRail, typing } from "./rail.ts";
 import { pastEnv } from "./replay.ts";
 import { readSpec } from "./spec.ts";
 import { dataPathOf } from "./store.ts";
+import { SettingsModal } from "./settings-modal.ts";
 import { saveTabNote } from "./tab-note.ts";
 import { toTime } from "./time.ts";
 
@@ -177,7 +178,8 @@ export class AppView extends FileView {
 
   /**
    * The tab's menu: the app's activity, the app as of a time, its data, a reload, the open tab saved
-   * as a note (not ahead, where rows are what-ifs), backtests, and the link to each of its shortcuts.
+   * as a note (not ahead, where rows are what-ifs), its settings (as it is now, when it reads any
+   * value from its own note), backtests, and the link to each of its shortcuts.
    * A link's key is made when one is copied, not when the menu opens, so opening it never writes the
    * plugin's settings.
    */
@@ -193,6 +195,9 @@ export class AppView extends FileView {
     menu.addItem((item) => item.setTitle("Inspect data").setIcon("search-code").setChecked(this.controller?.inspectorShown ?? false).setSection("view").onClick(() => void this.controller?.toggleInspector()));
     menu.addItem((item) => item.setTitle("Reload data").setIcon("refresh-cw").setSection("view").onClick(() => this.controller?.reload()));
     menu.addItem((item) => item.setTitle("Save this tab as a note…").setIcon("file-down").setSection("action").setDisabled(this.ahead !== undefined).onClick(() => void this.saveTab()));
+    if (this.past === undefined && this.ahead === undefined && this.controller?.settings().length) {
+      menu.addItem((item) => item.setTitle("Settings…").setIcon("sliders-horizontal").setSection("action").onClick(() => this.openSettings()));
+    }
     const bg = this.plugin.background;
     const app = bg?.list().find((a) => a.path === path);
     if (path && this.past === undefined && this.ahead === undefined) {
@@ -214,6 +219,14 @@ export class AppView extends FileView {
         copyText(embedBlock(this.app.metadataCache.fileToLinktext(file, "")), () => new Notice(`Copied the embed of ${file.basename}; paste it into any note to show the app there`));
       }));
     }
+  }
+
+  /** Settings…: the values the app reads from its own note, as fields; Save writes those changed as one change, with Undo. */
+  private openSettings(): void {
+    const controller = this.controller;
+    const values = controller?.settings() ?? [];
+    if (!controller || !this.file || !values.length) return;
+    new SettingsModal(this.app, this.file.basename, values, (changes) => controller.saveSettings(changes)).open();
   }
 
   /** Writes what the open tab shows, now or as it was, into a new note beside the app, and opens it in a new tab. */

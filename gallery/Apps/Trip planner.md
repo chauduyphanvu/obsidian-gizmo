@@ -22,6 +22,9 @@ data:
       to_come: if(planned, amount, 0)
       status: if(planned, "planned", "spent")
     where: {mine: true}
+    field: amount
+    agg: sum
+    format: "$0,0.00"
   away:
     source: "[[Spend]]"
     compute:
@@ -39,16 +42,11 @@ tabs:
     - view: number
       title: The trip comes to
       source: costs
-      field: amount
-      agg: sum
-      format: "$0,0.00"
       label: spent, and planned still to come
       alert: "> $this.budget"
     - view: progress
       title: Against the trip's budget
       source: costs
-      field: amount
-      agg: sum
       max: $this.budget
       format: "$0,0"
     - view: form
@@ -89,15 +87,11 @@ tabs:
       title: Spent so far
       source: costs
       field: spent
-      agg: sum
-      format: "$0,0.00"
       label: in dollars, at the rate when each was added
     - view: number
       title: Still to come
       source: costs
       field: to_come
-      agg: sum
-      format: "$0,0.00"
       label: in costs planned for the trip
     - view: number
       title: Today's rate

@@ -5,6 +5,8 @@ import { compileFormula, computeErrors, rowFormula } from "./formula.ts";
 import { sourceDef } from "./sources/registry.ts";
 import { isKindLink } from "./sources/kind.ts";
 import { RESERVED, SOURCE_WORDS, basename, isSet, kindName, storeTarget } from "./store.ts";
+import { ROW_FIELDS } from "./kind.ts";
+import { COMPARED } from "./group.ts";
 import {
   InputRef, NAME, THIS, didYouMean, fillParams, firstRef, namesIn, nearMisses, parseInputs, refsIn, refusedPlaces, secretIds, stringsIn, unsafeValue, type Kit,
 } from "./template.ts";
@@ -27,8 +29,12 @@ export function checkVersion(value: unknown): string | undefined {
 
 /** Keys only a block holds, for others to read: never merged into a panel that doesn't take them. */
 export const BLOCK_ONLY: readonly string[] = ["fields", "record", "into"];
+/** Keys a block holds for the panels that show its rows; a view that doesn't take one leaves it. */
+const SHOWN_KEYS: readonly string[] = ["labels", "format", "values", "field", "agg"];
+/** Those of them whose maps reach the panels of the blocks below it too, entry by entry. */
+const PASSED_KEYS: readonly string[] = ["labels", "format", "values"];
 /** Keys a named source in `data:` may hold. */
-export const BLOCK_KEYS: readonly string[] = [...DATA_KEYS, ...GROUP_KEYS, ...BLOCK_ONLY];
+export const BLOCK_KEYS: readonly string[] = [...DATA_KEYS, ...GROUP_KEYS, ...SHOWN_KEYS, ...BLOCK_ONLY];
 /** Keys that say where a chain's data comes from, so only its root block holds them. */
 const ROOT_KEYS: readonly string[] = ["headers", "from", "lines", "body", "record", "into"];
 /** The most blocks one chain may hold, its root included. */
@@ -192,6 +198,36 @@ function checkChains(blocks: Blocks, errors: string[]): void {
   }
 }
 
+/**
+ * Entries of a block's `labels`, `format` and `values` naming a field its rows never hold, when
+ * those are known: the fields of the kind or the list its chain reads (its nearest `fields`, else
+ * the kind's from `kindFields`), `at`, what the chain computes, and a group's key, count, share,
+ * `agg` set columns and compared before and change. Rows
+ * a chain picks from, or reads from the web, notes, tasks or a file, hold fields no key declares.
+ */
+function shownFieldErrors(blocks: Blocks, kindFields: (link: string) => string[] | undefined): string[] {
+  return [...blocks].flatMap(([name, block]) => {
+    const chain = blockChain(name, blocks).map((n) => blocks.get(n)!);
+    const reads = sourceDef(String(chain[0].source)).id;
+    if ((reads !== "list" && reads !== "kind") || chain.some((b) => b.pick !== undefined)) return [];
+    const fields = fieldsOf(name, blocks);
+    const own = fields ? Object.keys(readFields(fields).types) : reads === "kind" ? kindFields(String(chain[0].source)) : undefined;
+    if (!own) return [];
+    const groups = chain.flatMap((b) => (typeof b.group === "string" ? [b.group] : []));
+    const known = new Set([
+      ...own, ...own.map((f) => `${f}_as`), "at", ...(reads === "kind" ? ROW_FIELDS : []),
+      ...chain.flatMap((b) => Object.keys(b.compute ?? {})), "count", "share",
+      ...groups, ...chain.flatMap((b) => (isPlainObject(b.agg) ? Object.keys(b.agg) : [])),
+      // `compare` is a panel key, so any panel on a grouped block may add these.
+      ...(groups.length ? COMPARED : []),
+    ]);
+    return PASSED_KEYS.flatMap((key) => Object.keys(isPlainObject(block[key]) ? block[key] : {})
+      // A path reads into a value, or names a stacked part (`category.food`).
+      .filter((f) => !known.has(f) && !f.includes("."))
+      .map((f) => `data.${name}: ${key}: "${f}" isn't a field of its rows${didYouMean(f, known)}`));
+  });
+}
+
 /** What a block's root reads, for a `save` naming it, by kind of source. */
 const READS: Record<string, string> = { url: "a web address", base: "a base", tasks: "tasks", file: "a file", this: "the note itself" };
 
@@ -220,7 +256,9 @@ function blockTarget(save: string, blocks: Blocks, fill: (keys: Record<string, u
 
 /** A block's pipeline, run as a stage when a panel names a block further down its chain. */
 function stageKeys(block: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(block).filter(([k]) => k !== "source" && k !== "fields" && !ROOT_KEYS.includes(k)));
+  // A grouped block's agg totals its own groups; otherwise it, like the other shown keys, is only for panels.
+  const grouped = block.group !== undefined && block.group !== null;
+  return Object.fromEntries(Object.entries(block).filter(([k]) => k !== "source" && k !== "fields" && !ROOT_KEYS.includes(k) && ((k === "agg" && grouped) || !SHOWN_KEYS.includes(k))));
 }
 
 /** One block above the one a panel names: its name, for messages, and its pipeline keys. */
@@ -230,7 +268,7 @@ export interface Stage {
 }
 
 /** Keys whose map a panel adds to its block's, entry by entry, rather than replacing it. */
-const ADDED_KEYS: readonly string[] = ["where", "compute"];
+const ADDED_KEYS: readonly string[] = ["where", "compute", ...PASSED_KEYS];
 
 /**
  * A block's map with a panel's entries over it, the block's first: an entry the panel leaves empty
@@ -243,9 +281,11 @@ function addedTo(block: unknown, own: Record<string, unknown>): Record<string, u
 /**
  * A panel whose `source` names a block gets the block's keys; the panel's own keys then replace
  * them one by one, and an empty panel key removes the key it would have inherited. A panel's
- * `where` or `compute` map adds to the block's instead (see addedTo). When the block reads another
- * block, the source keys come from the chain's root and the blocks above the named one become fixed
- * stages, root first. `schema` is the nearest `fields` up the chain.
+ * `where`, `compute`, `labels`, `values` or map `format` adds to the block's instead (see addedTo).
+ * When the block reads another block, the source keys come from the chain's root and the blocks
+ * above the named one become fixed stages, root first; their `labels`, `format` and `values` come
+ * down to it, each block's entries over those of the blocks it reads. `schema` is the nearest
+ * `fields` up the chain.
  */
 export function expandPanel(raw: Record<string, unknown>, blocks: Blocks): {
   template: Record<string, unknown>;
@@ -266,21 +306,33 @@ export function expandPanel(raw: Record<string, unknown>, blocks: Blocks): {
   for (const [key, value] of Object.entries(raw)) {
     if (key !== "source" && value !== null && value !== undefined) template[key] = value;
   }
+  const inherited = Object.fromEntries(Object.entries(block).filter(([k]) => k !== "source"));
+  for (const key of PASSED_KEYS) {
+    let value: unknown;
+    for (const n of chain) {
+      const v = blocks.get(n)![key];
+      if (v !== undefined) value = isPlainObject(v) ? addedTo(value, v) : v;
+    }
+    if (value !== undefined) inherited[key] = value;
+  }
   for (const key of ADDED_KEYS) {
     const own = raw[key];
     if (!isPlainObject(own)) continue;
-    const added = addedTo(block[key], own);
+    const added = addedTo(inherited[key], own);
     if (Object.keys(added).length) template[key] = added;
     else delete template[key];
   }
+  // Only a view with a field (number, progress) totals rows with no group; elsewhere a block's agg waits for one.
+  const group = "group" in raw ? raw.group : inherited.group;
+  const totals = allowed.has("field") || (group !== undefined && group !== null);
   const inherit = (from: string, keys: Record<string, unknown>) => {
     for (const [key, value] of Object.entries(keys)) {
       if (key in raw || (BLOCK_ONLY.includes(key) && !allowed.has(key))) continue;
-      if (def && !allowed.has(key)) errors.push(`"${key}" doesn't apply to ${def.id} (from data.${from})`);
-      else template[key] = value;
+      if (!def || (allowed.has(key) && (key !== "agg" || totals))) template[key] = value;
+      else if (!SHOWN_KEYS.includes(key)) errors.push(`"${key}" doesn't apply to ${def.id} (from data.${from})`);
     }
   };
-  inherit(name as string, Object.fromEntries(Object.entries(block).filter(([k]) => k !== "source")));
+  inherit(name as string, inherited);
   if (chain.length > 1) inherit(chain[0], Object.fromEntries(Object.entries(root).filter(([k]) => ROOT_KEYS.includes(k))));
   template.source = root.source;
   const stages = chain.slice(0, -1)
@@ -554,6 +606,16 @@ export class Expander {
     return { path: this.appPath, blocks, names, kind: "input", params: new Map(), selects: new Map(), carried: new Map() };
   }
 
+  /** What a scope's blocks label, format or map that their rows never hold (see shownFieldErrors). */
+  shownErrors(scope: Scope): string[] {
+    // Only looked up: a link that names no kind is told, and the kind recorded, where a panel reads it.
+    return shownFieldErrors(scope.blocks, (link) => {
+      const path = this.notes?.resolve(storeTarget(link), scope.path);
+      const fm = path === undefined ? undefined : this.notes!.frontmatter(path);
+      return kindName(fm) === undefined ? undefined : Object.keys(readFields(fm!.fields as Record<string, unknown>).types);
+    });
+  }
+
   /**
    * Where a `with` value that carries a run-time value came in: where the caller got it, when it
    * passes on a param of its own that carries one; else here.
@@ -687,6 +749,7 @@ export class Expander {
       return this.expand(entry, inner, base, step, [...chain, path]);
     });
     this.applyOverrides(raw, scope, produced, name, at);
+    this.shownErrors(inner).forEach((e) => at(`${name} ${e}`));
     return produced;
   }
 
@@ -851,7 +914,8 @@ export class Expander {
         return def && ([...COMMON_KEYS, ...def.keys] as string[]).includes(key);
       });
       if (targets.length === 0) {
-        at(`"${key}" doesn't apply to any panel of ${name}`);
+        // What a block holds for the panels that take it is left by those that don't, unless typed here.
+        if (key in keys || !SHOWN_KEYS.includes(key)) at(`"${key}" doesn't apply to any panel of ${name}`);
         continue;
       }
       for (const t of targets) {

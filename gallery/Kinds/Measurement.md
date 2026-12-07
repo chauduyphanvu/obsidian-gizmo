@@ -7,6 +7,12 @@ fields:
   note: text
 import:
   health: {folder: Inbox/Health, at: Date, what: Type, value: Value, where: {Type: "!= Steps", Value: "> 0"}}
+  cuff:
+    at: Date
+    rows:
+      - {what: '="systolic"', value: Systolic}
+      - {what: '="diastolic"', value: Diastolic}
+      - {what: '="pulse"', value: Pulse}
 match: {what: exact, value: 0.1, at: 0d}
 ---
 Each number I measure about myself: my weight in kilograms, the hours I slept, my blood pressure and
@@ -21,3 +27,7 @@ step counts and failed readings (a value of 0) stay out. This note shows a card 
 reading with one you typed, the same measure on the same day within 0.1, so nothing counts twice.
 Accept what is yours and Not mine what isn't. Put the measures your export names in `what` if they
 differ. It asks to read the files in Inbox/Health; the rows are kept in Measurement data.
+
+A blood pressure cuff's export has one line for each reading, with its Date, Systolic, Diastolic and
+Pulse. Run Gizmo: Import rows into a kind… with the cuff way: each line comes in as its three rows,
+and a pulse the cuff didn't take makes none.

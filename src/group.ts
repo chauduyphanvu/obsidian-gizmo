@@ -1,4 +1,4 @@
-import { aggregate, compilePath, compileWhere, getPath, sortRows, type Row } from "./data.ts";
+import { aggregate, compilePath, compileWhere, getPath, sortRows, type Agg, type Row } from "./data.ts";
 import { textOf } from "./text.ts";
 import { dateWindow, type Per, periodStart, shiftPeriod, stampDate, wallTime } from "./time.ts";
 import type { Panel } from "./spec.ts";
@@ -13,7 +13,7 @@ const FILL_LIMIT = 2000;
 /** Most parts a bar stacked by a field is split into: the chart palette's colours, "Other" included. */
 const MAX_PARTS = 6;
 
-type GroupKeys = Pick<Panel, "group" | "per" | "y" | "columns" | "agg" | "where" | "of" | "stack" | "schema">;
+type GroupKeys = Pick<Panel, "group" | "per" | "y" | "columns" | "agg" | "where" | "of" | "stack" | "schema" | "compare">;
 
 /** The column of a grouped row that holds one part of a bar stacked by the field `by`. */
 export const partColumn = (by: string, part: string) => `${by}.${part}`;
@@ -70,10 +70,43 @@ function stackParts(rows: unknown[], by: string, type: string | string[] | undef
   };
 }
 
-/** The fields a grouped panel totals per group: its y series or table columns, less the key and count. */
-export function totalFields(p: Pick<Panel, "group" | "y" | "columns">): string[] {
+/** The aggregates a column of an `agg` set can be: a share stays a panel's one agg, and a streak counts periods, not rows. */
+export const COLUMN_AGGS: readonly Agg[] = ["count", "sum", "avg", "min", "max", "first", "last"];
+
+/** One column of an `agg` set: its name, the aggregate as typed, and the field it reads (none for a count). */
+export interface AggColumn {
+  name: string;
+  agg: string;
+  field?: string;
+}
+
+/** The columns an `agg` set makes, in the order typed, each read from `avg value` or `count`; undefined for one agg. */
+export function aggColumns(p: Pick<Panel, "agg">): AggColumn[] | undefined {
+  if (typeof p.agg !== "object") return undefined;
+  return Object.entries(p.agg).map(([name, text]) => {
+    const [, agg, field] = /^(\S*)\s*(.*)$/.exec(text.trim())!;
+    return field ? { name, agg, field } : { name, agg };
+  });
+}
+
+/** The columns a compare panel adds to each group: its figure over the window before, and how far it moved since. */
+export const COMPARED = ["before", "change"];
+
+/**
+ * The columns a grouped panel totals per group, less the key and count: those its `agg` set names,
+ * else its y series or table columns (less the two a compare panel adds, which no row holds).
+ */
+export function totalFields(p: Pick<Panel, "group" | "y" | "columns" | "agg" | "compare">): string[] {
+  const set = aggColumns(p);
+  if (set) return set.map((c) => c.name);
   const ys = Array.isArray(p.y) ? p.y : p.y ? [p.y] : [];
-  return [...new Set([...ys, ...(p.columns ?? [])])].filter((f) => f !== p.group && f !== "count");
+  return [...new Set([...ys, ...(p.columns ?? [])])].filter((f) => f !== p.group && f !== "count" && !(p.compare && COMPARED.includes(f)));
+}
+
+/** The fields of its rows a grouped panel reads to total them: those its `agg` set's columns name, else its totals. */
+export function fieldsTotalled(p: Pick<Panel, "group" | "y" | "columns" | "agg" | "compare">): string[] {
+  const set = aggColumns(p);
+  return set ? [...new Set(set.flatMap((c) => (c.field === undefined ? [] : [c.field])))] : totalFields(p);
 }
 
 /** Rows from an object of parallel arrays ({time: [...], temp: [...]}), the shape many APIs return. */
@@ -147,11 +180,19 @@ export function groupKeysOf(row: unknown, p: Pick<Panel, "group" | "per">): unkn
 export function groupRows(rows: unknown[], p: GroupKeys, now: Date): Row[] {
   const field = p.group!;
   const getGroup = compilePath(field);
+  const set = aggColumns(p);
   const totals = totalFields(p);
-  const agg = p.agg ?? "count";
+  const agg = typeof p.agg === "string" ? p.agg : "count";
   const of = p.of && compileWhere(p.of, now);
   const by = typeof p.stack === "string" ? p.stack : undefined;
   const sum = (g: unknown[], f: string) => (g.length ? aggregate(g, f, agg, of) ?? null : agg === "sum" ? 0 : null);
+  // Each column of an agg set totals its own field its own way; empty, a count or a sum is 0 and the rest have no value.
+  const total = set
+    ? (g: unknown[], j: number) => {
+      const c = set[j];
+      return g.length ? aggregate(g, c.field, c.agg as Agg) ?? null : c.agg === "sum" || c.agg === "count" ? 0 : null;
+    }
+    : (g: unknown[], j: number) => sum(g, totals[j]);
   const stack = by === undefined ? undefined : stackParts(rows, by, p.schema?.[by], (g) => (totals.length ? Number(sum(g, totals[0])) || 0 : g.length));
   const partCols = stack ? stack.parts.map((part) => partColumn(by!, part)) : undefined;
   const groups = new Map<unknown, unknown[]>();
@@ -180,7 +221,7 @@ export function groupRows(rows: unknown[], p: GroupKeys, now: Date): Row[] {
   }
   const fillGroup = (keyVal: unknown, g: unknown[]): Row => {
     const out: Row = { [field]: keyVal, count: g.length };
-    for (let j = 0; j < totals.length; j++) out[totals[j]] = sum(g, totals[j]);
+    for (let j = 0; j < totals.length; j++) out[totals[j]] = total(g, j);
     if (stack && partCols) {
       if (g.length === 0) {
         const emptyVal = totals.length ? (agg === "sum" ? 0 : null) : 0;

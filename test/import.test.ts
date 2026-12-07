@@ -7,6 +7,7 @@ import { undoEntry } from "../src/activity.ts";
 import { permissionsOf } from "../src/permissions.ts";
 import { readSpec } from "../src/spec.ts";
 import { rowIdOf } from "../src/ledger-store.ts";
+import { matchRows, readMatch } from "../src/match.ts";
 import { fakeBackground, fakeEnv } from "./support/fakes.ts";
 
 const KIND = "Kinds/Spend.md";
@@ -78,6 +79,106 @@ test("an import map's value that starts with = is a formula over the file's colu
     "import.a: what: an import's formula reads the file's columns, not $kind",
     "import.a: value: the formula ends where a value should be",
   ]);
+});
+
+const MEASURE = { what: ["weight", "systolic", "diastolic", "pulse"], value: "number", note: "text", device: "text" } as Record<string, string | string[]>;
+const CUFF = {
+  folder: "Inbox/Cuff", at: "Date", device: "Model",
+  rows: [{ what: '="systolic"', value: "Systolic" }, { what: '="diastolic"', value: "Diastolic" }, { what: '="pulse"', value: "Pulse" }],
+};
+
+test("an import way's rows make one row per entry from each record, sharing the way's at and its other columns; an entry with no number makes none", () => {
+  const r = readImports({ cuff: CUFF }, MEASURE);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.maps[0].rows, [
+    { what: { column: '="systolic"', negate: false, formula: '"systolic"' }, value: { column: "Systolic", negate: false } },
+    { what: { column: '="diastolic"', negate: false, formula: '"diastolic"' }, value: { column: "Diastolic", negate: false } },
+    { what: { column: '="pulse"', negate: false, formula: '"pulse"' }, value: { column: "Pulse", negate: false } },
+  ]);
+  const records = [
+    { Date: "2026-11-17T07:38", Systolic: "128", Diastolic: "83", Pulse: "64", Model: "M3" },
+    { Date: "2026-11-17T19:02", Systolic: "121", Diastolic: "79", Pulse: "", Model: "M3" },
+  ];
+  const one = importRows("measurement", r.maps[0], MEASURE, records);
+  assert.deepEqual(one.rows.map((x) => x.row), [
+    { at: "2026-11-17T07:38", device: "M3", what: "systolic", value: 128, line: "attested" },
+    { at: "2026-11-17T07:38", device: "M3", what: "diastolic", value: 83, line: "attested" },
+    { at: "2026-11-17T07:38", device: "M3", what: "pulse", value: 64, line: "attested" },
+    { at: "2026-11-17T19:02", device: "M3", what: "systolic", value: 121, line: "attested" },
+    { at: "2026-11-17T19:02", device: "M3", what: "diastolic", value: 79, line: "attested" },
+  ]);
+  assert.deepEqual(one.skipped, [], "a reading the cuff didn't take isn't a row that couldn't be read");
+  assert.equal(new Set(one.rows.map((x) => x.id)).size, 5);
+  assert.deepEqual(importRows("measurement", r.maps[0], MEASURE, records).rows.map((x) => x.id), one.rows.map((x) => x.id), "read again, the same ids");
+  // An entry's column replaces the way's for that field; a - turns its sign.
+  const own = readImports({ a: { at: "Date", note: "Note", rows: [{ value: "-Systolic", note: '="from the cuff"' }] } }, MEASURE);
+  assert.deepEqual(importRows("measurement", own.maps[0], MEASURE, [{ Date: "2026-11-17", Systolic: "128", Note: "x" }]).rows.map((x) => x.row), [
+    { at: "2026-11-17", note: "from the cuff", value: -128, line: "attested" },
+  ]);
+});
+
+test("an import way's rows: ids from the way, the record's own id or what it holds, and the entry; counts are of rows; where and a record that can't be read count each entry", () => {
+  const [map] = readImports({ cuff: { ...CUFF, id: "Reading", where: { Systolic: "> 0" } } }, MEASURE).maps;
+  const records = [
+    { Reading: "r1", Date: "2026-11-17T07:38", Systolic: "128", Diastolic: "83", Pulse: "64" },
+    { Reading: "r2", Date: "2026-11-17T08:00", Systolic: "0", Diastolic: "0", Pulse: "0" },
+    { Reading: "r3", Systolic: "120", Diastolic: "80", Pulse: "70" },
+    { Reading: "r4", Date: "2026-11-18T07:30", Systolic: "131", Diastolic: "high", Pulse: "66" },
+  ];
+  const got = importRows("measurement", map, MEASURE, records);
+  assert.deepEqual(got.rows.map((x) => [x.row.what, x.row.value]), [["systolic", 128], ["diastolic", 83], ["pulse", 64], ["systolic", 131], ["pulse", 66]]);
+  assert.equal(got.left, 3, "the failed reading's three rows");
+  assert.deepEqual(got.skipped, ["row 3 has no Date", "row 3 has no Date", "row 3 has no Date", "row 4: Diastolic isn't a number"]);
+  // A reading the cuff revised keeps its ids: they come from its own id and the entry.
+  const revised = importRows("measurement", map, MEASURE, [{ ...records[0], Pulse: "65" }]);
+  assert.deepEqual(revised.rows.map((x) => x.id), got.rows.slice(0, 3).map((x) => x.id));
+  // A way without rows gives the ids it gave before, by what a row holds or by the file's own id.
+  const plain = readImports({ cuff: { at: "Date", what: '="systolic"', value: "Systolic" } }, MEASURE).maps[0];
+  assert.deepEqual(importRows("measurement", plain, MEASURE, [records[0]]).rows.map((x) => x.id), ["5b4fe6d3648fcef9"]);
+  assert.deepEqual(importRows("measurement", { ...plain, id: "Reading" }, MEASURE, [records[0]]).rows.map((x) => [x.id, x.was]), [["1a4e1c9a9e3e242c", "5b4fe6d3648fcef9"]]);
+  const [systolic] = importRows("measurement", { ...map, id: undefined, where: undefined }, MEASURE, [records[0]]).rows;
+  assert.notEqual(systolic.id, "5b4fe6d3648fcef9", "an entry's row is its own, apart from a way's single row");
+});
+
+test("an import way's rows are checked like its own columns", () => {
+  const shape = "rows must be a list of sets of field: column, e.g. rows: [{what: '=\"systolic\"', value: Systolic}]";
+  assert.deepEqual(readImports({
+    a: { at: "Date", rows: [{ what: '="systolic"', valeu: "Systolic" }, { value: "-Note", note: "-Note" }, { at: "Time", folder: "Inbox" }] },
+    b: { at: "Date", rows: [] },
+    c: { at: "Date", rows: { value: "Systolic" } },
+    d: { at: "Date", rows: ["Systolic"] },
+    e: { at: "Date", rows: [{ value: "=round(" }] },
+  }, MEASURE).errors, [
+    "import.a.rows 1: \"valeu\" isn't a field of the kind; its fields are at, what, value, note, device",
+    "import.a.rows 2: a - before a column turns a number's sign, and note isn't a number",
+    "import.a.rows 3: at belongs on the way; its rows share it",
+    "import.a.rows 3: folder belongs on the way; its rows share it",
+    `import.b: ${shape}`,
+    `import.c: ${shape}`,
+    `import.d: ${shape}`,
+    "import.e.rows 1: value: the formula ends where a value should be",
+  ]);
+});
+
+test("a file read with an import way's rows is one activity entry and one Undo, its notice counts rows, and the card pairs each row on its own", async () => {
+  const kind = { kind: "measurement", fields: MEASURE, import: { cuff: { at: "Date", rows: CUFF.rows } }, match: { what: "exact", value: 0.1, at: "0d" } };
+  const path = "Kinds/Measurement.md";
+  const t = fakeEnv({ [path]: { fm: kind } });
+  const spec = readSpec(kind, { notes: t.env.notes, path })!.spec!;
+  const store = t.env.store!("Kinds/Measurement data.md", path);
+  await t.data.ledger!.write("Kinds/Measurement data.md", [{ op: "add", l: "measurement", row: "m1", v: { what: "diastolic", value: 83, at: "2026-11-17T07:40" } }]);
+  const log = (what: string, changes: Parameters<NonNullable<typeof t.env.log>>[0]["changes"]) => t.activity.add({ app: path, actor: "you", what, changes }).then((e) => e?.id);
+  const file = { path: "Inbox/Cuff/nov.csv", text: "Date,Systolic,Diastolic,Pulse\n2026-11-17T07:38,128,83,64\n2026-11-18T07:30,131,85,\n" };
+  const done = await runImport({ store, now: () => t.env.now(), log }, spec.kind!, spec.kind!.imports[0], file);
+  assert.equal(importedText(done, "Measurement", "nov.csv"), "Imported 5 rows from nov.csv into Measurement");
+  const entries = await t.activity.list(path);
+  assert.deepEqual(entries.map((e) => [e.what, e.changes.length]), [["Imported 5 rows from nov.csv", 5]]);
+  const rows = await store.rows("measurement");
+  const m = matchRows(rows.filter((x) => x.line === "attested"), rows.filter((x) => x.line !== "attested"), readMatch(kind.match, MEASURE).rule);
+  assert.deepEqual(m.pairs.map((p) => [p.attested.what, p.logged.what]), [["diastolic", "diastolic"]]);
+  assert.deepEqual(m.attestedOnly.map((x) => x.what), ["systolic", "pulse", "systolic", "diastolic"]);
+  assert.deepEqual(await undoEntry(entries[0], t.undoIO), { undone: 5, total: 5 });
+  assert.deepEqual((await store.rows("measurement")).map((x) => x.what), ["diastolic"]);
 });
 
 test("a kind with an import folder asks to read it; one without asks for nothing", () => {

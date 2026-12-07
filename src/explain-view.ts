@@ -62,12 +62,18 @@ const ROW_CAP = 100;
 const DAY = 86_400_000;
 /** An agg as a word in "The sum of each of food and rent". */
 const AGG_WORDS: Partial<Record<Explanation["agg"], string>> = { avg: "average", min: "least", max: "most" };
+/** What a column of an agg set is, before its field: "Average is the average of value". */
+const FIGURE_WORDS: Record<string, string> = { count: "the count", sum: "the sum of", avg: "the average of", min: "the least", max: "the most", first: "the first row's", last: "the last row's" };
 
 
 /** How the figure comes from its rows, in a sentence, each field by the name the panel gives it. */
 export function howWords(e: Explanation, p: Pick<Panel, "labels">): string {
   if (e.direct) return e.direct;
   const n = e.parts.length;
+  if (e.figures) {
+    const each = listed(e.figures.map((c, i) => `${labelOf(p, c.name)} ${i ? "" : "is "}${FIGURE_WORDS[c.agg]}${c.field === undefined ? "" : ` ${labelOf(p, c.field)}`}`));
+    return `${each[0].toUpperCase()}${each.slice(1)}, over ${plural(n, "row")}.`;
+  }
   if (e.fields) return `The ${AGG_WORDS[e.agg] ?? e.agg} of each of ${listed(e.fields.map((f) => labelOf(p, f)))}, over ${plural(n, "row")}.`;
   const field = e.field === undefined ? "value" : labelOf(p, e.field);
   const left = e.left ? ` ${plural(e.left, "row")} with no number in ${field} ${e.left === 1 ? "is" : "are"} left out.` : "";

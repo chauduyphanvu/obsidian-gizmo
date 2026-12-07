@@ -7,19 +7,20 @@ import { rowsOf, type Row } from "./data.ts";
 import { metIn, type Rhythm } from "./expect.ts";
 import type { DataLayer } from "./datalayer.ts";
 import { fileDep, folderDep, nameDep } from "./deps.ts";
-import { FiredStore, pausedKey } from "./background-fired.ts";
+import { FiredStore, pausedKey, readFired } from "./background-fired.ts";
 import { MAX_SAMPLES, Recorder, recordJobs, type RecordJob } from "./background-record.ts";
 import { RenameMatcher } from "./background-renames.ts";
 import { Shortcuts, brokenShortcuts, labelOf, shortcutFields, type DryRun, type ShortcutResult } from "./background-shortcuts.ts";
 import { Rhythms } from "./background-rhythms.ts";
 import { Pauses } from "./background-pauses.ts";
-import { Watch } from "./background-watch.ts";
-import { Imports } from "./background-imports.ts";
+import { Watch, alertState } from "./background-watch.ts";
+import { Imports, unreadFiles } from "./background-imports.ts";
 import { Asks, type AskFeed } from "./background-asks.ts";
 import { Shares, type WriterRecord } from "./background-share.ts";
 import { askRows, type Ask } from "./asks.ts";
 import { askPath, seenValues, type AskKind } from "./ask.ts";
-import { logFolder } from "./ledger.ts";
+import { logFileParts, logFolder } from "./ledger.ts";
+import type { VaultFacts } from "./vault-check.ts";
 import type { Imported } from "./import.ts";
 import { fingerprint } from "./identity.ts";
 import type { NoteReader } from "./expand.ts";
@@ -28,7 +29,9 @@ import { thisValues } from "./sources/this.ts";
 import {
   panelIds, readSpec, resolvePanel, startingValues, type AppSpec, type Panel, type PanelSpec, type Then,
 } from "./spec.ts";
-import type { AppSummary } from "./map.ts";
+import type { AppState, AppSummary } from "./map.ts";
+import { watchStatus, type WatchFacts } from "./alert-status.ts";
+import type { Beat } from "./device.ts";
 import { askersOf, permissionsOf } from "./permissions.ts";
 import { checkFlows, flowContext, type Verdict } from "./flows.ts";
 import type { AppliedPolicy, Label, Policy } from "./policy.ts";
@@ -198,6 +201,10 @@ export interface AppEntry {
   carried?: number;
   /** A kind whose import folders were read since it was indexed. */
   imported?: boolean;
+  /** What readSpec found wrong with its keys. */
+  problems: string[];
+  /** Its own note's keys as text, to tell an edit of it from an edit of a note it reads. */
+  own: string;
   stop(): void;
 }
 
@@ -227,6 +234,8 @@ export class Background {
   private batchIndexing = false;
   /** By watched panel key, what each alert with `then` already ran for; read once from `env.triggers`. */
   private fired: FiredStore;
+  /** By app, each problem an edit of a kind or component note gave it, with the notes whose edit did. */
+  private broke = new Map<string, Map<string, string[]>>();
 
   /** Alerts true now across the vault, for `view: alerts`. */
   readonly alerts: AlertFeed;
@@ -341,6 +350,13 @@ export class Background {
         })),
         thens: panels.filter((p) => p.then && p.alert === undefined).map((p) => ({ from: labelOf(p, p.view), ...resolved(p.then!) })),
         writesSelf: panels.some((p) => p.append !== undefined && appendPath(p.append) === e.path),
+        problems: e.problems,
+        watches: [
+          ...e.watched.filter((w) => w.ps.panel.alert !== undefined).map((w) => ({
+            key: w.key, title: w.ps.panel.title ?? w.ps.panel.label ?? e.name, kind: w.key.startsWith(`${e.path}\nexpect:`) ? "state" as const : "alert" as const,
+          })),
+          ...e.spec.expect.flatMap((r) => (r.kind === "rhythm" && e.spec.expected[r.id] ? [{ key: `${e.path}\nexpect:${r.id}`, title: r.say ?? r.id, kind: "rhythm" as const }] : [])),
+        ],
         ...(e.spec.kind?.share && { shared: { host: e.spec.kind.share.host } }),
       };
     });
@@ -511,8 +527,8 @@ export class Background {
     return this.shortcuts.captureIndex();
   }
 
-  previewLine(line: string): Promise<{ parsed: Parsed; effects?: string[] }> {
-    return this.shortcuts.previewLine(line);
+  previewLine(line: string, several?: boolean): Promise<{ parsed: Parsed; effects?: string[] }> {
+    return this.shortcuts.previewLine(line, several);
   }
 
   /**
@@ -545,6 +561,10 @@ export class Background {
     return this.shortcuts.capture(line, actor, quiet);
   }
 
+  captureLines(lines: readonly string[], actor?: Actor): ReturnType<Shortcuts["captureLines"]> {
+    return this.shortcuts.captureLines(lines, actor);
+  }
+
   runCaptureLink(params: Record<string, string>): Promise<void> {
     return this.shortcuts.runCaptureLink(params);
   }
@@ -557,6 +577,44 @@ export class Background {
   mayRun(appPath: string): boolean {
     const entry = this.apps.get(appPath) ?? (this.running ? this.index(appPath) : undefined);
     return !!entry && this.granted(entry);
+  }
+
+  /**
+   * What an alert or a rhythm of an app does now and what holds it back, as lines (see alert-status.ts);
+   * undefined when the app has none by that key. `state` is where the app stands with what it was
+   * allowed, `beats` every device's last word, `me` the asking device's id, `others` the other devices'
+   * `triggers` files, and `push` whether gizmod pushes to a phone.
+   */
+  async watchStatus(appPath: string, key: string, ctx: { state: AppState; beats: readonly Beat[]; me: string; others: { device: string; text: string }[]; push?: boolean }): Promise<string[] | undefined> {
+    const entry = this.apps.get(appPath);
+    if (!entry) return undefined;
+    const prefix = `${appPath}\nexpect:`;
+    const ruleId = key.startsWith(prefix) ? key.slice(prefix.length) : undefined;
+    const rhythm = entry.spec.expect.find((r) => r.kind === "rhythm" && r.id === ruleId);
+    const ps = rhythm ? entry.spec.expected[rhythm.id] : entry.watched.find((w) => w.key === key && w.ps.panel.alert !== undefined)?.ps;
+    if (!ps) return undefined;
+    // An app not allowed reads nothing, here as in the background.
+    const r = this.granted(entry) ? await this.evaluate(appPath, ps) : undefined;
+    const now = this.env.now();
+    let reading: WatchFacts["reading"];
+    let rows: Row[] | undefined;
+    if (!r) reading = undefined;
+    else if (!("panel" in r)) reading = { error: "error" in r ? r.error : `it waits for ${r.waiting}` };
+    else if (rhythm) rows = rowsOf(r.rows);
+    else {
+      const s = alertState(r.panel, r.value, r.rows, now);
+      reading = { on: s.on, shown: r.shown, ...(s.rows && { matching: s.rows.length }) };
+    }
+    const fired = [{ device: ctx.me, state: await this.fired.state() }, ...ctx.others.flatMap((o) => {
+      const state = readFired(o.text);
+      return state ? [{ device: o.device, state }] : [];
+    })];
+    return watchStatus({
+      path: appPath, name: entry.name, spec: entry.spec, key, state: ctx.state, verdict: this.verdictNow(entry), fired,
+      beats: ctx.beats, me: ctx.me, away: this.env.away?.() ?? [], now, zone: this.env.zone?.(), note: this.env.frontmatter(appPath),
+      ...(reading && { reading }), ...(entry.checkedAt !== undefined && { checkedAt: entry.checkedAt }), ...(rows && { rows }), ...(ctx.push !== undefined && { push: ctx.push }),
+      ...(this.env.quietAlerts?.() && { quiet: true }),
+    });
   }
 
   /** Whether a row met a rhythm's window by its deadline, as the rule reads its rows now; undefined when the rule isn't there to read. */
@@ -625,6 +683,7 @@ export class Background {
     if (old) {
       old.stop();
       this.apps.delete(from);
+      this.broke.delete(from);
       this.shortcuts.invalidateCaptureIndex();
       this.watch.hide(from);
       this.askQueue.drop(from);
@@ -644,6 +703,7 @@ export class Background {
   private disappeared(old: AppEntry): undefined {
     old.stop();
     this.apps.delete(old.path);
+    this.broke.delete(old.path);
     this.shortcuts.invalidateCaptureIndex();
     this.watch.hide(old.path);
     this.askQueue.drop(old.path);
@@ -696,6 +756,59 @@ export class Background {
     return { paths, ...(waiting.length && { until: Math.min(...waiting.map((w) => w.until)) }) };
   }
 
+  /**
+   * What Check the vault reports (see vault-check.ts), from what this device holds: the logs and data
+   * notes of every app and kind, and, where background work runs, what an import couldn't read. It
+   * only reads. `beats` is every device's last word, and `me` this device's id.
+   */
+  async vaultFacts(ctx: { me: string; beats: readonly Beat[] }): Promise<VaultFacts> {
+    const ledger = this.env.data.ledger;
+    const host = this.env.data.host;
+    const entries = [...this.apps.values()].sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
+    const facts: VaultFacts = { now: this.env.now().getTime(), me: ctx.me, beats: ctx.beats, unreadable: [], logs: [], handEdited: [], copies: [], unread: [], toSend: [] };
+    if (!ledger) return facts;
+    const logs = new Map<string, { files: number; notes: Set<string>; newest: number }>();
+    for (const dataPath of [...new Set([...this.dataNotes().paths, ...entries.map((e) => e.dataPath)])].sort()) {
+      for (const file of await ledger.logFiles(dataPath)) {
+        if (file.bad) facts.unreadable.push({ dataPath, file: file.path, bad: file.bad });
+        const device = logFileParts(file.path)?.device;
+        if (device === undefined) continue;
+        const l = logs.get(device) ?? { files: 0, notes: new Set<string>(), newest: 0 };
+        l.files++;
+        l.notes.add(dataPath);
+        l.newest = Math.max(l.newest, file.newest);
+        logs.set(device, l);
+      }
+    }
+    facts.logs = [...logs].map(([device, l]) => ({ device, files: l.files, notes: l.notes.size, newest: l.newest }));
+    for (const e of entries) {
+      const fm = this.env.frontmatter(e.path) ?? {};
+      const state = await ledger.state(e.dataPath, fm);
+      if (state.handEdited) facts.handEdited.push({ app: e.name, path: e.path });
+      const copies = await ledger.copiesOf(e.dataPath, host.filesIn?.(e.dataPath.slice(0, Math.max(0, e.dataPath.lastIndexOf("/")))) ?? [], fm);
+      if (copies.length) facts.copies.push({ app: e.name, path: e.path, copies: copies.map((c) => c.path) });
+      const kind = e.spec.kind;
+      if (!kind) continue;
+      if (this.granted(e)) {
+        const rows = kind.share ? await this.shares.waiting(e) : 0;
+        if (rows) facts.toSend.push({ kind: e.name, path: e.path, rows });
+      } else if (!this.verdictNow(e)?.violations.length) {
+        const files = await unreadFiles(kind, state, host, this.env.now());
+        if (files.length) facts.unread.push({ kind: e.name, path: e.path, files });
+      }
+    }
+    if (this.env.runsBackground()) {
+      // Only while the kind still reads that file with that way: one moved, deleted or renamed away isn't read again.
+      facts.failures = this.imports.failures().flatMap((x) => {
+        const e = this.apps.get(x.kindPath);
+        const folder = e?.spec.kind?.imports.find((m) => m.name === x.way)?.folder;
+        const there = folder !== undefined && (host.filesIn?.(folder) ?? []).includes(x.file);
+        return e && there ? [{ kind: e.name, path: e.path, file: x.file, error: x.error }] : [];
+      });
+    }
+    return facts;
+  }
+
   /** An app's data note, while it is indexed. */
   dataPathOf(appPath: string): string | undefined {
     return this.apps.get(appPath)?.dataPath;
@@ -742,8 +855,9 @@ export class Background {
     old?.stop();
     this.apps.delete(path);
     this.shortcuts.invalidateCaptureIndex();
-    const entry = spec && this.entry(path, spec, definition, fingerprint(fm!), brokenShortcuts(fm!, spec, read.errors));
+    const entry = spec && this.entry(path, spec, definition, fingerprint(fm!), brokenShortcuts(fm!, spec, read.errors), read.errors, JSON.stringify(fm));
     if (entry && !old) this.arrived(entry);
+    this.noteBreaks(path, old, entry);
     // A panel that is still there keeps its alert's state, so editing the app doesn't tell it again.
     // A rule still there keeps where its rhythm got to, so editing the app doesn't skip a deadline.
     const rhythms = entry?.spec.expect.filter((r) => r.kind === "rhythm").map((r) => `${path}\nexpect:${r.id}`) ?? [];
@@ -764,10 +878,40 @@ export class Background {
   }
 
   /**
+   * What an app read again owes to an edit of a note it reads: a problem it didn't have, while its own
+   * keys stayed the same, came from the kind and component notes whose keys changed; one that came so
+   * stays theirs while the app still has it.
+   */
+  private noteBreaks(path: string, old: AppEntry | undefined, entry: AppEntry | undefined): void {
+    const kept = new Map<string, string[]>();
+    if (entry) {
+      for (const [problem, by] of this.broke.get(path) ?? []) if (entry.problems.includes(problem)) kept.set(problem, by);
+      const read = entry.spec.read;
+      const edited = old && old.own === entry.own
+        ? Object.keys(old.spec.read).filter((p) => p !== path && Object.hasOwn(read, p) && JSON.stringify(old.spec.read[p]) !== JSON.stringify(read[p]))
+        : [];
+      if (edited.length) for (const problem of entry.problems) if (!old!.problems.includes(problem)) kept.set(problem, edited);
+    }
+    if (kept.size) this.broke.set(path, kept);
+    else this.broke.delete(path);
+  }
+
+  /** The apps an edit of a kind or component note gave a problem they still have, each with those problems, by name. */
+  breaksOf(notePath: string): { path: string; name: string; problems: string[] }[] {
+    const out: { path: string; name: string; problems: string[] }[] = [];
+    for (const [path, problems] of this.broke) {
+      const entry = this.apps.get(path);
+      const mine = [...problems].filter(([, by]) => by.includes(notePath)).map(([problem]) => problem);
+      if (entry && mine.length) out.push({ path, name: entry.name, problems: mine });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
+  }
+
+  /**
    * A new entry for an app, listening for changes to what defines it (its note, the components it
    * links) and to the data its pinned and alerting panels read.
    */
-  private entry(path: string, spec: AppSpec, definition: string, print: string, broken: Map<string, string>): AppEntry {
+  private entry(path: string, spec: AppSpec, definition: string, print: string, broken: Map<string, string>, problems: string[], own: string): AppEntry {
     const ids = panelIds(spec.panels.map((ps) => ps.template));
     const shortcuts = new Map<string, PanelSpec>();
     for (const ps of spec.panels) if (ps.panel.shortcut && !shortcuts.has(ps.panel.shortcut)) shortcuts.set(ps.panel.shortcut, ps);
@@ -784,6 +928,8 @@ export class Background {
       records: recordJobs(spec),
       shortcuts,
       broken,
+      problems,
+      own,
       watched: [
         ...spec.panels.flatMap((ps, i) => (ps.panel.pin || ps.panel.alert !== undefined ? [{ key: `${path}\n${ids[i]}`, ps }] : [])),
         // A state rule is watched as an alert is: told, listed in Attention and its then run when a row comes to match.

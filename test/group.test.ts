@@ -90,6 +90,56 @@ test("parallel arrays from an API are grouped as rows", () => {
   assert.deepEqual(run({ hourly }), [{ time: "2026-11-18", count: 2, temp: 11 }, { time: "2026-11-19", count: 1, temp: 6 }]);
 });
 
+const READINGS = [
+  { at: at(2026, 11, 16), what: "weight", value: 80.4 },
+  { at: at(2026, 11, 17), what: "weight", value: 79.6 },
+  { at: at(2026, 11, 17), what: "pulse", value: 64 },
+  { at: at(2026, 11, 18), what: "weight", value: 80 },
+  { at: at(2026, 11, 18), what: "pulse" },
+];
+
+test("agg as a set gives each group a column per name: a count, or an aggregate of a field", () => {
+  const rows = groupRows(READINGS, { group: "what", agg: { readings: "count", average: "avg value", low: "min value", high: "max value", latest: "last value" } }, NOW);
+  assert.deepEqual(rows, [
+    { what: "pulse", count: 2, readings: 2, average: 64, low: 64, high: 64, latest: null },
+    { what: "weight", count: 3, readings: 3, average: 80, low: 79.6, high: 80.4, latest: 80 },
+  ]);
+});
+
+test("agg as a set fills empty periods as one agg does: a count and a sum are 0, the rest empty", () => {
+  const rows = groupRows(READINGS, { group: "at", per: "day", where: { at: "last 4 days" }, agg: { n: "count", total: "sum value", average: "avg value" } }, NOW);
+  assert.deepEqual(rows.map((r) => [r.at, r.n, r.total, r.average]), [
+    ["2026-11-15", 0, 0, null], ["2026-11-16", 1, 80.4, 80.4], ["2026-11-17", 2, 143.6, 71.8], ["2026-11-18", 2, 80, 80],
+  ]);
+});
+
+test("parallel arrays grouped with agg as a set read the fields its columns name", () => {
+  const hourly = { time: ["2026-11-18T00:00", "2026-11-18T12:00", "2026-11-19T00:00"], temp: [4, 11, 6] };
+  const run = compilePipeline({ pick: "hourly", group: "time", per: "day", agg: { low: "min temp", high: "max temp" } }, NOW);
+  assert.deepEqual(run({ hourly }), [{ time: "2026-11-18", count: 2, low: 4, high: 11 }, { time: "2026-11-19", count: 1, low: 6, high: 6 }]);
+});
+
+test("each column of an agg set shows in the unit of its field, as one agg does; a count stays a plain number", () => {
+  const data = { weights: { source: "weights", fields: { weight: "kg", spent: "USD" } } };
+  const panel = (keys: Record<string, unknown>) => readSpec({ app: "x", data, panels: [{ view: "table", source: "weights", group: "at", per: "week", ...keys }] })!.spec!.panels[0].panel;
+  const format = panel({ agg: { n: "count", average: "avg weight", most: "max spent" } }).format as Record<string, string>;
+  assert.deepEqual([format.average, format.most, format.n], [format.weight, format.spent, undefined]);
+  assert.notEqual(format.average, format.most);
+  // A format the panel gives the column wins.
+  assert.equal((panel({ agg: { average: "avg weight" }, format: { average: "0" } }).format as Record<string, string>).average, "0");
+
+  // A field whose unit another field gives is one unit in each of that field's groups, and mixed across any other.
+  const measures = { m: { source: "m", fields: { what: ["weight", "pulse"], value: { type: "number", unit: { what: { weight: "kg", pulse: "bpm" } } } } } };
+  const errors = (keys: Record<string, unknown>) => readSpec({ app: "x", data: measures, panels: [{ view: "table", source: "m", ...keys }] })!.errors;
+  assert.deepEqual(errors({ group: "what", agg: { n: "count", average: "avg value" } }), []);
+  assert.deepEqual(errors({ group: "at", per: "week", agg: { n: "count", average: "avg value" } }), [
+    "panel 1: the avg of value would mix kg, bpm: the unit of value depends on what; add where: {what: weight}, or group: what",
+  ]);
+  const pinned = readSpec({ app: "x", data: measures, panels: [{ view: "table", source: "m", where: { what: "weight" }, group: "at", per: "week", agg: { average: "avg value" } }] })!;
+  assert.deepEqual(pinned.errors, []);
+  assert.equal((pinned.spec!.panels[0].panel.format as Record<string, string>).average, "unit:kg");
+});
+
 test("a streak counts back from today, or from yesterday when today is still open", () => {
   const days = (...ds: number[]) => ds.map((d) => ({ at: at(2026, 11, d) }));
   assert.equal(streak(days(16, 17, 18), "at", "day", NOW), 3);
@@ -120,6 +170,35 @@ test("grouping problems are explained", () => {
     "panel 4: progress can't group rows; for one period use where (e.g. where: {at: this week}) with agg",
     'panel 5: "agg" doesn\'t apply to list',
   ]);
+});
+
+test("agg as a set is checked: its words and fields, with what each was likely meant to be, and where a set can't go", () => {
+  const data = { readings: { source: "readings", fields: { what: ["weight", "pulse"], value: "number", note: "text" } } };
+  const errors = (panel: Record<string, unknown>) => readSpec({ app: "x", data, panels: [{ view: "table", source: "readings", group: "what", ...panel }] })!.errors;
+  assert.deepEqual(errors({ agg: { readings: "count", average: "avg value", low: "min value", high: "max value" } }), []);
+  assert.deepEqual(errors({ agg: { average: "avrg value" } }), ['panel 1: agg.average: "avrg" isn\'t an aggregate (did you mean avg?)']);
+  assert.deepEqual(errors({ agg: { middle: "median value" } }), ['panel 1: agg.middle: "median" isn\'t an aggregate; use count, or sum, avg, min, max, first or last and a field, e.g. avg value']);
+  assert.deepEqual(errors({ agg: { average: "avg vlaue" } }), ['panel 1: agg.average: "vlaue" isn\'t a field (did you mean value?)']);
+  assert.deepEqual(errors({ agg: { average: "avg weight" } }), ['panel 1: agg.average: "weight" isn\'t a field; the rows have what, value, note and at']);
+  assert.deepEqual(errors({ agg: { average: "avg" } }), ["panel 1: agg.average: avg needs a field, e.g. average: avg value"]);
+  assert.deepEqual(errors({ agg: { n: "count value" } }), ["panel 1: agg.n: count takes no field"]);
+  assert.deepEqual(errors({ agg: { right: "share", n: "count" }, of: { what: "weight" } }), ['panel 1: "of" needs agg: share', "panel 1: agg.right: share works only as the panel's one agg"]);
+  assert.deepEqual(errors({ agg: { count: "sum value" } }), ["panel 1: agg.count: each group has a count already; give the column another name"]);
+  assert.deepEqual(errors({ agg: { what: "last what" } }), ["panel 1: agg.what: what is the group's own column; give the column another name"]);
+  assert.deepEqual(errors({ agg: { n: "count", average: "avg value" }, columns: ["what", "n", "averge"] }), ['panel 1: columns: "averge" isn\'t one of the columns agg makes (did you mean average?)']);
+  assert.deepEqual(errors({ agg: {} }), ['panel 1: "agg" has the wrong type (expected text, or a set of name: agg, e.g. {average: avg value})']);
+  // A formula's column is a field of the rows too; a web source's fields aren't known, so aren't checked.
+  assert.deepEqual(errors({ compute: { high: "value > 100" }, agg: { n: "sum high" } }), []);
+  const web = readSpec({ app: "x", panels: [{ view: "table", source: "https://api.example.com/r", group: "what", agg: { average: "avg anything" } }] })!;
+  assert.deepEqual(web.errors, []);
+
+  const chart = (panel: Record<string, unknown>) => readSpec({ app: "x", data, panels: [{ source: "readings", ...panel }] })!.errors;
+  assert.deepEqual(chart({ view: "bar", group: "what", agg: { low: "min value", high: "max value" } }), []);
+  assert.deepEqual(chart({ view: "bar", group: "what", agg: { low: "min value", high: "max value" }, stack: true }), ["panel 1: stack splits one figure; give agg one word, e.g. agg: sum"]);
+  assert.deepEqual(chart({ view: "bar", group: "what", agg: { low: "min value" }, y: "hgh" }), ['panel 1: y: "hgh" isn\'t one of the columns agg makes']);
+  assert.deepEqual(chart({ view: "pie", group: "what", agg: { low: "min value", high: "max value" } }), ["panel 1: agg as a set works on table, bar and line"]);
+  assert.deepEqual(chart({ view: "table", agg: { low: "min value" } }), ['panel 1: "agg" needs "group" here']);
+  assert.deepEqual(chart({ view: "number", agg: { low: "min value" } }), ["panel 1: agg must be one of count, sum, avg, min, max, first, last, streak, share"]);
 });
 
 test("grouping 10,000 rows by week is quick", () => {

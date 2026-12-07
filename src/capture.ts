@@ -3,6 +3,8 @@ import type { PanelSpec } from "./spec.ts";
 import { nearMiss } from "./template.ts";
 import { asField, convert, quantityIn, typedAs, unitDef, unitOf, type FieldUnit, type UnitBy, type UnitDef } from "./units.ts";
 import { typedFields } from "./panel.ts";
+import { ROW_FIELDS } from "./kind.ts";
+import type { Row } from "./data.ts";
 
 /** A shortcut a capture line can run: a form, button or checklist with a name to type. */
 export interface CaptureTarget {
@@ -103,7 +105,7 @@ export function captureTargets(apps: Iterable<CaptureApp>): CaptureIndex {
  * `plan` every time an `@every` plans a row for.
  */
 export type Parsed =
-  | { ok: true; target: CaptureTarget; params?: Record<string, string>; at?: Date; plan?: Date[]; next?: string; rest?: string }
+  | { ok: true; target: CaptureTarget; params?: Record<string, string>; at?: Date; plan?: Date[]; again?: string; next?: string; rest?: string }
   | { ok: false; error: string; target?: CaptureTarget; completions: string[]; next?: string };
 
 /** One word of a line, or one `"…"` value. */
@@ -228,8 +230,11 @@ export function pastDate(word: string, following: string | undefined, now: Date)
   return captureDate(word, following, now);
 }
 
-/** When a row is logged or planned for: one time, or with `plan` every time an `@every` gives, the first of them in `at`. */
-export type When = { at: Date; plan?: Date[] };
+/**
+ * When a row is logged or planned for: one time, or with `plan` every time an `@every` gives, the
+ * first of them in `at`. `again` (`3 months`) is how long after each time it's done the next is planned.
+ */
+export type When = { at: Date; plan?: Date[]; again?: string };
 
 const MONTH_WORD = /^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)$/;
 
@@ -313,15 +318,59 @@ function monthOn(start: Date, k: number): Date {
   return new Date(y, m, Math.min(start.getDate(), daysInMonth(y, m)), start.getHours(), start.getMinutes());
 }
 
+const AGAIN_HELP = "again takes a count and a period: again 3 months, again 1 year, again 2 weeks";
+
+/** The words after `again` as a planned row keeps them (`3 months`, `1 year`); undefined when they aren't a count and a period. */
+function againOf(words: readonly string[]): string | undefined {
+  const [count, per] = words;
+  const n = /^\d+$/.test(count ?? "") ? Number(count) : 0;
+  const period = EVERY.find((p) => per?.toLowerCase() === p || per?.toLowerCase() === `${p}s`);
+  return words.length === 2 && n >= 1 && period ? `${n} ${period}${n === 1 ? "" : "s"}` : undefined;
+}
+
+/** The time `again` (`3 months`, as a planned row keeps it) after `from`; undefined when it doesn't read as a count and a period. */
+export function afterAgain(from: Date, again: string): Date | undefined {
+  const words = again.trim().split(/\s+/);
+  if (againOf(words) === undefined) return undefined;
+  const n = Number(words[0]);
+  const period = EVERY.find((p) => words[1].toLowerCase().startsWith(p))!;
+  const days = period === "day" ? n : period === "week" ? 7 * n : undefined;
+  if (days === undefined) return monthOn(from, period === "year" ? 12 * n : n);
+  return new Date(from.getFullYear(), from.getMonth(), from.getDate() + days, from.getHours(), from.getMinutes());
+}
+
+/**
+ * The row planned next after a planned row with `again` that `done` settles: the same fields, that
+ * long after `done`'s time, keeping `again`. Undefined for a planned row without `again`.
+ */
+export function plannedAgain(plan: Row, done: Row): Row | undefined {
+  const t = toTime(done.at);
+  const at = typeof plan.again === "string" && t !== undefined ? afterAgain(new Date(t), plan.again) : undefined;
+  if (!at) return undefined;
+  const own = Object.fromEntries(Object.entries(plan).filter(([k]) => !ROW_FIELDS.includes(k) && k !== "at"));
+  return { ...own, at: stampOf(at), line: "planned", again: plan.again };
+}
+
+/** One time still to come with the words after its `again`: a row planned then, the next one that long after it's done. */
+function withAgain<W extends When | { error: string } | undefined>(when: W, words: readonly string[], now: Date): W | When | { error: string } {
+  if (!when || "error" in when) return when;
+  if (when.plan) return { error: "again follows one time, not every, e.g. @dec 12 again 3 months" };
+  if (when.at.getTime() <= now.getTime()) return { error: "again plans the next time from a time still to come, e.g. @dec 12 again 3 months" };
+  const again = againOf(words);
+  return again ? { at: when.at, again } : { error: AGAIN_HELP };
+}
+
 /**
  * The time the words after `@` give, every word used: a time (today), a day (at this time of day),
  * or a day and a time. Undefined when they aren't one; why not, for a time still to come. With
  * `ahead` (a line that saves to a kind), a time still to come plans a row, and so does each time of
- * `every <day|week|month> until <date>`.
+ * `every <day|week|month> until <date>`; with `again` too, `again <n> <period>` after the time.
  */
-function readWhen(words: readonly string[], now: Date, ahead = false): When | { error: string } | undefined {
+function readWhen(words: readonly string[], now: Date, ahead = false, again = false): When | { error: string } | undefined {
   const [first, ...more] = words;
   if (!first) return undefined;
+  const cut = ahead && again ? words.findIndex((w) => w.toLowerCase() === "again") : -1;
+  if (cut > 0) return withAgain(readWhen(words.slice(0, cut), now, ahead), words.slice(cut + 1), now);
   if (ahead && first.toLowerCase() === "every") return readEvery(words, now);
   let date = stampParts(now).date;
   let time = more.length ? undefined : captureTime(first);
@@ -343,28 +392,33 @@ function readWhen(words: readonly string[], now: Date, ahead = false): When | { 
 /**
  * A trailing `@when` taken off a line's values: `@yday`, `@8am`, `@fri 13:00`, `@last mon 8:15`.
  * Only when what follows the last `@` reads as a time to the line's end; anything else (an
- * address, `lunch @ cafe`, a quoted or named value) stays a value.
+ * address, `lunch @ cafe`, a quoted or named value) stays a value. With `again` (a capture line),
+ * a time still to come may end `again <n> <period>` (see readWhen).
  */
-export function takeWhen(tokens: readonly Token[], now: Date, ahead = false): { tokens: Token[]; at?: Date; plan?: Date[]; error?: string } {
+export function takeWhen(tokens: readonly Token[], now: Date, ahead = false, again = false): { tokens: Token[]; at?: Date; plan?: Date[]; again?: string; error?: string } {
   const plain = (t: Token) => !t.quoted && t.name === undefined;
   let i = tokens.length - 1;
   while (i >= 0 && plain(tokens[i]) && !tokens[i].text.startsWith("@")) i--;
   const head = tokens[i];
   if (!head || !plain(head) || head.text.length < 2) return { tokens: [...tokens] };
-  const when = readWhen([head.text.slice(1), ...tokens.slice(i + 1).map((t) => t.text)], now, ahead);
+  const when = readWhen([head.text.slice(1), ...tokens.slice(i + 1).map((t) => t.text)], now, ahead, again);
   if (!when) return { tokens: [...tokens] };
   if ("error" in when) return { tokens: tokens.slice(0, i), error: when.error };
-  return { tokens: tokens.slice(0, i), at: when.at, ...(when.plan && { plan: when.plan }) };
+  return { tokens: tokens.slice(0, i), at: when.at, ...(when.plan && { plan: when.plan }), ...(when.again && { again: when.again }) };
 }
 
 
 /**
  * A time to log a row for, as a link's `at=` gives it: the words a line takes after `@` (yday,
- * fri 13:00, 8am), or a stamp (`2026-11-19T08:14-08:00`); never one still to come.
+ * fri 13:00, 8am), or a stamp (`2026-11-19T08:14-08:00`); never one still to come. With `ahead`,
+ * either may end `again <n> <period>`, as a capture line's `@when` does (see readWhen).
  */
 export function logTime(text: string, now: Date, ahead = false): When | { error: string } {
   const typed = text.trim().replace(/^@/, "");
-  const read = readWhen(typed.split(/\s+/), now, ahead);
+  const words = typed.split(/\s+/);
+  const cut = ahead ? words.findIndex((w) => w.toLowerCase() === "again") : -1;
+  if (cut > 0) return withAgain(logTime(words.slice(0, cut).join(" "), now, ahead), words.slice(cut + 1), now);
+  const read = readWhen(words, now, ahead);
   if (read) return read;
   const t = /^\d{4}-\d{2}-\d{2}T/.test(typed) ? toTime(typed) : undefined;
   if (t === undefined) return { error: `at must be a time (yday, fri 13:00, 8am, 2026-11-19T08:14), not “${text}”` };
@@ -385,8 +439,12 @@ export function whenText(at: Date, now: Date): string {
   return `${dayText(at, now)}, ${stampParts(at).time}`;
 }
 
-/** When a row saved to a kind is for, as a preview says it: planned for a time still to come, or each time of an `@every`. */
+/**
+ * When a row saved to a kind is for, as a preview says it: planned for a time still to come, or each
+ * time of an `@every`, or with `again`, how long after each time it's done the next one is.
+ */
 export function plannedText(when: When, now: Date): string | undefined {
+  if (when.again) return `planned ${dayText(when.at, now)}, then ${when.again} after each time it's done`;
   const plan = when.plan;
   if (plan && plan.length > 1) return `planned ${plan.length} times, ${whenText(plan[0], now)} to ${whenText(plan[plan.length - 1], now)}`;
   return when.at.getTime() > now.getTime() ? `planned for ${whenText(when.at, now)}` : undefined;
@@ -485,10 +543,10 @@ export function parseLine(line: string, index: CaptureIndex, now: Date): Parsed 
   if ("error" in tokens) return { ok: false, error: tokens.error, target, completions: [] };
   const rest = tokens;
   if (target.view === "button") {
-    const when = takeWhen(rest, now, target.ahead);
+    const when = takeWhen(rest, now, target.ahead, true);
     if (when.error) return { ok: false, error: when.error, target, completions: [] };
     if (when.tokens.length) return { ok: false, error: `${word} takes no values`, target, completions: [] };
-    return when.at ? { ok: true, target, params: { at: atParam(when, rest) }, at: when.at, ...(when.plan && { plan: when.plan }) } : { ok: true, target };
+    return when.at ? { ok: true, target, params: { at: atParam(when, rest) }, at: when.at, ...(when.plan && { plan: when.plan }), ...(when.again && { again: when.again }) } : { ok: true, target };
   }
   if (target.view === "checklist") {
     const named = rest.find((t) => t.name !== undefined);
@@ -502,15 +560,15 @@ export function parseLine(line: string, index: CaptureIndex, now: Date): Parsed 
   return parseForm(target, rest, now);
 }
 
-/** What a link's `at=` carries for a line's `@when`: the time, or for an `@every`, its words, read again when it runs. */
-function atParam(when: { at?: Date; plan?: Date[] }, tokens: readonly Token[]): string {
-  if (!when.plan) return stampOf(when.at!);
+/** What a link's `at=` carries for a line's `@when`: the time (and its `again`), or for an `@every`, its words, read again when it runs. */
+function atParam(when: { at?: Date; plan?: Date[]; again?: string }, tokens: readonly Token[]): string {
+  if (!when.plan) return `${stampOf(when.at!)}${when.again ? ` again ${when.again}` : ""}`;
   const i = tokens.findLastIndex((t) => !t.quoted && t.name === undefined && t.text.startsWith("@"));
   return [tokens[i].text.slice(1), ...tokens.slice(i + 1).map((t) => t.text)].join(" ");
 }
 
 function parseForm(target: CaptureTarget, tokens: Token[], now: Date): Parsed {
-  const read = parseFields(tokens, target.fields, now, { name: target.name, ahead: target.ahead, units: target.units });
+  const read = parseFields(tokens, target.fields, now, { name: target.name, ahead: target.ahead, again: true, units: target.units });
   const fail = (error: string, completions: string[] = [], next?: string): Parsed => ({ ok: false, error, target, completions, next });
   if (read.errors.length) return fail(read.errors[0], read.completions, read.next);
   // A form saved with nothing typed would be an empty row made by a slip of the Enter key.
@@ -525,7 +583,7 @@ function parseForm(target: CaptureTarget, tokens: Token[], now: Date): Parsed {
     : nextField ? describe(nextField[0], nextField[1]) : undefined;
   const rest = read.rest !== undefined && read.missing.length ? { rest: read.rest } : {};
   if (!read.at) return { ok: true, target, params: read.params, next, ...rest };
-  return { ok: true, target, params: { ...read.params, at: atParam(read, tokens) }, at: read.at, ...(read.plan && { plan: read.plan }), next, ...rest };
+  return { ok: true, target, params: { ...read.params, at: atParam(read, tokens) }, at: read.at, ...(read.plan && { plan: read.plan }), ...(read.again && { again: read.again }), next, ...rest };
 }
 
 /** Do…'s hint over what Enter opens for a line that runs nothing: a shortcut's name alone says what it still needs. */
@@ -562,6 +620,8 @@ export interface FieldValues {
   at?: Date;
   /** Every time an `@every` plans a row for, the first of them in `at`. */
   plan?: Date[];
+  /** How long after each time it's done the next row is planned, from `again` after the `@when`. */
+  again?: string;
   /** The text field that took the rest of the line though fields come after it, which then go by name. */
   rest?: string;
 }
@@ -583,9 +643,10 @@ const isText = (type: string | string[]) => type === "text" || type === "textare
  * time finds its field; a quoted value goes to the next text field; the words left over go to the
  * first text field, together.
  *
- * Either way, a trailing `@when` (see takeWhen) is the time the row is logged for, not a value.
+ * Either way, a trailing `@when` (see takeWhen) is the time the row is logged for, not a value;
+ * with `again` (a capture line), it may end `again <n> <period>`.
  */
-export function parseFields(input: string | readonly Token[], fields: FieldList, now: Date, how: { name: string; loose?: boolean; ahead?: boolean; units?: FieldUnits; picked?: ReadonlyMap<string, string> }): FieldValues {
+export function parseFields(input: string | readonly Token[], fields: FieldList, now: Date, how: { name: string; loose?: boolean; ahead?: boolean; again?: boolean; units?: FieldUnits; picked?: ReadonlyMap<string, string> }): FieldValues {
   const out: FieldValues = { params: {}, missing: [], errors: [], completions: [] };
   const typed = typeof input === "string" ? tokenize(input) : input;
   if ("error" in typed) {
@@ -599,12 +660,13 @@ export function parseFields(input: string | readonly Token[], fields: FieldList,
     if (!out.errors.length) Object.assign(out, { completions, next });
     out.errors.push(error);
   };
-  const when = takeWhen(typed, now, how.ahead);
+  const when = takeWhen(typed, now, how.ahead, how.again);
   const waiting: Waiting[] = [];
   const tokens = how.units ? takeQuantities(when.tokens, how.units, fields, params, fail, waiting) : when.tokens;
   if (out.errors.length && !how.loose) return done(out, fields);
   if (when.at) out.at = when.at;
   if (when.plan) out.plan = when.plan;
+  if (when.again) out.again = when.again;
   if (when.error) {
     fail(when.error);
     if (!how.loose) return done(out, fields);

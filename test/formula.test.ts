@@ -77,6 +77,28 @@ test("missing values give null; comparisons with them give null, == treats null 
   for (const [text, want] of cases) assert.equal(run(text, row), want, text);
 });
 
+test('== and != treat a missing value and "" alike, as where does; nothing else about missing values changes', () => {
+  const row = { a: 1, empty: "", zero: 0, no: false };
+  const cases: [string, unknown][] = [
+    ['nope == ""', true],
+    ['"" == nope', true],
+    ['nope != ""', false],
+    ["nope == empty", true],
+    ['null == ""', true],
+    ['empty == ""', true],
+    ['a == ""', false],
+    ['a != ""', true],
+    ["nope == 0", false],
+    ["nope == zero", false],
+    ["nope == no", false],
+    ["nope != 0", true],
+    ['nope < ""', null],
+    ['nope >= ""', null],
+    ['empty + nope', null],
+  ];
+  for (const [text, want] of cases) assert.equal(run(text, row), want, text);
+});
+
 test("division by zero gives null", () => {
   assert.equal(run("1 / 0"), null);
   assert.equal(run("0 / 0"), null);

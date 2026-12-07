@@ -1,5 +1,7 @@
 import { FuzzySuggestModal, Modal, Notice, Setting, normalizePath, parseYaml, type App, type Plugin, type TFile } from "obsidian";
-import { previewInstall } from "./bundle.ts";
+import { frontmatterOf, previewInstall } from "./bundle.ts";
+import type { NoteReader } from "./expand.ts";
+import { updateLines, updatePlan } from "./update.ts";
 import {
   askLine, componentsNeeded, galleryApps, kitParams, planCopy, setUp, type GalleryApp, type GalleryNote, type KitParam, type Plan,
 } from "./gallery.ts";
@@ -83,27 +85,54 @@ function asksOf(app: App, note: GalleryNote, components: GalleryNote[]): string 
 function chooseApp(app: App, gallery: GalleryApp): void {
   const name = basename(gallery.note.path).toLowerCase();
   const yours = app.vault.getMarkdownFiles().find((f) => f.basename.toLowerCase() === name);
-  if (yours) return new HaveItModal(app, gallery.name, yours).open();
   const components = componentsNeeded(gallery.note, getGalleryNotes());
+  if (yours) return void haveIt(app, gallery, yours, components);
   const params = kitParams(gallery.note, components, parseYaml);
   if (!params.length) return void copyApp(app, gallery, gallery.note, components);
   new SetUpModal(app, gallery, params, asksOf(app, gallery.note, components), (note) => void copyApp(app, gallery, note, components)).open();
+}
+
+/**
+ * The app chosen is in the vault already: the window offering yours, with what the gallery's copy
+ * would change in it (see updatePlan), its links read to the gallery's own notes first. Nothing is
+ * updated from here yet.
+ */
+async function haveIt(app: App, gallery: GalleryApp, yours: TFile, components: GalleryNote[]): Promise<void> {
+  const vault = vaultNotes(app);
+  const own = [gallery.note, ...components];
+  const incomingNotes: NoteReader = {
+    resolve: (link, from) => own.find((n) => basename(n.path).toLowerCase() === basename(link).toLowerCase())?.path ?? vault.resolve(link, from),
+    frontmatter: (path) => {
+      const note = own.find((n) => n.path === path);
+      return note ? frontmatterOf(note.text, parseYaml) : vault.frontmatter(path);
+    },
+  };
+  const plan = updatePlan(await app.vault.cachedRead(yours), gallery.note.text, { path: yours.path, parse: parseYaml, notes: vault, incomingNotes });
+  new HaveItModal(app, gallery.name, yours, "error" in plan ? undefined : updateLines(plan)).open();
 }
 
 /** The app chosen is in the vault already: open yours, or leave it. */
 class HaveItModal extends Modal {
   private name: string;
   private file: TFile;
+  /** What the gallery's copy would change in yours, a line each; undefined when either can't be read. */
+  private changes: string[] | undefined;
 
-  constructor(app: App, name: string, file: TFile) {
+  constructor(app: App, name: string, file: TFile, changes: string[] | undefined) {
     super(app);
     this.name = name;
     this.file = file;
+    this.changes = changes;
   }
 
   onOpen(): void {
     const el = this.contentEl.createDiv({ cls: "gizmo" });
     el.createEl("p", { text: `You already have “${this.name}”.` });
+    if (this.changes?.length) {
+      el.createEl("p", { cls: "gz-muted", text: "What a newer copy would change:" });
+      const list = el.createEl("ul", { cls: "gz-muted" });
+      for (const line of this.changes) list.createEl("li", { text: line });
+    } else if (this.changes) el.createEl("p", { cls: "gz-muted", text: "A newer copy would change nothing." });
     const row = el.createDiv({ cls: "modal-button-container" });
     row.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
     row.createEl("button", { cls: "mod-cta", text: "Open yours" }).addEventListener("click", () => {

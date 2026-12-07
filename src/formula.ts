@@ -406,8 +406,9 @@ function compare(a: unknown, b: unknown): number | undefined {
   return undefined;
 }
 
+/** A missing value equals "" and another missing value, as in `where`; it equals nothing else. */
 function equal(a: unknown, b: unknown): boolean {
-  if (missing(a) || missing(b)) return missing(a) && missing(b);
+  if (missing(a) || missing(b)) return (missing(a) || a === "") && (missing(b) || b === "");
   const x = num(a), y = num(b);
   return x !== undefined && y !== undefined ? x === y : str(a) === str(b);
 }

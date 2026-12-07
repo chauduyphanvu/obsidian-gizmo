@@ -134,7 +134,7 @@ test("lines takes all or the four lines, and only with a source that links to a 
 
 test("a kind can't name a field line, matched or by, which Gizmo keeps on each row", () => {
   const r = readSpec({ kind: "spend", fields: { amount: "number", line: "text" } }, { path: KIND })!;
-  assert.deepEqual(r.errors, ['fields can\'t have "line": Gizmo keeps line, matched, by, writer, imported on each row of a kind']);
+  assert.deepEqual(r.errors, ['fields can\'t have "line": Gizmo keeps line, matched, by, writer, imported, again on each row of a kind']);
   assert.equal(r.spec, undefined);
 });
 

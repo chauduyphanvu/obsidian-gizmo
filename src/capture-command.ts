@@ -2,8 +2,9 @@ import {
   EditorSuggest, Modal, Notice, type Editor, type EditorPosition, type EditorSuggestContext, type EditorSuggestTriggerInfo,
 } from "obsidian";
 import { handler } from "./handler.ts";
-import { undoMessage } from "./activity.ts";
-import { copyText } from "./host.ts";
+import { undoMessage, type LogStore, type UndoResult } from "./activity.ts";
+import { DEVICE_FOLDERS, deviceFile } from "./device.ts";
+import { copyText, pluginFile } from "./host.ts";
 import { captureLine, completed, fallbackHint, parseLine, plannedText, receipt, whenText, type CaptureTarget, type Parsed } from "./capture.ts";
 import { frozen, rowLineText } from "./row-lines.ts";
 import { parseWhatIf, whatIfLine } from "./ahead.ts";
@@ -23,7 +24,7 @@ import { AppView } from "./view.ts";
  */
 function runs(parsed: Parsed & { ok: true }): string {
   const now = new Date();
-  const when = parsed.at && (plannedText({ at: parsed.at, plan: parsed.plan }, now) ?? `at ${whenText(parsed.at, now)}`);
+  const when = parsed.at && (plannedText({ at: parsed.at, plan: parsed.plan, again: parsed.again }, now) ?? `at ${whenText(parsed.at, now)}`);
   return `${parsed.target.app}: ${parsed.target.label}${when ? ` ${when}` : ""}`;
 }
 
@@ -42,37 +43,92 @@ function whatIfApp(plugin: GizmoPlugin, target: CaptureTarget): string {
 }
 
 /** A notice saying a capture line ran, with Undo for what it changed. */
-export function capturedNotice(plugin: GizmoPlugin, line: string, told: string | undefined, entryId: string | undefined): void {
+export function capturedNotice(plugin: GizmoPlugin, line: string, told: string | undefined, entryId: string | readonly string[] | undefined): void {
   const text = told === undefined ? `Ran “${line}”.` : /[.!?]$/.test(told) ? told : `${told}.`;
   // A run that changed nothing to undo is still told, once.
-  if (entryId) undoNotice(plugin, text, entryId);
+  if (entryId?.length) undoNotice(plugin, text, entryId);
   else new Notice(text);
 }
 
-/** A notice saying what was just done, with Undo when the activity log kept what it changed. */
-export function undoNotice(plugin: GizmoPlugin, text: string, entryId: string | undefined): void {
-  if (!entryId) return void new Notice(text);
+/**
+ * A notice saying what was just done, with Undo when the activity log kept what it changed: one
+ * entry, or one in each app that several lines wrote to, undone newest first as one.
+ */
+export function undoNotice(plugin: GizmoPlugin, text: string, entryId: string | readonly string[] | undefined): void {
+  const ids = typeof entryId === "string" ? [entryId] : entryId ?? [];
+  if (!ids.length) return void new Notice(text);
   const frag = createFragment((f) => {
     f.createSpan({ text: `${text} ` });
     const undo = f.createEl("a", { text: "Undo", href: "#" });
     undo.addEventListener("click", handler(async (e) => {
       e.preventDefault();
-      const entry = await plugin.activity.get(entryId);
-      if (!entry) return void new Notice("That change is no longer in the activity log");
-      new Notice(undoMessage(await plugin.undo(entry)));
+      const entries = (await Promise.all(ids.map((id) => plugin.activity.get(id)))).filter((x) => x !== undefined);
+      if (!entries.length) return void new Notice("That change is no longer in the activity log");
+      const all: UndoResult = { undone: 0, total: 0 };
+      for (const entry of entries.reverse()) {
+        // Past a refusal, the entries left are counted as not undone.
+        const r = all.refusal === undefined ? await plugin.undo(entry) : { undone: entry.undone, total: entry.changes.length };
+        all.undone += r.undone;
+        all.total += r.total;
+        all.refusal ??= r.refusal;
+      }
+      new Notice(undoMessage(all));
     }));
   });
   new Notice(frag, 8000);
 }
 
+/** The most lines Do… keeps for ↑ to bring back. */
+export const MAX_RECENT = 50;
+
+/** Lines run in Do…, newest first: `ran`, in the order they ran, before the ones run earlier; a line run again moves up, and only the newest MAX_RECENT stay. */
+export function withRecent(recent: readonly string[], ran: readonly string[]): string[] {
+  return [...new Set([...[...ran].reverse(), ...recent])].slice(0, MAX_RECENT);
+}
+
+/**
+ * The lines run in Do… on this device, newest first, for ↑ and ↓ to bring back: kept in the
+ * plugin's folder in a file only this device writes (`lines/<device>.json`).
+ */
+export class RecentLines {
+  private store: LogStore;
+  private lines: string[] = [];
+  private loaded: Promise<void>;
+
+  constructor(store: LogStore) {
+    this.store = store;
+    this.loaded = store.read().then((text) => {
+      const kept = text ? JSON.parse(text) as unknown : [];
+      this.lines = Array.isArray(kept) ? kept.filter((l): l is string => typeof l === "string").slice(0, MAX_RECENT) : [];
+    }).catch(() => undefined);
+  }
+
+  /** Newest first; none until the file is read. */
+  list(): readonly string[] {
+    return this.lines;
+  }
+
+  /** Puts lines just run first, in the order they ran, and keeps the list. */
+  async add(ran: readonly string[]): Promise<void> {
+    await this.loaded;
+    this.lines = withRecent(this.lines, ran);
+    await this.store.write(JSON.stringify(this.lines)).catch(() => undefined);
+  }
+}
+
+/** The lines of a box's text, blank ones left out. */
+const linesOf = (text: string) => text.split(/\r\n|\r|\n/).filter((l) => l.trim() !== "");
+
 /**
  * A capture line as Do… and Next show it: the line, under it what comes next or what's wrong,
  * completions for the last word (Tab takes the first), and what running it would change, worked
  * out by a dry run. Enter calls `onEnter`. With an `ask` pane (Do…), a line that starts with `?`
- * asks a question of the vault's kinds instead, and shows the answer there (see AskPane).
+ * asks a question of the vault's kinds instead, and shows the answer there (see AskPane). With
+ * `many` (Do…), the box takes several lines, each shown with what it would do or what's wrong,
+ * and with nothing typed, ↑ and ↓ bring back lines run before.
  */
 export class LineBox {
-  readonly input: HTMLInputElement;
+  readonly input: HTMLInputElement | HTMLTextAreaElement;
   private plugin: GizmoPlugin;
   private hint: HTMLElement;
   private chips: HTMLElement;
@@ -84,44 +140,108 @@ export class LineBox {
   private timer = 0;
   /** Do… only: what to offer for a line no shortcut reads (see do-choices.ts), and what taking one ends. */
   private fallback: { choices(line: string): DoChoice[]; done(): void } | undefined;
+  /** Do… only: the lines run before, for ↑ and ↓; with them, the box takes several lines. */
+  private many: { recent: RecentLines } | undefined;
+  /** The input, where it takes several lines. */
+  private area: HTMLTextAreaElement | undefined;
+  /** Each line of several shown with what it would do or why it can't run, when there are several. */
+  private list: HTMLElement;
+  /** Which of the lines run before is shown, by its place from the newest, until something is typed. */
+  private back: number | undefined;
+  /** Why lines of the last several run didn't run, by their text, though they read as ready. */
+  private refused = new Map<string, string>();
 
-  constructor(plugin: GizmoPlugin, el: HTMLElement, placeholder: string, onEnter: () => void, ask?: (el: HTMLElement) => AskPane, fallback?: LineBox["fallback"]) {
+  constructor(plugin: GizmoPlugin, el: HTMLElement, placeholder: string, onEnter: () => void, ask?: (el: HTMLElement) => AskPane, fallback?: LineBox["fallback"], many?: LineBox["many"]) {
     this.plugin = plugin;
     this.fallback = fallback;
-    this.input = el.createEl("input", { cls: "gz-capture-input", type: "text", attr: { placeholder, spellcheck: "false", autocapitalize: "off" } });
+    this.many = many;
+    const attr = { placeholder, spellcheck: "false", autocapitalize: "off" };
+    this.area = many && el.createEl("textarea", { cls: "gz-capture-input", attr: { ...attr, rows: 1 } });
+    this.input = this.area ?? el.createEl("input", { cls: "gz-capture-input", type: "text", attr });
     this.hint = el.createDiv({ cls: "gz-capture-hint gz-muted" });
     this.chips = el.createDiv({ cls: "gz-capture-chips" });
+    this.list = el.createEl("ul", { cls: "gz-capture-lines" });
     this.effects = el.createEl("ul", { cls: "gz-effects" });
     this.ask = ask?.(el);
-    this.input.addEventListener("input", () => this.schedule());
-    this.input.addEventListener("keydown", (e) => {
+    const input: HTMLElement = this.input;
+    input.addEventListener("input", () => {
+      this.back = undefined;
+      this.fit();
+      this.schedule();
+    });
+    input.addEventListener("keydown", (e) => {
       const asking = this.asking();
       if (e.key === "Tab") {
+        if (this.lines().length > 1) return;
         // What was typed since the last preview counts: the line is read again as it is now.
         const bg = this.plugin.background;
-        const now = asking ? undefined : bg ? (this.whatIf()?.parsed ?? parseLine(this.input.value, bg.captureIndex(), new Date())) : undefined;
+        const now = asking ? undefined : bg ? (this.whatIf()?.parsed ?? parseLine(this.line(), bg.captureIndex(), new Date())) : undefined;
         const first = asking ? this.asked?.completions[0] : now && !now.ok ? now.completions[0] : undefined;
         if (first === undefined) return;
         e.preventDefault();
         this.take(first);
       } else if (e.key === "Enter" && !e.isComposing) {
+        // Shift+Enter starts another line where the box takes several.
+        if (e.shiftKey && this.many) return;
         e.preventDefault();
         if (asking && (e.metaKey || e.ctrlKey)) this.ask!.keep();
         else onEnter();
+      } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.isComposing && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+        if (this.recall(e.key === "ArrowUp" ? 1 : -1)) e.preventDefault();
       }
     });
   }
 
+  /**
+   * With nothing typed, or a line run before shown and not changed, the next older (`step` 1) or
+   * newer (-1) line run before; past the newest, nothing again. Whether it moved.
+   */
+  private recall(step: 1 | -1): boolean {
+    const recent = this.many?.recent.list() ?? [];
+    if (this.input.value !== "" && this.back === undefined) return false;
+    const to = (this.back ?? -1) + step;
+    if (to >= recent.length || to < -1 || (to === -1 && this.back === undefined)) return false;
+    this.back = to === -1 ? undefined : to;
+    this.input.value = to === -1 ? "" : recent[to];
+    this.input.setSelectionRange(this.input.value.length, this.input.value.length);
+    this.fit();
+    void this.show();
+    return true;
+  }
+
+  /** A box that takes several lines is as tall as its lines, up to a few; more scroll. */
+  private fit(): void {
+    if (this.area) this.area.rows = Math.min(6, Math.max(1, this.area.value.split("\n").length));
+  }
+
+  /** The lines typed, blank ones left out, where the box takes several; else the line as typed. */
+  private lines(): string[] {
+    return this.many ? linesOf(this.input.value) : [this.input.value];
+  }
+
+  /** The one line typed, as typed, blank lines around it left out. */
+  private line(): string {
+    const lines = this.lines();
+    return lines.length === 1 ? lines[0] : this.input.value;
+  }
+
   /** Whether the line is a question for the ask pane, not a shortcut to run. */
   private asking(): boolean {
-    return this.ask !== undefined && askLine(this.input.value) !== undefined;
+    return this.ask !== undefined && this.lines().length <= 1 && askLine(this.line()) !== undefined;
   }
 
   /** A line that starts `what if`, read as a what-if: nothing real is run or worked out, so it shows only where it goes. */
   private whatIf(): { line: string; parsed: Parsed } | undefined {
     const bg = this.plugin.background;
-    const line = whatIfLine(this.input.value);
+    const line = this.lines().length > 1 ? undefined : whatIfLine(this.line());
     return bg && line !== undefined ? { line, parsed: parseWhatIf(line, bg.captureIndex(), new Date()) } : undefined;
+  }
+
+  /** Why one of several lines can't run with the others, read before any shortcut is: a question, or a what-if. */
+  private aloneIn(line: string): string | undefined {
+    if (askLine(line) !== undefined) return "a question saves nothing; ask it on its own";
+    if (whatIfLine(line) !== undefined) return "what if opens an app; run this line on its own";
+    return undefined;
   }
 
   /** Stops a preview waiting to be worked out, and the answer an ask drew. */
@@ -136,8 +256,8 @@ export class LineBox {
   }
 
   private take(completion: string): void {
-    const question = this.asking() ? askLine(this.input.value) : undefined;
-    this.input.value = question === undefined ? completed(this.input.value, completion) : `? ${completed(question.trimStart(), completion)}`;
+    const question = this.asking() ? askLine(this.line()) : undefined;
+    this.input.value = question === undefined ? completed(this.line(), completion) : `? ${completed(question.trimStart(), completion)}`;
     this.input.focus();
     void this.show();
   }
@@ -148,8 +268,8 @@ export class LineBox {
    */
   choices(): DoChoice[] {
     const bg = this.plugin.background;
-    const line = this.input.value.trim();
-    if (!this.fallback || !bg || !line || this.asking() || this.whatIf()) return [];
+    const line = this.line().trim();
+    if (!this.fallback || !bg || !line || this.lines().length > 1 || this.asking() || this.whatIf()) return [];
     const parsed = parseLine(line, bg.captureIndex(), new Date());
     return parsed.ok || parsed.completions.length ? [] : this.fallback.choices(line);
   }
@@ -159,7 +279,10 @@ export class LineBox {
     const bg = this.plugin.background;
     if (!bg) return;
     const run = ++this.run;
-    const question = this.ask && askLine(this.input.value);
+    const lines = this.lines();
+    if (lines.length > 1) return this.showLines(lines, run);
+    this.list.empty();
+    const question = this.asking() ? askLine(this.line()) : undefined;
     if (this.ask && question !== undefined) {
       const shown = await this.ask.show(question);
       if (run !== this.run) return;
@@ -173,11 +296,14 @@ export class LineBox {
     }
     this.ask?.hide();
     const whatIf = this.whatIf();
-    const { parsed, effects } = whatIf ? { parsed: whatIf.parsed, effects: [] } : await bg.previewLine(this.input.value);
+    const line = this.line();
+    const { parsed, effects } = whatIf ? { parsed: whatIf.parsed, effects: [] } : await bg.previewLine(line);
     if (run !== this.run) return;
+    const refused = this.refused.get(line.trim());
     this.hint.empty();
-    this.hint.toggleClass("gz-error-text", !parsed.ok && this.input.value.trim() !== "");
-    if (!parsed.ok && this.input.value.trim() !== "") this.hint.setText(parsed.next ? `${parsed.error} · ${parsed.next}` : parsed.error);
+    this.hint.toggleClass("gz-error-text", (!parsed.ok && line.trim() !== "") || refused !== undefined);
+    if (refused !== undefined) this.hint.setText(refused);
+    else if (!parsed.ok && line.trim() !== "") this.hint.setText(parsed.next ? `${parsed.error} · ${parsed.next}` : parsed.error);
     else if (parsed.ok && whatIf) this.hint.setText(`What if, in ${basename(whatIfApp(this.plugin, parsed.target))}: ${parsed.target.label}${parsed.at ? ` for ${whenText(parsed.at, new Date())}` : ""}. Nothing real changes until Keep.`);
     else if (parsed.ok) this.hint.setText(`${runs(parsed)}${parsed.next ? ` · next, ${parsed.next}` : ""}`);
     else this.hint.setText("Type a shortcut's name, then its values");
@@ -198,17 +324,48 @@ export class LineBox {
       }
     }
     this.effects.empty();
-    for (const line of effects ?? []) this.effects.createEl("li", { text: line });
+    for (const said of effects ?? []) this.effects.createEl("li", { text: said });
+  }
+
+  /** Shows each of several lines with what it would do, worked out as one of several (see Background.previewLine), or why it can't run. */
+  private async showLines(lines: string[], run: number): Promise<void> {
+    const bg = this.plugin.background!;
+    this.ask?.hide();
+    const shown = await Promise.all(lines.map(async (line): Promise<{ line: string; said: string; ready: boolean }> => {
+      const problem = this.aloneIn(line) ?? this.refused.get(line.trim());
+      if (problem !== undefined) return { line, said: problem, ready: false };
+      const { parsed, effects } = await bg.previewLine(line, true);
+      if (!parsed.ok) return { line, said: parsed.next ? `${parsed.error} · ${parsed.next}` : parsed.error, ready: false };
+      return { line, said: [runs(parsed), ...(effects ?? [])].join(" · "), ready: true };
+    }));
+    if (run !== this.run) return;
+    const ready = shown.filter((s) => s.ready).length;
+    const n = lines.length;
+    this.hint.toggleClass("gz-error-text", !ready);
+    this.hint.setText(ready === n ? `${n} lines ready · Enter runs them as one change` : ready ? `${ready} of ${n} lines ready · Enter runs those; the rest stay to fix` : `None of the ${n} lines can run yet`);
+    this.chips.empty();
+    this.effects.empty();
+    this.list.empty();
+    for (const s of shown) {
+      const li = this.list.createEl("li", { cls: `gz-capture-line ${s.ready ? "is-ready" : "is-problem"}` });
+      li.createSpan({ cls: "gz-capture-line-mark", text: s.ready ? "✓" : "✗", attr: { "aria-label": s.ready ? "Ready" : "To fix" } });
+      li.createSpan({ cls: "gz-capture-line-text", text: s.line.trim() });
+      li.createDiv({ cls: `gz-capture-line-said ${s.ready ? "gz-muted" : "gz-error-text"}`, text: s.said });
+    }
   }
 
   /**
    * Runs the line, as the Do… command does, and says so with Undo; true when it ran. A line it
    * couldn't read is shown where it was typed; one that ran and failed has said why in a notice.
+   * Several lines run as one change (see submitLines).
    */
   async submit(): Promise<boolean> {
     const bg = this.plugin.background;
-    const line = this.input.value.trim();
-    if (!bg || !line) return false;
+    const lines = this.lines();
+    if (!bg || !lines.length) return false;
+    if (lines.length > 1) return this.submitLines(lines);
+    const line = lines[0].trim();
+    if (!line) return false;
     // A question saves nothing: Enter only shows its answer at once.
     if (this.asking()) {
       window.clearTimeout(this.timer);
@@ -222,6 +379,7 @@ export class LineBox {
         return false;
       }
       await openAppAhead(this.plugin, whatIfApp(this.plugin, whatIf.parsed.target), whatIf.line);
+      void this.many?.recent.add([line]);
       return true;
     }
     this.input.disabled = true;
@@ -233,7 +391,45 @@ export class LineBox {
         return false;
       }
       capturedNotice(this.plugin, line, result.told, result.entryId);
+      void this.many?.recent.add([line]);
       return true;
+    } finally {
+      this.input.disabled = false;
+    }
+  }
+
+  /**
+   * Runs those of several lines that can run among others as one change, told once with Undo (see
+   * Background.captureLines). The lines that ran leave the box, and so do those that only partly
+   * ran, which running again would write twice; the others stay, each with why it didn't run. True
+   * when no line is left.
+   */
+  private async submitLines(lines: string[]): Promise<boolean> {
+    const bg = this.plugin.background!;
+    window.clearTimeout(this.timer);
+    const alone = lines.map((l) => this.aloneIn(l));
+    const sent = lines.filter((_, i) => alone[i] === undefined).map((l) => l.trim());
+    this.input.disabled = true;
+    try {
+      const r = await bg.captureLines(sent);
+      this.refused = new Map();
+      const left: string[] = [];
+      const ran: string[] = [];
+      let k = 0;
+      for (const [i, line] of lines.entries()) {
+        const result = alone[i] === undefined ? r.results[k++] : undefined;
+        if (result?.ok) ran.push(line.trim());
+        else if (!result?.partly) left.push(line);
+        // A line that can't be read shows why as its preview says it; why one that reads well didn't run is known only from the run.
+        if (result && !result.ok && !result.partly && result.parsed.ok) this.refused.set(line.trim(), result.error ?? "it didn't run");
+      }
+      if (r.told !== undefined) capturedNotice(this.plugin, sent[0], r.told, r.entryIds);
+      if (ran.length) void this.many?.recent.add(ran);
+      this.input.value = left.join("\n");
+      this.fit();
+      if (!left.length) return true;
+      await this.show();
+      return false;
     } finally {
       this.input.disabled = false;
     }
@@ -246,6 +442,8 @@ export class LineBox {
  */
 /** Gizmo's own windows Do… opens by name (see registerCaptureCommand). */
 let doActions: () => { name: string; run(): void }[] = () => [];
+/** The lines run in Do… on this device, read when it first opens. */
+let recentLines: RecentLines | undefined;
 
 class CaptureModal extends Modal {
   private plugin: GizmoPlugin;
@@ -266,12 +464,13 @@ class CaptureModal extends Modal {
     const plugin = this.plugin;
     const open = (path: string) => void plugin.app.workspace.openLinkText(path, "", false);
     const apps = () => orderApps((plugin.background?.list() ?? []).map((a) => ({ name: a.name, description: a.description, path: a.path })), plugin.app.workspace.getLastOpenFiles(), new Map());
+    recentLines ??= new RecentLines(pluginFile(plugin, deviceFile(DEVICE_FOLDERS.lines, plugin.device.id)));
     const box = new LineBox(plugin, el, "spend 14.5 food lunch, an app, or ? spend this month", () => void this.submit(), (at) => new AskPane(plugin, at, () => this.close()), {
       choices: (line) => doChoices(line, apps(), doActions(), open),
       done: () => this.close(),
-    });
+    }, { recent: recentLines });
     this.box = box;
-    el.createDiv({ cls: "gz-muted", text: "Enter runs it · ? asks your kinds · Tab completes · Esc closes" });
+    el.createDiv({ cls: "gz-muted", text: "Enter runs it · Shift+Enter adds a line · ↑ brings back a recent line · ? asks your kinds · Tab completes · Esc closes" });
     if (this.start) box.input.value = this.start.line;
     void box.show();
     box.input.focus();

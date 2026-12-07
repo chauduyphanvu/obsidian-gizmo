@@ -15,7 +15,9 @@ import { AppChecks, attentionSection } from "./app-checks.ts";
 import { explainSource, type ExplainApp } from "./app-explain.ts";
 import { AppInspector } from "./app-inspector.ts";
 import { Timers } from "./app-timers.ts";
+import { actionDepsOf } from "./actions.ts";
 import { AppWrites } from "./app-writes.ts";
+import { noteSettings, type NoteValue, type SettingsChanges } from "./app-settings.ts";
 import { asOfText } from "./responses.ts";
 import { appData, type Since } from "./since.ts";
 import type { Span } from "./away.ts";
@@ -48,7 +50,7 @@ import { basename, dataPathOf, devicesFolder, isComponent } from "./store.ts";
 import { mountView, pickOf } from "./views/common.ts";
 import { sayBelow } from "./views/addline.ts";
 import { segmented, type Segmented } from "./views/segmented.ts";
-import { sourceOf, viewDef, type PanelCtx, type PanelHandle, type SheetPick, type TimerState, type VerbState, type ViewDef } from "./views/registry.ts";
+import { sourceOf, viewDef, type PanelCtx, type PanelHandle, type RowsChange, type SheetPick, type TimerState, type VerbState, type ViewDef } from "./views/registry.ts";
 import type { AlertFeed } from "./alert-keys.ts";
 import { checklistList } from "./panel.ts";
 import type { OpenTab } from "./tab-note.ts";
@@ -157,6 +159,25 @@ export interface AppEnv {
   since?: Since;
   /** The away days that cover an app (see away.ts), which its streaks skip. */
   away?(appPath: string): Span[];
+  /** The apps an edit of a kind or component note gave a problem (see Background.breaksOf), and word when that may have changed. */
+  breaks?: BreakFeed;
+  /** Opens another app note's source at the line a problem of its keys names. */
+  showProblem?(path: string, problem: string): void;
+  /** Opens the status of an app's alert, by its key (see Background.watchStatus). */
+  alertStatus?(appPath: string, key: string): void;
+}
+
+/** An app an edit of a kind or component note gave problems it didn't have, as the note's card lists it. */
+export interface Break {
+  path: string;
+  name: string;
+  problems: string[];
+}
+
+export interface BreakFeed {
+  list(notePath: string): Break[];
+  /** Calls back whenever the apps were read again; returns what stops it. */
+  subscribe(cb: () => void): () => void;
 }
 
 /** What an app keeps while it is open: input values, selections, the open tab and its timers. */
@@ -266,6 +287,8 @@ export class AppController {
   private definition = "";
   private dataPath = "";
   private unsubscribe: (() => void) | undefined;
+  /** Stops hearing when the apps were read again, for the card on a kind or component note of what an edit broke. */
+  private unhearBreaks: (() => void) | undefined;
   private hosting: Hosting | undefined;
   private grantKey: string;
   private hostPath: string;
@@ -315,6 +338,8 @@ export class AppController {
   private links: string[] = [];
   /** What the app asks for, as drawn last: which kinds' rows it may change. */
   private wanted: string[] = [];
+  /** What Settings… saved, to say under the header drawn for the note's new values (see saveSettings). */
+  private settingsSaid: { text: string; entry?: string } | undefined;
   /** What every panel may ask; each gets its own copy that knows which panel it is (see ctxFor). */
   private ctx: Omit<PanelCtx, "editRow">;
   /** Which read of the note's text, to say why it has no keys, is the latest (see explainNoApp). */
@@ -341,6 +366,12 @@ export class AppController {
       notify: (message) => this.env.notify(message),
       runActions: (p, row) => this.writes.runActions(p, row),
       redraw: (key) => this.redraw(key),
+      deps: () => ({
+        ...actionDepsOf(this.env, this.appPath, this.dataPath),
+        expect: this.spec?.expect ?? [],
+        log: (what, changes) => this.env.log?.({ app: this.appPath, actor: "you", what, changes })?.then((e) => e?.id, () => undefined),
+      }),
+      said: (p, text, entry) => this.sayAfterWrite(p, text, entry),
     });
     this.cards = { env, appPath, hostPath: this.hostPath, grantKey: this.grantKey, hosted: !!hosting, scope: hosting?.kind === "lens" ? hosting.scope : undefined, load: () => this.load() };
     this.readHost();
@@ -373,6 +404,7 @@ export class AppController {
       });
     }
     if (!hosting) this.rail = this.shell.createDiv({ cls: "gz-rail-slot" });
+    if (!hosting && env.breaks) this.unhearBreaks = env.breaks.subscribe(() => this.checks.drawBreaks());
     const current = () => this.env;
     this.ctx = {
       get now() { return current().now(); },
@@ -398,6 +430,7 @@ export class AppController {
         this.timers.reset(key, p);
         this.redraw(key);
       },
+      session: (p, act, open) => this.timers.session(p, act, open),
       select: (name, row) => this.setSelection(name, row),
       selected: (name) => this.selections.get(name),
       alerts: env.alerts,
@@ -435,6 +468,7 @@ export class AppController {
     this.diskTimers.clear();
     this.checks.stop();
     this.asksCard?.stop();
+    this.unhearBreaks?.();
     this.since?.stop();
     this.rhythmRun++;
     window.clearTimeout(this.rhythmTimer);
@@ -467,6 +501,24 @@ export class AppController {
       return drawn ? [{ p: m.p, data: m.shown, el: m.el }] : [];
     });
     return { app: basename(this.appPath), tab: tabs.size > 1 ? this.activeTab : undefined, at: this.env.now(), past: this.env.data.at !== undefined, spec, panels };
+  }
+
+  /** What Settings… lists: each value the app's keys read from its own note (see noteSettings); none hosted, or before its keys are read. */
+  settings(): NoteValue[] {
+    return this.spec && !this.hosting ? noteSettings(this.spec, this.env.frontmatter(this.appPath) ?? {}, this.env.notes, this.appPath) : [];
+  }
+
+  /**
+   * Writes what Settings… changed to the app's own note, as one change, and says so under the header
+   * with Undo. The note's new values draw the app again with a new header, which takes away what was
+   * said under the old one: said now when that has happened, else once it does.
+   */
+  async saveSettings(changes: SettingsChanges): Promise<void> {
+    const before = this.definition;
+    const done = await this.writes.setSettings(changes.properties, changes.with);
+    if (!done.text) return;
+    if (this.definition !== before) this.sayUnder(undefined, done.text, done.entry);
+    else this.settingsSaid = { text: done.text, entry: done.entry };
   }
 
   // ---- Data inspector -----------------------------------------------------------------------
@@ -502,14 +554,21 @@ export class AppController {
   openInPlace(icon: DrawIcon): void {
     if (this.hosting || this.sheet) return;
     this.sheet = new Sheet(this.shell, icon, () => this.closeSheet());
-    // ⌫ or Delete on a focused row of the app's own list deletes it, as the sheet's Delete does; a field's keys are its own.
+    // ⌫ or Delete on a focused row of the app's own list deletes it, or all the rows chosen with it, as the sheet's Delete does; a field's keys are its own.
     this.shell.addEventListener("keydown", (e) => {
       const target = e.target as HTMLElement;
       if ((e.key !== "Backspace" && e.key !== "Delete") || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (!target.classList?.contains("gz-selectable") || !this.ownTab) return;
+      const opened = this.sheet?.opened;
+      if (opened?.pick.rows && opened.ctx.changeRows && target.classList.contains("gz-selected") && this.mounted.get(opened.key)?.el.contains(target)) {
+        e.preventDefault();
+        void opened.ctx.changeRows(opened.pick.rows, { delete: true }).then((done) => { if (done) this.closeSheet(); });
+        return;
+      }
       if (!deleteFocused(target)) return;
       e.preventDefault();
-      if (this.sheet?.opened?.pick.el === target) this.shut(false);
+      // Rows chosen with it are no longer chosen once the sheet showing them closes.
+      if (this.sheet?.opened?.pick.el === target) this.shut(this.sheet.opened.pick.rows !== undefined);
     });
   }
 
@@ -674,6 +733,9 @@ export class AppController {
     const composed = this.composed;
 
     const header = this.freshHeader();
+    const saved = this.settingsSaid;
+    this.settingsSaid = undefined;
+    if (saved) this.sayUnder(undefined, saved.text, saved.entry);
     const past = this.env.data.at;
     if (past !== undefined && this.spec) {
       const now = shownAsNow(this.spec);
@@ -686,6 +748,8 @@ export class AppController {
       if (back) banner.createEl("button", { cls: "gz-past-back", text: "Back to now" }).addEventListener("click", () => back());
     }
     this.checks.drawAhead(header);
+    // A kind or component note (or a note a kind or component used to be) says which apps an edit of it broke.
+    if (!h) this.checks.drawBreaks(header);
 
     if (!result) {
       // A lens whose note no longer fills its params shows nothing until it is taken away.
@@ -1430,6 +1494,7 @@ export class AppController {
       }),
       editRow: (row: Row, field: string, value: unknown) => this.editRow(id, row, field, value),
       deleteRow: (row: Row) => this.deleteRow(id, row),
+      changeRows: (rows: Row[], change: RowsChange) => this.changeRows(id, rows, change),
       theirs: (row: Row) => {
         const m = this.mounted.get(id);
         return m ? this.writes.theirs(m.p, row) : undefined;
@@ -1440,6 +1505,7 @@ export class AppController {
         return !m || this.writes.mayChange(m.p);
       },
       setProperty: (field: string, value: unknown) => this.setProperty(id, field, value),
+      ...(this.ownTab && this.env.alertStatus && { alertStatus: () => this.env.alertStatus!(this.appPath, `${this.appPath}\n${id}`) }),
       ...(this.env.explain && EXPLAINED.includes(this.mounted.get(id)?.p.view ?? "") && { explain: () => this.explainPanel(id) }),
       ...(this.canSayWhy && {
         why: {
@@ -1668,6 +1734,12 @@ export class AppController {
     const m = this.mounted.get(id);
     if (!m || m.idle) return Promise.resolve(undefined);
     return this.writes.deleteRow(m, row, () => void this.loadPanel(m));
+  }
+
+  private changeRows(id: string, rows: Row[], change: RowsChange): Promise<{ entry?: string } | undefined> {
+    const m = this.mounted.get(id);
+    if (!m || m.idle) return Promise.resolve(undefined);
+    return this.writes.changeRows(m, rows, change, () => void this.loadPanel(m));
   }
 
   private setAside(id: string, row: Row): Promise<{ entry?: string } | undefined> {

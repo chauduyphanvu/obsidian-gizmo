@@ -3,9 +3,11 @@ import { when } from "./activity-view.ts";
 import { PRIORITY, saveDevice } from "./device.ts";
 import type GizmoPlugin from "./main.ts";
 import { openMap } from "./map-view.ts";
+import { openVaultCheck } from "./vault-check-view.ts";
 
 const NAME_DESC = "What other devices call this one.";
 const MAP_DESC = "Every app in this vault: what it may do, what makes it act, and Revoke.";
+const CHECK_DESC = "What Gizmo keeps that needs a look: log lines it can't read, edits and copies to import, files waiting, rows waiting to be sent.";
 
 export class GizmoSettings extends PluginSettingTab {
   private plugin: GizmoPlugin;
@@ -52,7 +54,10 @@ export class GizmoSettings extends PluginSettingTab {
       {
         type: "group",
         heading: "Apps",
-        items: [{ name: "Automation map", desc: MAP_DESC, action: () => void openMap(this.plugin) }],
+        items: [
+          { name: "Automation map", desc: MAP_DESC, action: () => void openMap(this.plugin) },
+          { name: "Check the vault", desc: CHECK_DESC, action: () => openVaultCheck(this.plugin) },
+        ],
       },
     ];
   }
@@ -87,5 +92,9 @@ export class GizmoSettings extends PluginSettingTab {
       .setName("Automation map")
       .setDesc(MAP_DESC)
       .addButton((b) => b.setButtonText("Open").onClick(() => void openMap(this.plugin)));
+    new Setting(el)
+      .setName("Check the vault")
+      .setDesc(CHECK_DESC)
+      .addButton((b) => b.setButtonText("Check the vault").onClick(() => openVaultCheck(this.plugin)));
   }
 }

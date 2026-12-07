@@ -25,6 +25,8 @@ export const alerts: ViewDef = {
         noteLink(li, a.app, a.appPath, ctx);
         li.createSpan({ cls: "gz-alert-title", text: a.title });
         li.createSpan({ cls: "gz-alert-value", text: a.text });
+        const feed = ctx.alerts;
+        if (feed?.status) li.createEl("button", { cls: "gz-alert-status", text: "Status" }).addEventListener("click", () => feed.status!(a));
       }
     };
     const stop = ctx.alerts?.subscribe(draw);

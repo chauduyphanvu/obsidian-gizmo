@@ -306,7 +306,7 @@ export interface UndoIO {
   processText(path: string, fn: (text: string) => string): Promise<boolean>;
   /** Moves a note to the trash while `unchanged(text)` holds; says what happened. */
   trashIf(path: string, unchanged: (text: string) => boolean): Promise<"trashed" | "changed" | "gone">;
-  setTaskDone(path: string, line: number, text: string, done: boolean): Promise<boolean>;
+  setTaskDone(path: string, line: number, text: string, done: boolean, opts?: { repeat?: boolean }): Promise<boolean>;
   /** Takes back events in a data note's ledger, whichever device made them. */
   undoEvents?(dataPath: string, events: string[]): Promise<void>;
 }
@@ -468,7 +468,8 @@ const CHANGES: { [K in Change["kind"]]: ChangeKind<Extract<Change, { kind: K }>>
     done: (c, note) => `${c.done ? "Ticked" : "Unticked"} “${c.text}” in ${note}`,
     ahead: (c, note) => `${c.done ? "Tick" : "Untick"} “${c.text}” in ${note}`,
     undo: {
-      inVault: async (c, io, note) => ((await io.setTaskDone(c.path, c.line, c.text, !c.done)) ? undefined : `the task “${c.text}” in ${note} has changed or is gone`),
+      // Ticked again, a repeating task's next occurrence isn't added a second time.
+      inVault: async (c, io, note) => ((await io.setTaskDone(c.path, c.line, c.text, !c.done, { repeat: false })) ? undefined : `the task “${c.text}” in ${note} has changed or is gone`),
     },
   },
 };

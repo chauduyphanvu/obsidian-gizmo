@@ -131,6 +131,8 @@ test("the values of view, agg, per, layout, compare and pin", () => {
   assert.deepEqual(suggested(app("panels:\n  - view: bar\n    group: at\n    per: ‸")), [...PERIODS]);
   assert.deepEqual(suggested(app("panels:\n  - view: table\n    layout: ‸")), ["cards", "year"]);
   assert.deepEqual(suggested(app("panels:\n  - view: number\n    compare: ‸")), ["previous"]);
+  assert.deepEqual(suggested(app("panels:\n  - view: table\n    compare: ‸")), ["previous"]);
+  assert.deepEqual(suggested(app("panels:\n  - view: bar\n    compar‸")), ["compare"]);
   assert.deepEqual(suggested(app("panels:\n  - view: number\n    pin: ‸")), ["status"]);
   assert.deepEqual(suggested(app("data:\n  q:\n    group: at\n    per: ‸")), [...PERIODS]);
   assert.deepEqual(suggested("---\napp: A\nview: bar\nagg: ‸\n---"), [...AGGS]);
@@ -219,7 +221,7 @@ test("each suggestion carries its hint and kind", () => {
   assert.deepEqual(suggestionsFor(ctx, false), [{ kind: "key", text: "agg", hint: KEY_HINTS.agg }]);
   const value: Context = { where: "panel", position: "value", key: "agg", prefix: "str", present: [], from: { line: 1, ch: 0 }, view: "number" };
   assert.deepEqual(suggestionsFor(value, false), [{ kind: "value", text: "streak", hint: VALUE_HINTS.agg.streak }]);
-  assert.equal(KEY_HINTS.agg, "How rows become one value: count, sum, avg, min, max, first, last, streak, share");
+  assert.equal(KEY_HINTS.agg, "How rows become one value: count, sum, avg, min, max, first, last, streak, share; grouped, a set: {low: min value}");
   assert.equal(KEY_HINTS.select, "Name the clicked row so other panels can read $name.field");
 });
 

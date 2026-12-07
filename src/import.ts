@@ -10,20 +10,27 @@ import { parseICS } from "./sources/ics.ts";
 import { textOf } from "./text.ts";
 import { stampFrom } from "./time.ts";
 
+/** Where one field comes from: a column (`negate` for a leading `-`, which turns a number's sign), or a formula over the file's columns, as `row:` takes one over a row's fields. */
+interface Column {
+  column: string;
+  negate: boolean;
+  formula?: string;
+}
+
 /**
  * One way to read a file of rows into a kind, named under its `import:`: for each field, the
- * column it comes from (`negate` for a leading `-`, which turns a number's sign), the folder
- * whose new files are read this way, if one is given, which of the file's rows it reads, by their
- * columns, as `where` reads a panel's rows, and the column that holds the file's own id for each
- * row (`id`), if one is given.
+ * column it comes from, the folder whose new files are read this way, if one is given, which of
+ * the file's rows it reads, by their columns, as `where` reads a panel's rows, and the column that
+ * holds the file's own id for each row (`id`), if one is given. With `rows`, each record of the
+ * file makes one row per entry, from the entry's columns over the way's own.
  */
 export interface ImportMap {
   name: string;
   folder?: string;
   where?: Record<string, string | number | boolean>;
   id?: string;
-  /** A value that starts with `=` is a formula over the file's columns (`formula`), as `row:` takes one over a row's fields. */
-  columns: Record<string, { column: string; negate: boolean; formula?: string }>;
+  columns: Record<string, Column>;
+  rows?: Record<string, Column>[];
 }
 
 /** The files an import reads, by their extension, as the file source reads them. */
@@ -31,11 +38,32 @@ const IMPORT_TYPES: Record<string, string> = { csv: "text/csv", json: "applicati
 
 export const importable = (path: string) => /\.(csv|json|ics|ofx|qfx)$/i.test(path);
 
+/** The keys of an import way that its `rows` entries share and can't hold. */
+const WAY_KEYS = ["at", "folder", "id", "where", "rows"];
+
+/** One field's column as a way gives it (see Column); why not, when it can't be one. */
+function readColumn(field: string, v: unknown, fields: Record<string, string | string[]>): { column: Column } | { error: string } {
+  const type = field === "at" ? "at" : fields[field];
+  if (type === undefined) return { error: `"${field}" isn't a field of the kind; its fields are ${["at", ...Object.keys(fields)].join(", ")}` };
+  const text = typeof v === "string" || typeof v === "number" ? String(v).trim() : "";
+  const formula = rowFormula(text);
+  if (formula !== undefined) {
+    const f = compileFormula(formula, new Set(), true);
+    if ("error" in f) return { error: `${field}: ${f.error.replace(/^(\$\S+) isn't an input or param$/, "an import's formula reads the file's columns, not $1")}` };
+    return { column: { column: text, negate: false, formula } };
+  }
+  const negate = text.startsWith("-");
+  const column = negate ? text.slice(1).trim() : text;
+  if (!column) return { error: `${field} must name a column of the file` };
+  if (negate && type !== "number") return { error: `a - before a column turns a number's sign, and ${field} isn't a number` };
+  return { column: { column, negate } };
+}
+
 /**
  * A kind's `import:` against its fields: each name a map of field → column (`at` among them, for
- * when each row happened), an optional `folder`, an optional `where` on the file's columns, and an
- * optional `id`, the column of the file's own id for each row. A `-` before a column is for number
- * fields.
+ * when each row happened), an optional `folder`, an optional `where` on the file's columns, an
+ * optional `id`, the column of the file's own id for each row, and optional `rows`, a list of maps
+ * of field → column, one for each row a record makes. A `-` before a column is for number fields.
  */
 export function readImports(value: unknown, fields: Record<string, string | string[]>): { maps: ImportMap[]; errors: string[] } {
   const maps: ImportMap[] = [];
@@ -68,24 +96,25 @@ export function readImports(value: unknown, fields: Record<string, string | stri
         else problems.push(`${at}: where must be a set of column: condition, e.g. where: {Amount: "< 0"}`);
         continue;
       }
-      const type = field === "at" ? "at" : fields[field];
-      if (type === undefined) {
-        problems.push(`${at}: "${field}" isn't a field of the kind; its fields are ${["at", ...Object.keys(fields)].join(", ")}`);
+      if (field === "rows") {
+        if (!Array.isArray(v) || !v.length || !v.every(isPlainObject)) {
+          problems.push(`${at}: rows must be a list of sets of field: column, e.g. rows: [{what: '="systolic"', value: Systolic}]`);
+          continue;
+        }
+        map.rows = v.map((entry, j) => {
+          const columns: Record<string, Column> = {};
+          for (const [f, c] of Object.entries(entry)) {
+            const read = WAY_KEYS.includes(f) ? { error: `${f} belongs on the way; its rows share it` } : readColumn(f, c, fields);
+            if ("error" in read) problems.push(`${at}.rows ${j + 1}: ${read.error}`);
+            else columns[f] = read.column;
+          }
+          return columns;
+        });
         continue;
       }
-      const text = typeof v === "string" || typeof v === "number" ? String(v).trim() : "";
-      const formula = rowFormula(text);
-      if (formula !== undefined) {
-        const f = compileFormula(formula, new Set(), true);
-        if ("error" in f) problems.push(`${at}: ${field}: ${f.error.replace(/^(\$\S+) isn't an input or param$/, "an import's formula reads the file's columns, not $1")}`);
-        else map.columns[field] = { column: text, negate: false, formula };
-        continue;
-      }
-      const negate = text.startsWith("-");
-      const column = negate ? text.slice(1).trim() : text;
-      if (!column) problems.push(`${at}: ${field} must name a column of the file`);
-      else if (negate && type !== "number") problems.push(`${at}: a - before a column turns a number's sign, and ${field} isn't a number`);
-      else map.columns[field] = { column, negate };
+      const read = readColumn(field, v, fields);
+      if ("error" in read) problems.push(`${at}: ${read.error}`);
+      else map.columns[field] = read.column;
     }
     if (!problems.length && !map.columns.at) problems.push(`${at} needs at: the column that says when each row happened`);
     if (problems.length) errors.push(...problems);
@@ -157,8 +186,11 @@ function cellOf(raw: unknown, type: string | string[], negate: boolean, column: 
  * gives the same ids, so it adds nothing. With the map's `id`, a record with a value in that
  * column takes its id from the kind, the map and that value instead, so a later export that
  * changed the row's other columns (a memo the bank revised) adds nothing either; `was` is then the
- * id of what it holds, which the way gave it before it had `id`. A record the map's `where` leaves
- * out is counted in `left`; one that can't be read is skipped, and why is told.
+ * id of what it holds, which the way gave it before it had `id`. With the map's `rows`, a record
+ * makes a row for each entry, its id also from the entry's place in `rows`; an entry whose number
+ * fields are all empty in the record (a pulse the cuff didn't take) makes none. Counts are of rows:
+ * a record the map's `where` leaves out counts in `left` once for each row it would make, and one
+ * that can't be read is skipped, and why is told, once for each row it can't make.
  */
 export function importRows(
   kind: string, map: ImportMap, fields: Record<string, string | string[]>, records: readonly unknown[], now = new Date(),
@@ -168,26 +200,38 @@ export function importRows(
   const copies = new Map<string, number>();
   const keep = map.where ? compileWhere(map.where, now) : () => true;
   let left = 0;
+  const entries = map.rows ?? [{}];
   records.forEach((record, i) => {
-    if (!isPlainObject(record)) return void skipped.push(`row ${i + 1} isn't a set of columns`);
-    if (!keep(map.where ? asWhereReads(record, map.where) : record)) return void left++;
-    const row: Row = {};
-    for (const [field, { column, negate, formula }] of Object.entries(map.columns)) {
-      const raw = formula === undefined ? record[column] : runFormula(formula, record, now);
-      if (raw === undefined || raw === null || raw === "") {
-        if (field === "at") return void skipped.push(`row ${i + 1} has no ${column}`);
-        continue;
-      }
-      const cell = cellOf(raw, field === "at" ? "at" : fields[field], negate, column);
-      if ("error" in cell) return void skipped.push(`row ${i + 1}: ${cell.error}`);
-      row[field] = cell.value;
-    }
-    const content = stableJson(row);
-    const n = copies.get(content) ?? 0;
-    copies.set(content, n + 1);
-    const held = rowId(`attest\n${kind}\n${map.name}\n${content}\n${n}`);
+    if (!isPlainObject(record)) return void skipped.push(...entries.map(() => `row ${i + 1} isn't a set of columns`));
+    if (!keep(map.where ? asWhereReads(record, map.where) : record)) return void (left += entries.length);
     const own = map.id === undefined ? "" : textOf(record[map.id] ?? "").trim();
-    rows.push(own ? { id: rowId(`attest\n${kind}\n${map.name}\nid\n${own}`), row: { ...row, line: "attested" }, was: held } : { id: held, row: { ...row, line: "attested" } });
+    entries.forEach((entry, j) => {
+      const row: Row = {};
+      let numbers = 0, empty = 0;
+      for (const [field, { column, negate, formula }] of Object.entries({ ...map.columns, ...entry })) {
+        const raw = formula === undefined ? record[column] : runFormula(formula, record, now);
+        const blank = raw === undefined || raw === null || raw === "";
+        if (map.rows && Object.hasOwn(entry, field) && fields[field] === "number") {
+          numbers++;
+          if (blank) empty++;
+        }
+        if (blank) {
+          if (field === "at") return void skipped.push(`row ${i + 1} has no ${column}`);
+          continue;
+        }
+        const cell = cellOf(raw, field === "at" ? "at" : fields[field], negate, column);
+        if ("error" in cell) return void skipped.push(`row ${i + 1}: ${cell.error}`);
+        row[field] = cell.value;
+      }
+      if (numbers && numbers === empty) return;
+      // An entry's place in `rows` tells its rows apart; a way without `rows` keeps the ids it always gave.
+      const entryOf = map.rows ? `rows ${j}\n` : "";
+      const content = stableJson(row);
+      const n = copies.get(entryOf + content) ?? 0;
+      copies.set(entryOf + content, n + 1);
+      const held = rowId(`attest\n${kind}\n${map.name}\n${entryOf}${content}\n${n}`);
+      rows.push(own ? { id: rowId(`attest\n${kind}\n${map.name}\nid\n${entryOf}${own}`), row: { ...row, line: "attested" }, was: held } : { id: held, row: { ...row, line: "attested" } });
+    });
   });
   return { rows, skipped, left };
 }

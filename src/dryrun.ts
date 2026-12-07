@@ -98,9 +98,11 @@ export class Overlay {
     return text;
   }
 
+  /** Ticks or unticks a task as a real tick does; refused as it would be. */
   async setTaskDone(path: string, line: number, text: string, done: boolean): Promise<boolean> {
     const before = await this.text(path);
     const next = before === undefined ? undefined : tickLine(before, line, text, done);
+    if (typeof next === "object") throw new Error(next.refused);
     if (next === undefined) return false;
     this.texts.set(path, next);
     this.changed(path);

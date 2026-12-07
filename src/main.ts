@@ -32,6 +32,7 @@ import { registerAway } from "./away-command.ts";
 import { Since } from "./since.ts";
 import { registerLinkCommand } from "./link-command.ts";
 import { openMap, registerMap } from "./map-view.ts";
+import { registerVaultCheck } from "./vault-check-view.ts";
 import { openHome, registerHome } from "./sidebar-view.ts";
 import { registerNewApp } from "./new-app-command.ts";
 import { registerKindCommand } from "./kind-command.ts";
@@ -203,6 +204,7 @@ export default class GizmoPlugin extends Plugin {
     registerBacktest(this);
     registerWhatIf(this);
     registerMap(this);
+    registerVaultCheck(this);
     registerHome(this);
     registerBases(this);
 

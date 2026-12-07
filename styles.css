@@ -712,6 +712,10 @@
   font-variant-numeric: tabular-nums;
 }
 .gizmo .gz-role-answer .gz-ans-icon { flex: none; width: 15px; height: 15px; }
+/* In an app's own tab, an alert's line opens its status. */
+.gizmo .gz-ans-status-open { cursor: pointer; border-radius: var(--radius-s); }
+.gizmo .gz-ans-status-open:hover { text-decoration: underline; text-underline-offset: 0.18em; }
+.gizmo .gz-ans-status-open:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
 /* The headline and the facts beside it line up on the baselines of their last lines. */
 .gizmo .gz-answer > .gz-slot > .gz-headline,
 .gizmo .gz-answer > .gz-facts { align-self: last baseline; }
@@ -902,6 +906,7 @@
   .gizmo button.gz-row-action { min-height: 44px; }
   .gizmo select.gz-move { min-height: 44px; }
   .gizmo button.gz-sheet-close { width: 44px; height: 44px; }
+  .gizmo .gz-choose { min-width: 44px; min-height: 44px; justify-content: center; margin-inline-end: 0; }
   .gizmo button.gz-addline-more { min-height: 44px; }
   .gizmo button.gz-addline-go { min-height: 44px; }
   .gizmo.gz-next .gz-next-buttons button { min-height: 44px; padding: 0 18px; }
@@ -953,6 +958,8 @@
 .gizmo .gz-timer-actions { display: flex; gap: 2px; }
 .gizmo .gz-timer-actions button:not(.mod-cta) { background: transparent; box-shadow: none; color: var(--text-muted); }
 .gizmo .gz-timer-actions button:not(.mod-cta):hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+/* A stopwatch left running asks in place of its clock. */
+.gizmo .gz-timer-stale { margin-bottom: var(--size-4-3); color: var(--text-normal); font-size: var(--font-ui-medium); }
 /* == /views == */
 
 /* Display: format, cells, cards, compare, goal */
@@ -1092,6 +1099,7 @@ button.gz-lens-toggle {
 .gizmo .gz-alerts li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--size-4-2); }
 .gizmo .gz-alert-title { color: var(--text-normal); }
 .gizmo .gz-alert-value { margin-left: auto; color: var(--text-accent); font-weight: var(--font-semibold); font-variant-numeric: tabular-nums; }
+.gizmo .gz-alert-status { font-size: var(--font-ui-smaller); }
 
 /* == rail: the time rail under the title == */
 /* Every change the app made in 30 days is a tick on a line; the handle stands at the time shown. */
@@ -1351,6 +1359,10 @@ button.gz-lens-toggle {
 
 /* Actions: quiet buttons, last. */
 .gizmo .gz-sheet-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 26px; }
+.gizmo .gz-sheet-hint { align-self: center; font-size: var(--font-ui-small); }
+/* Rows chosen one by one (Select, on a phone): a checkbox starts each row. */
+.gizmo .gz-choose { display: inline-flex; align-items: center; margin-inline-end: var(--size-4-2); vertical-align: middle; }
+.gizmo .gz-choose input { margin: 0; }
 .gizmo .gz-sheet-actions > button.gz-row-action:not(.mod-cta),
 .gizmo .gz-sheet-actions > a.internal-link {
   display: inline-flex;
@@ -1435,7 +1447,10 @@ button.gz-lens-toggle {
 .gizmo .gz-map-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(18em, 1fr)); gap: var(--size-4-2) var(--size-4-4); margin-top: var(--size-4-2); }
 .gizmo .gz-map-app ul, .gizmo .gz-map-writers ul { margin: var(--size-4-1) 0 0; padding-left: 1.2em; }
 .gizmo .gz-map-acts, .gizmo .gz-map-last { margin-top: var(--size-4-2); }
-.gizmo .gz-map-shortcut .gz-map-actions { margin-left: var(--size-4-2); }
+.gizmo .gz-map-shortcut .gz-map-actions, .gizmo .gz-map-watch .gz-map-actions { margin-left: var(--size-4-2); }
+.gizmo.gz-watch-status ul, .gizmo.gz-vault-check ul { margin: 0; padding-left: 1.2em; }
+.gizmo.gz-watch-status li, .gizmo.gz-vault-check li { margin: var(--size-4-1) 0; }
+.gizmo.gz-vault-check .gz-map-actions { margin-left: var(--size-4-2); }
 .gizmo .gz-map-writer-list li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--size-4-2); padding: var(--size-2-1) 0; }
 .gizmo.gz-share input[type="text"] { width: 100%; margin: var(--size-4-1) 0 var(--size-4-2); }
 .gizmo .gz-map-shortcut .gz-new { margin-right: var(--size-4-1); }
@@ -1450,6 +1465,16 @@ button.gz-lens-toggle {
 .gizmo.gz-capture .gz-capture-hint { margin: var(--size-4-2) 0 var(--size-4-1); min-height: 1.4em; }
 .gizmo.gz-capture .gz-capture-chips { display: flex; flex-wrap: wrap; gap: var(--size-4-1); margin-bottom: var(--size-4-2); }
 .gizmo.gz-capture .gz-effects:empty { display: none; }
+/* Several lines in Do…: each line with ✓ and what it would do, or ✗ and why it can't run yet */
+.gizmo.gz-capture textarea.gz-capture-input { display: block; resize: none; line-height: var(--line-height-tight); }
+.gizmo.gz-capture .gz-capture-lines { list-style: none; margin: 0 0 var(--size-4-2); padding: 0; max-height: 40vh; overflow-y: auto; }
+.gizmo.gz-capture .gz-capture-lines:empty { display: none; }
+.gizmo.gz-capture .gz-capture-line { display: grid; grid-template-columns: 1.4em 1fr; column-gap: var(--size-2-2); padding: var(--size-2-2) 0; }
+.gizmo.gz-capture .gz-capture-line + .gz-capture-line { border-top: 1px solid var(--background-modifier-border); }
+.gizmo.gz-capture .gz-capture-line-mark { grid-row: span 2; color: var(--text-success); }
+.gizmo.gz-capture .gz-capture-line.is-problem .gz-capture-line-mark { color: var(--text-error); }
+.gizmo.gz-capture .gz-capture-line-text { overflow-wrap: anywhere; }
+.gizmo.gz-capture .gz-capture-line-said { font-size: var(--font-ui-smaller); overflow-wrap: anywhere; }
 /* The ask line: the answer drawn as its panel, the YAML it stands for under it, and Keep */
 .modal.gz-capture-modal.gz-asking { width: min(820px, 94vw); }
 .gizmo.gz-capture .gz-ask { margin: var(--size-4-1) 0 var(--size-4-3); }
@@ -1470,6 +1495,9 @@ button.gz-lens-toggle {
 
 /* The ledger: a data note edited by hand, and a cell two devices set at once */
 .gizmo .gz-hand-edit { border-color: var(--text-warning); }
+.gizmo .gz-breaks ul { margin: var(--size-4-1) 0 0; padding-left: 1.2em; }
+.gizmo .gz-breaks li { margin: var(--size-4-1) 0; }
+.gizmo .gz-break-show { margin-left: var(--size-4-2); }
 /* A kind's rows read from a file, waiting to be accepted or set aside */
 .gizmo .gz-reconcile-counts { display: flex; flex-wrap: wrap; gap: var(--size-4-1) var(--size-4-4); color: var(--text-muted); font-size: var(--font-ui-small); }
 .gizmo .gz-reconcile-n { font-weight: var(--font-semibold); color: var(--text-normal); font-variant-numeric: tabular-nums; }

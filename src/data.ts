@@ -279,7 +279,7 @@ export function extent(nums: number[]): [number, number] {
 
 /** The single value a number or progress panel shows. */
 export function valueOf(p: Panel, data: unknown, now: Date): unknown {
-  if (Array.isArray(data)) return aggregate(data, p.field, p.agg ?? (p.field ? "last" : "count"), p.of && compileWhere(p.of, now));
+  if (Array.isArray(data)) return aggregate(data, p.field, typeof p.agg === "string" ? p.agg : p.field ? "last" : "count", p.of && compileWhere(p.of, now));
   if (data !== null && typeof data === "object") return p.field ? getPath(data, p.field) : undefined;
   return data;
 }

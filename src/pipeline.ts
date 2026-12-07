@@ -1,12 +1,15 @@
-import { widenForCompare } from "./compare.ts";
+import { compareGroups, comparesGroups, widenForCompare } from "./compare.ts";
 import { compilePath, compileWhere, sortKey, sortRows } from "./data.ts";
 import { compileCompute, computesRowByRow } from "./formula.ts";
-import { groupRows, rowsFromArrays, rowsFromEqualArrays, totalFields } from "./group.ts";
+import { fieldsTotalled, groupRows, rowsFromArrays, rowsFromEqualArrays } from "./group.ts";
 import type { Panel } from "./spec.ts";
 import { viewDef } from "./views/registry.ts";
 
-/** The keys that turn a source's data into what a panel draws; a chained block is one such stage. */
-export type PipelineKeys = Pick<Panel, "pick" | "compute" | "vars" | "where" | "compare" | "sort" | "limit" | "group" | "per" | "agg" | "of" | "y" | "columns">;
+/**
+ * The keys that turn a source's data into what a panel draws; a chained block is one such stage.
+ * The panel's own stage holds its view too: a table or bar compares its groups, not its rows.
+ */
+export type PipelineKeys = Pick<Panel, "pick" | "compute" | "vars" | "where" | "compare" | "sort" | "limit" | "group" | "per" | "agg" | "of" | "y" | "columns"> & Partial<Pick<Panel, "view">>;
 
 type PanelPipeline = PipelineKeys & Pick<Panel, "upstream"> & Partial<Pick<Panel, "view">>;
 
@@ -135,7 +138,7 @@ function compileStage(p: PipelineKeys, now: Date): (input: unknown, seen?: Seen)
   return (input, seen = untraced) => {
     let data = pickGet ? pickGet(input) : input;
     if (compute && !Array.isArray(data)) data = rowsFromEqualArrays(data) ?? data;
-    if (p.group && !Array.isArray(data)) data = rowsFromArrays(data, [p.group, ...totalFields(p)]) ?? data;
+    if (p.group && !Array.isArray(data)) data = rowsFromArrays(data, [p.group, ...fieldsTotalled(p)]) ?? data;
     data = seen("pick", input, data);
     if (keepFirst && Array.isArray(data)) data = seen("where", data, data.filter(keep!));
     if (compute) {
@@ -146,7 +149,8 @@ function compileStage(p: PipelineKeys, now: Date): (input: unknown, seen?: Seen)
     }
     if (!Array.isArray(data)) return data;
     if (keep && !keepFirst) data = seen("where", data, data.filter(keep));
-    if (grouping) data = seen("group", data, groupRows(data as unknown[], p, now));
+    // A compare panel's rows hold both windows: each is grouped on its own, then joined by group.
+    if (grouping) data = seen("group", data, (comparesGroups(p) ? compareGroups : groupRows)(data as unknown[], p, now));
     const arr = data as unknown[];
     if (p.sort && p.limit && seen === untraced && p.limit > 0 && p.limit < (arr.length >>> 2)) {
       return topKRows(arr, p.sort, p.limit);

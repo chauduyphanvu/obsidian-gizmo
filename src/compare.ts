@@ -1,4 +1,5 @@
-import { compilePath } from "./data.ts";
+import { compilePath, sortRows, toNumber, type Row } from "./data.ts";
+import { groupRows, totalFields } from "./group.ts";
 import { dateWindow, daysInMonth, periodStart, shiftPeriod, stampDate, wallTime } from "./time.ts";
 import type { Panel } from "./spec.ts";
 
@@ -75,14 +76,24 @@ export function widenForCompare(where: NonNullable<Panel["where"]>, compare: str
   return windows ? { ...where, [windows.field]: `>= ${stampDate(new Date(windows.previous[0]))}` } : where;
 }
 
+/** Whether a panel sets each of its groups against the window before: a table or bar with `group` and `compare`. */
+export function comparesGroups(p: Pick<Panel, "compare" | "group"> & { view?: string }): boolean {
+  return p.compare !== undefined && p.group !== undefined && (p.view === "table" || p.view === "bar");
+}
+
 /**
  * A compare panel's rows split into the current window and the one before it. Without `compare`, a
  * window in `where`, or a list of rows, the data is the current rows as they are and there is no
- * previous. Anything that reads a number panel's value outside its view should read `current`.
+ * previous; a table's or bar's groups are its rows as they are, each with its figure before already.
+ * Anything that reads a number panel's value outside its view should read `current`.
  */
-export function splitByWindow(p: Pick<Panel, "where" | "compare">, data: unknown, now: Date): { current: unknown; previous?: unknown[] } {
-  const windows = p.compare && Array.isArray(data) ? compareWindows(p.where, now) : undefined;
+export function splitByWindow(p: Pick<Panel, "where" | "compare" | "group"> & { view?: string }, data: unknown, now: Date): { current: unknown; previous?: unknown[] } {
+  const windows = p.compare && !comparesGroups(p) && Array.isArray(data) ? compareWindows(p.where, now) : undefined;
   if (!windows || !Array.isArray(data)) return { current: data };
+  return byWindow(data, windows);
+}
+
+function byWindow(data: unknown[], windows: Windows): { current: unknown[]; previous: unknown[] } {
   const get = compilePath(windows.field);
   const [cFrom, cTo] = windows.current;
   const [pFrom, pTo] = windows.previous;
@@ -96,4 +107,58 @@ export function splitByWindow(p: Pick<Panel, "where" | "compare">, data: unknown
     if (t >= pFrom && t < pTo) previous.push(row);
   }
   return { current, previous };
+}
+
+/** The column of each group a grouped compare panel sets against the window before: its `agg` set's first, else its first total, else its count. */
+export function comparedColumn(p: Pick<Panel, "group" | "y" | "columns" | "agg" | "compare">): string {
+  return totalFields(p)[0] ?? "count";
+}
+
+/**
+ * The rows of a grouped compare panel: its rows split by window, each window grouped as the panel
+ * groups, joined by the group's key. Each group holds its figures for this window, `before` (its
+ * compared column over the window before) and `change` (this one less that). A group found in one
+ * window only has nothing on the other side, nor a change.
+ */
+export function compareGroups(rows: unknown[], p: Parameters<typeof groupRows>[1], now: Date): Row[] {
+  const windows = compareWindows(p.where, now);
+  if (!windows) return groupRows(rows, p, now);
+  const split = byWindow(rows, windows);
+  const field = p.group!;
+  const column = comparedColumn(p);
+  const current = groupRows(split.current, p, now);
+  const before = new Map(groupRows(split.previous, p, now).map((g) => [g[field], g[column]]));
+  const out = current.map((g): Row => {
+    const was = before.get(g[field]);
+    before.delete(g[field]);
+    const [a, b] = [toNumber(g[column]), toNumber(was)];
+    return { ...g, before: was ?? null, change: a === undefined || b === undefined ? null : a - b };
+  });
+  const empty = Object.fromEntries(["count", ...totalFields(p)].map((c) => [c, null]));
+  for (const [key, was] of before) out.push({ [field]: key, ...empty, before: was ?? null, change: null });
+  return sortRows(out, field) as Row[];
+}
+
+/** `compare` on a number: `previous`, against the date window in the panel's own where. */
+export function compareErrors(p: Panel): string[] {
+  if (p.compare === undefined) return [];
+  if (p.compare !== "previous") return ["compare must be previous"];
+  if (p.agg === "streak") return ["compare doesn't work with streak"];
+  // Whether a where is a date window is in its words, not in when it's read.
+  const now = new Date(0);
+  if (compareWindows(p.where, now)) return [];
+  // Only the panel's own where is opened up to the window before, so one in a block above can't be compared.
+  return (p.upstream ?? []).some((stage) => compareWindows(stage.where, now))
+    ? ["compare needs the date window in this panel's own where"]
+    : ["compare needs a date window in where, e.g. where: {at: this week}"];
+}
+
+/** `compare` on a table or bar: as on a number, for groups that aren't periods, one bar each. */
+export function groupedCompareErrors(p: Panel): string[] {
+  if (p.compare === undefined) return [];
+  if (!p.group) return [`compare on a ${p.view} needs group, e.g. group: category`];
+  if (p.per) return ["compare works on groups, not periods; leave out per"];
+  if (p.stack !== undefined) return ["compare doesn't work with stack"];
+  if (p.agg === "share") return ["compare doesn't work with share"];
+  return compareErrors(p);
 }

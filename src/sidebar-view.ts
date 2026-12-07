@@ -4,8 +4,10 @@ import { AsksCard } from "./app-asks.ts";
 import { openCapture, openCaptureWith, undoNotice } from "./capture-command.ts";
 import { buildMap, type VaultMap } from "./map.ts";
 import type GizmoPlugin from "./main.ts";
-import { sidebarModel, type SidebarModel } from "./sidebar.ts";
+import { runningText, sidebarModel, type SidebarModel } from "./sidebar.ts";
 import { appData } from "./since.ts";
+import { openSession } from "./views/timer.ts";
+import { toTime } from "./time.ts";
 import { folderDep } from "./deps.ts";
 import { logFolder } from "./ledger.ts";
 import { awayRanges, awayText, currentAway, endLabel } from "./away.ts";
@@ -28,6 +30,9 @@ export class HomeView extends ItemView {
   private card: AsksCard | undefined;
   /** Stops hearing of new rows in the logs the apps' counts were read from. */
   private unlisten: (() => void) | undefined;
+  /** Stops hearing of new rows in the lists stopwatches save to, and the next minute's redraw while one runs. */
+  private stopRunning: (() => void) | undefined;
+  private minute: number | undefined;
   private closed = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: GizmoPlugin) {
@@ -59,6 +64,8 @@ export class HomeView extends ItemView {
     window.clearTimeout(this.timer);
     this.card?.stop();
     this.unlisten?.();
+    this.stopRunning?.();
+    window.clearTimeout(this.minute);
   }
 
   private shown(): boolean {
@@ -79,7 +86,37 @@ export class HomeView extends ItemView {
     const plugin = this.plugin;
     const activity = await plugin.activity.list();
     const map = buildMap(plugin.background?.list() ?? [], plugin.store.grants, plugin.lenses.lenses(), activity);
-    return sidebarModel(map, plugin.background?.asks.list() ?? [], plugin.headlines, await this.arrived(map));
+    return sidebarModel(map, plugin.background?.asks.list() ?? [], plugin.headlines, await this.arrived(map), await this.running(map));
+  }
+
+  /**
+   * The stopwatches running in allowed apps, as their figure line says it (see runningText), read
+   * from the open rows in the lists they save to, so a session started on another device or in a
+   * closed tab shows too. A new line in those lists' logs draws the sidebar again, and so does each
+   * minute while one runs.
+   */
+  private async running(map: VaultMap): Promise<Map<string, string>> {
+    const bg = this.plugin.background;
+    const out = new Map<string, string>();
+    const deps = new Set<string>();
+    const now = Date.now();
+    await Promise.all(map.apps.filter((a) => a.state === "allowed").map(async (a) => {
+      const spec = bg?.spec(a.path);
+      const watches = spec?.panels.filter((ps) => ps.panel.view === "timer" && ps.panel.minutes === undefined) ?? [];
+      if (!spec || !watches.length) return;
+      for (const d of appData(spec, a.dataPath)) deps.add(folderDep(logFolder(d.dataPath)));
+      for (const ps of watches) {
+        const ev = await bg!.evaluate(a.path, ps);
+        const since = "rows" in ev ? toTime(openSession(ev.panel, ev.rows)?.at) : undefined;
+        if (since !== undefined && !out.has(a.path)) out.set(a.path, runningText(ps.panel.title ?? ps.panel.label ?? a.name, since, now));
+      }
+    }));
+    this.stopRunning?.();
+    window.clearTimeout(this.minute);
+    if (this.closed) return out;
+    this.stopRunning = this.plugin.dataLayer.subscribe(deps, () => this.schedule());
+    if (out.size) this.minute = window.setTimeout(() => this.schedule(), 60_000 - (now % 60_000));
+    return out;
   }
 
   /**
@@ -155,7 +192,7 @@ export class HomeView extends ItemView {
     for (const a of model.apps) {
       const li = ul.createEl("li", { cls: `gz-home-app is-${a.state}` });
       const link = li.createEl("button", { cls: "gz-home-open", attr: { type: "button", title: `Open ${a.name}` } });
-      link.createSpan({ cls: `gz-status ${a.state === "allowed" ? "is-ok" : a.state === "blocked" ? "is-bad" : "is-off"}`, attr: { "aria-hidden": "true" } });
+      link.createSpan({ cls: `gz-status ${a.state === "allowed" ? "is-ok" : a.state === "broken" ? "is-warn" : a.state === "blocked" ? "is-bad" : "is-off"}`, attr: { "aria-hidden": "true" } });
       link.createSpan({ cls: "gz-home-name", text: a.name });
       if (a.asks) link.createSpan({ cls: "gz-home-count", text: String(a.asks), attr: { "aria-label": `${a.asks} waiting` } });
       if (a.arrived) link.createSpan({ cls: "gz-home-arrived", text: `${a.arrived} new`, attr: { "aria-label": `${a.arrived} new since you last looked` } });

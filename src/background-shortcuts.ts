@@ -1,7 +1,7 @@
 import { panelKey, type Verdict } from "./flows.ts";
 import { rowId as ledgerRowId } from "./ledger.ts";
 import { fillLine, runActions, tickItem, type ActionDeps, type ActionResult } from "./actions.ts";
-import { describeAhead, type Actor } from "./activity.ts";
+import { describeAhead, type Actor, type Change } from "./activity.ts";
 import type { AppEntry, Background, BackgroundEnv, Evaluation } from "./background.ts";
 import { captureTargets, logTime, ownAt, parseLine, plannedText, swallowed, whenText, type CaptureIndex, type Parsed } from "./capture.ts";
 import { Overlay, recordingDeps, type DryStep } from "./dryrun.ts";
@@ -12,12 +12,13 @@ import {
 } from "./links.ts";
 import { panelEntries } from "./expand.ts";
 import { isPlainObject } from "./keys.ts";
-import { resolvePanel, type AppSpec, type Panel, type PanelSpec, type Then } from "./spec.ts";
+import { resolvePanel, saveTarget, type AppSpec, type Panel, type PanelSpec, type Then } from "./spec.ts";
 import { aliasShortcut } from "./alert-keys.ts";
 import { clearance, rank, released } from "./policy.ts";
 import { basename, storeTarget } from "./store.ts";
 import { InputRef, valueProblem } from "./template.ts";
 import { formFields, isFigure, typedFields } from "./panel.ts";
+import { plural } from "./text.ts";
 
 /** How many shortcuts one action may run through `then`, one app after another. */
 export const MAX_CHAIN = 4;
@@ -77,6 +78,41 @@ export function dryLines(steps: DryStep[]): string[] {
     else runs.push({ line, n: 1 });
   }
   return runs.map(({ line, n }) => (n > 1 ? `${line}, ${n} times` : line));
+}
+
+const ALONE = "run this line on its own";
+
+/**
+ * Why a shortcut can't run as one of several lines at once (see Shortcuts.captureLines): only one
+ * that saves a row, to a list or a kind, or ticks a checklist's item, and does nothing besides, runs
+ * among others. Undefined when it can.
+ */
+function aloneWhy(p: Panel): string | undefined {
+  const target = p.target ?? (p.save ? saveTarget(p.save) : undefined);
+  const why = p.then ? "it starts another app"
+    : p.open ? "it opens a note"
+    : p.append ? "it adds a line to a note"
+    : p.view === "checklist" ? undefined
+    : target?.kind === "folder" ? "it makes a note"
+    : target?.kind !== "list" ? "it saves no row"
+    : undefined;
+  return why && `${why}; ${ALONE}`;
+}
+
+/** Why a shortcut that waits for a choice in its app can't run among other lines. */
+const waitsAlone = (app: string) => `it waits for a choice in ${app}; ${ALONE}`;
+
+/** What several lines run at once did: `Ran 6 lines: 5 rows in Spend, 1 row in Dose`, from what each line wrote. */
+function ranText(n: number, wrote: readonly { app: string; changes: readonly Change[] }[]): string {
+  const by = new Map<string, { rows: number; ticked: number }>();
+  for (const { app, changes } of wrote) {
+    const c = by.get(app) ?? { rows: 0, ticked: 0 };
+    c.rows += changes.filter((x) => x.kind === "row-added").length;
+    c.ticked += changes.filter((x) => x.kind === "checklist").length;
+    by.set(app, c);
+  }
+  const parts = [...by].flatMap(([app, c]) => [...(c.rows ? [`${plural(c.rows, "row")} in ${app}`] : []), ...(c.ticked ? [`ticked ${c.ticked} in ${app}`] : [])]);
+  return `Ran ${plural(n, "line")}${parts.length ? `: ${parts.join(", ")}` : ""}`;
 }
 
 /** A shortcut on a panel that shows one value answers with it instead of acting. */
@@ -145,11 +181,26 @@ export class Shortcuts {
     this.commands = "";
   }
 
-  /** What a capture line would run and, worked out by a dry run, what that would change and tell. */
-  async previewLine(line: string): Promise<{ parsed: Parsed; effects?: string[] }> {
+  /**
+   * What a capture line would run and, worked out by a dry run, what that would change and tell.
+   * With `several`, as one of several lines run at once (see captureLines): a line whose shortcut
+   * does more than save a row reads as a problem.
+   */
+  async previewLine(line: string, several = false): Promise<{ parsed: Parsed; effects?: string[] }> {
     const parsed = parseLine(line, this.captureIndex(), this.env.now());
     if (!parsed.ok) return { parsed };
+    const alone = several ? this.alone(parsed.target.path, parsed.target.shortcut) : undefined;
+    if (alone) return { parsed: { ok: false, error: alone, target: parsed.target, completions: [] } };
     return { parsed, effects: dryLines(await this.dryRun(parsed.target.path, parsed.target.shortcut, parsed.params)) };
+  }
+
+  /** Why a shortcut can't run as one of several lines (see aloneWhy); undefined when it can, or when running it would say why not. */
+  private alone(appPath: string, shortcut: string): string | undefined {
+    const entry = this.apps.get(appPath);
+    const ps = entry?.shortcuts.get(shortcut);
+    if (!entry || !ps || !this.granted(entry)) return undefined;
+    const r = resolvePanel(ps, this.valuesOf(entry.path, entry.spec, this.env.now()));
+    return r.panel ? aloneWhy(r.panel) : r.waiting !== undefined ? waitsAlone(entry.name) : undefined;
   }
 
   /**
@@ -162,6 +213,50 @@ export class Shortcuts {
     const parsed = parseLine(line, this.captureIndex(), this.env.now());
     if (!parsed.ok) return { ok: false, error: parsed.error, parsed };
     return { ...(await this.runShortcut(parsed.target.path, parsed.target.shortcut, actor, parsed.params, undefined, undefined, undefined, undefined, quiet)), parsed };
+  }
+
+  /**
+   * Runs several capture lines at once, as `capture` runs each, quietly: what they change is one
+   * entry in each app's activity, which `entryIds` gives, so one Undo of those takes it all back.
+   * Only a line that saves a row runs among others (see aloneWhy). A line that can't be read or run
+   * changes nothing and gives why in its result, in the order of `lines`; one that wrote part of
+   * what it does is `partly`, its part kept to undo. `told` says what the lines did.
+   */
+  async captureLines(lines: readonly string[], actor: Actor = "shortcut"): Promise<{ results: (ShortcutResult & { parsed: Parsed; partly?: true })[]; entryIds?: string[]; told?: string }> {
+    const results: (ShortcutResult & { parsed: Parsed; partly?: true })[] = [];
+    // What the lines wrote and how many ran, by app; a line that stopped partway wrote what is kept too, to undo.
+    const byApp = new Map<string, { app: string; lines: number; changes: Change[] }>();
+    const partly: string[] = [];
+    for (const line of lines) {
+      const parsed = parseLine(line, this.captureIndex(), this.env.now());
+      if (!parsed.ok) {
+        results.push({ ok: false, error: parsed.error, parsed });
+        continue;
+      }
+      const changes: Change[] = [];
+      const r = await this.runShortcut(parsed.target.path, parsed.target.shortcut, actor, parsed.params, undefined, undefined, undefined, undefined, true, changes);
+      const part = !r.ok && changes.length > 0;
+      if (part) partly.push(line.trim());
+      if (r.ok || part) {
+        const w = byApp.get(parsed.target.path) ?? { app: parsed.target.app, lines: 0, changes: [] };
+        w.lines++;
+        w.changes.push(...changes);
+        byApp.set(parsed.target.path, w);
+      }
+      results.push({ ...r, parsed, ...(part && { partly: true as const }) });
+    }
+    const wrote = [...byApp].filter(([, w]) => w.changes.length);
+    const n = [...byApp.values()].reduce((sum, w) => sum + w.lines, 0);
+    if (!n) return { results };
+    const told = `${ranText(n, wrote.map(([, w]) => w))}${partly.length ? `; ${plural(partly.length, "line")} only partly ran: ${partly.join(", ")}` : ""}`;
+    const entryIds: string[] = [];
+    for (const [path, w] of wrote) {
+      const app = this.apps.get(path);
+      const deps = app && this.env.actionDeps(app.path, app.dataPath, actor);
+      const id = await deps?.log?.(ranText(w.lines, [w]), w.changes)?.catch(() => undefined);
+      if (id) entryIds.push(id);
+    }
+    return { results, told, ...(entryIds.length && { entryIds }) };
   }
 
   /**
@@ -251,16 +346,21 @@ export class Shortcuts {
    * values a link gives (a command has none, so a form opens its app to be filled in). Notifies the
    * result: the panel's own `notify`, else that it's done.
    */
-  /** `seed` makes the rows it saves the same rows wherever it runs: an alert's then on two runners at once saves one. */
+  /**
+   * `seed` makes the rows it saves the same rows wherever it runs: an alert's then on two runners at
+   * once saves one. With `batch` (see captureLines), it runs only a shortcut that saves a row, puts
+   * what it changed there rather than in the activity log, and tells nothing: why it didn't run is
+   * in its result.
+   */
   private async runShortcut(
-    appPath: string, shortcut: string, actor: Actor, params?: Record<string, string>, chain?: string[], link?: LinkCall, dry?: DryRun, seed?: string, quiet = false,
+    appPath: string, shortcut: string, actor: Actor, params?: Record<string, string>, chain?: string[], link?: LinkCall, dry?: DryRun, seed?: string, quiet = false, batch?: Change[],
   ): Promise<ShortcutResult> {
     const entry = this.apps.get(appPath);
     const ps = entry?.shortcuts.get(shortcut);
     // In a dry run, what it would tell is kept with what it would change, and nothing is shown or opened.
     const step: DryStep = { app: entry?.name ?? basename(appPath), what: shortcut, changes: [], notices: [], remarks: [] };
     dry?.steps.push(step);
-    const say = (message: string) => (dry ? void step.notices.push(message) : this.say(message));
+    const say = (message: string) => (dry ? void step.notices.push(message) : batch ? undefined : this.say(message));
     const fail = (message: string): ShortcutResult => {
       say(message);
       return { ok: false, error: message };
@@ -278,12 +378,15 @@ export class Shortcuts {
       // A value it was given can't be used, which no choice in the app answers.
       if (r.waiting === undefined) return fail(`“${entry.name}”'s shortcut “${shortcut}” has a problem: ${r.errors.join("; ")}`);
       if (triggered) return fail(`${entry.name}: “${shortcut}” waits for a choice in the app, so it can't run from ${by(actor)}`);
+      if (batch) return fail(waitsAlone(entry.name));
       openApp(entry.path);
       return { ok: false, error: `“${shortcut}” waits for a choice in ${entry.name}` };
     }
     const p = r.panel;
     const label = labelOf(p, shortcut);
     step.what = label;
+    const alone = batch && aloneWhy(p);
+    if (alone) return fail(alone);
     if (answers(p)) {
       if (!dry) return this.answer(entry, ps, p, shortcut, actor, link);
       step.remarks.push(`Answer with the value of “${label}”, changing nothing`);
@@ -294,7 +397,7 @@ export class Shortcuts {
       return fail(`${entry.name}: “${shortcut}” is a button and takes no values; take fill out of ${by(actor)}'s then`);
     }
     // Another app's then fills fields only; what it saves is logged when it runs.
-    const when: { at?: Date; plan?: Date[] } | { error: string } = triggered ? {} : whenOf(p, shortcut, params, now);
+    const when: { at?: Date; plan?: Date[]; again?: string } | { error: string } = triggered ? {} : whenOf(p, shortcut, params, now);
     if ("error" in when) return fail(`${entry.name}: ${when.error}`);
     if (p.view === "form" || p.view === "checklist") {
       const form = p.view === "form";
@@ -314,7 +417,7 @@ export class Shortcuts {
     if (actor === "link" && !dry) {
       const given = params ?? {};
       const lines = Object.keys(input).filter((k) => Object.hasOwn(given, k)).map((k) => `${k}: ${String(input[k])}`);
-      if (when.at) lines.push(`at: ${plannedText({ at: when.at, plan: when.plan }, now) ?? whenText(when.at, now)}`);
+      if (when.at) lines.push(`at: ${plannedText({ at: when.at, plan: when.plan, again: when.again }, now) ?? whenText(when.at, now)}`);
       if (cb.to) lines.push(`Then it tells ${cb.to} it ran`);
       const effects = async () => dryLines(await this.dryRun(entry.path, shortcut, params));
       allowed = await this.linkMayRun(entry, p, shortcut, link, lines, `A link asks to run “${label}” in ${entry.name}`, effects);
@@ -332,14 +435,16 @@ export class Shortcuts {
       else say(text);
     };
     let result: ActionResult;
+    const base: ActionDeps = {
+      ...this.env.actionDeps(entry.path, entry.dataPath, dry ? undefined : actor),
+      ...(batch && { log: (_what: string, changes: Change[]) => void batch.push(...changes) }),
+    };
     if (p.view === "checklist") {
-      const base = this.env.actionDeps(entry.path, entry.dataPath, dry ? undefined : actor);
       result = await tickItem(p, String(input.item), { ...(dry ? recordingDeps(dry.overlay, base, step) : base), tellsFailure: true });
       const ticked = `${entry.name}: ${result.already ? `${String(input.item)} was already ticked` : `ticked ${String(input.item)}`}${triggered ? ` for ${by(actor)}` : ""}`;
       if (result.ok && quiet) toldText = ticked;
       else if (result.ok) say(ticked);
     } else {
-      const base: ActionDeps = this.env.actionDeps(entry.path, entry.dataPath, dry ? undefined : actor);
       const deps: ActionDeps = {
         ...(dry ? recordingDeps(dry.overlay, base, step) : base),
         // Why it stopped is said once, below, naming the shortcut.
@@ -348,6 +453,7 @@ export class Shortcuts {
         expect: entry.spec.expect,
         ...(when.at && { at: when.at }),
         ...(when.plan && { plan: when.plan }),
+        ...(when.again && { again: when.again }),
         ...(seed && { rowId: ledgerRowId(`then\n${seed}`) }),
         then: async (panel, ctx) => {
           done();
@@ -584,9 +690,9 @@ function readParams(p: Panel, params: Record<string, string>, now: Date): { row:
  * becomes): now when none is given. Refused for a form with a field of its own called at, whose
  * value the row's stamp would take the place of, and refused whole, as any value of a link is, if
  * it holds a secret or a line break. A panel that saves to a kind takes a time still to come, and
- * `every … until …`, which plan rows.
+ * `every … until …`, which plan rows, and a time still to come with `again <n> <period>`.
  */
-function whenOf(p: Panel, shortcut: string, params: Record<string, string> | undefined, now: Date): { at?: Date; plan?: Date[] } | { error: string } {
+function whenOf(p: Panel, shortcut: string, params: Record<string, string> | undefined, now: Date): { at?: Date; plan?: Date[]; again?: string } | { error: string } {
   const raw = params?.at;
   if (raw === undefined || p.view === "checklist") return {};
   if (Object.hasOwn(typedFields(p), "at")) return { error: ownAt(shortcut, "at=") };

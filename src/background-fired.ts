@@ -94,12 +94,8 @@ export class FiredStore {
   private async otherFired(): Promise<Record<string, Fired>[]> {
     const texts = await this.env.otherTriggers?.().catch(() => []) ?? [];
     return texts.flatMap((text) => {
-      try {
-        const parsed = JSON.parse(text) as { v?: unknown; fired?: unknown };
-        return parsed.v === FIRED_VERSION && parsed.fired && typeof parsed.fired === "object" && !Array.isArray(parsed.fired) ? [parsed.fired as Record<string, Fired>] : [];
-      } catch {
-        return [];
-      }
+      const fired = readFired(text);
+      return fired ? [fired] : [];
     });
   }
 
@@ -129,6 +125,16 @@ export class FiredStore {
       }
       if (gone) this.save();
     });
+  }
+}
+
+/** What a device's `triggers` file keeps, in a version this one knows; undefined for anything else. */
+export function readFired(text: string): Record<string, Fired> | undefined {
+  try {
+    const parsed = JSON.parse(text) as { v?: unknown; fired?: unknown };
+    return parsed.v === FIRED_VERSION && parsed.fired && typeof parsed.fired === "object" && !Array.isArray(parsed.fired) ? parsed.fired as Record<string, Fired> : undefined;
+  } catch {
+    return undefined;
   }
 }
 

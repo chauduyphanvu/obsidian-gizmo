@@ -2,7 +2,8 @@ import { listed, textOf } from "../text.ts";
 import { compilePath, extent, formatValue, rowsOf, seriesOf, type Point, type Row } from "../data.ts";
 import { dateWindow, periodStart, shiftPeriod, toTime, type Per } from "../time.ts";
 import { formatErrors, formatFor, formatWith, labelFor, labelOf, localeDate, mapped } from "../format.ts";
-import { NONE, OTHER, partColumn } from "../group.ts";
+import { NONE, OTHER, aggColumns, partColumn } from "../group.ts";
+import { comparedColumn, groupedCompareErrors } from "../compare.ts";
 import type { Panel } from "../spec.ts";
 import { LEFT_RIGHT, describeChart, emptyText, groupedTotals, heading, picks, roving, selectable, seriesNames, whyEmpty } from "./common.ts";
 import { DATA_KEYS, GROUP_KEYS } from "../keys.ts";
@@ -149,6 +150,8 @@ export interface ChartOptions {
   goal?: number;
   /** Bars of several series become one bar each, their total, with the parts told above. */
   stack?: boolean;
+  /** With `compare: previous`: each x's value over the window before, as a quiet tick across its bar of the first series, and what to call it in words. */
+  before?: { name: string; points: Point[] };
   /** The moment it is: the last bar of a time axis is the current one while its period holds this. */
   now?: Date;
   /** What the chart is called in its summary for screen readers; else what it plots. */
@@ -183,14 +186,17 @@ export function legendItem(parent: HTMLElement, colour: string, name: string): H
 /** Draws the chart; with nothing to draw, says so instead and gives back the line that says it. */
 export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOptions): HTMLElement | undefined {
   let W = Math.max(280, Math.round(opts.width));
+  // A group only in the window before still has its place on the x axis, to hold its tick.
+  const lists = series.map((s) => s.points);
+  if (opts.before) lists.push(opts.before.points);
   let totalPts = 0;
-  for (let s = 0; s < series.length; s++) totalPts += series[s].points.length;
+  for (let s = 0; s < lists.length; s++) totalPts += lists[s].length;
   if (totalPts === 0) return parent.createDiv({ cls: "gz-empty", text: opts.empty ?? "No data to chart yet." });
   // One shared x axis: times in order, or categories in the order they first appear.
   let isTime = true;
   const seriesTimes: number[][] = [];
-  for (let s = 0; s < series.length && isTime; s++) {
-    const pts = series[s].points;
+  for (let s = 0; s < lists.length && isTime; s++) {
+    const pts = lists[s];
     const ts = new Array<number>(pts.length);
     for (let j = 0; j < pts.length; j++) {
       const t = toTime(pts[j].x);
@@ -202,8 +208,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const keys: (number | string)[] = [];
   const label = new Map<number | string, unknown>();
   if (isTime) {
-    for (let s = 0; s < series.length; s++) {
-      const pts = series[s].points;
+    for (let s = 0; s < lists.length; s++) {
+      const pts = lists[s];
       const ts = seriesTimes[s];
       for (let j = 0; j < pts.length; j++) {
         const k = ts[j];
@@ -212,8 +218,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     }
     (keys as number[]).sort((a, b) => a - b);
   } else {
-    for (let s = 0; s < series.length; s++) {
-      const pts = series[s].points;
+    for (let s = 0; s < lists.length; s++) {
+      const pts = lists[s];
       for (let j = 0; j < pts.length; j++) {
         const k = textOf(pts[j].x ?? "");
         if (!label.has(k)) { label.set(k, pts[j].x); keys.push(k); }
@@ -225,9 +231,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   const n = keys.length;
 
   // Each series' values by x position; a missing value leaves a gap (bars) or is joined across (lines).
-  const values = series.map((s, si) => {
+  const byPosition = (pts: Point[], si: number) => {
     const byIndex = new Map<number, number>();
-    const pts = s.points;
     if (isTime) {
       const ts = seriesTimes[si];
       for (let j = 0; j < pts.length; j++) byIndex.set(index.get(ts[j])!, pts[j].y);
@@ -235,7 +240,9 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
       for (let j = 0; j < pts.length; j++) byIndex.set(index.get(textOf(pts[j].x ?? ""))!, pts[j].y);
     }
     return byIndex;
-  });
+  };
+  const values = series.map((s, si) => byPosition(s.points, si));
+  const before = opts.before ? byPosition(opts.before.points, series.length) : undefined;
   const isLine = opts.kind === "line";
   const stacked = !isLine && !!opts.stack && series.length > 1;
   // A bar chart of one series, or a stack, draws one bar per x: the value, or the total.
@@ -260,6 +267,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     }
     if (!Number.isFinite(yMin)) [yMin, yMax] = extent([]);
   }
+  for (const v of before?.values() ?? []) { yMin = Math.min(yMin, v); yMax = Math.max(yMax, v); }
   if (opts.goal !== undefined) { yMin = Math.min(yMin, opts.goal); yMax = Math.max(yMax, opts.goal); }
   if (!isLine) { yMin = Math.min(0, yMin); yMax = Math.max(0, yMax); }
   if (yMin === yMax) { yMin -= 1; yMax += 1; }
@@ -307,6 +315,11 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     const y = byIndex.get(i);
     return y === undefined ? [] : [`${name(s)} ${fmt(y, s)}`];
   }).join(", ");
+  /** The first series' value at i over the window before, in words after its own: ", before $60.00". */
+  const wasWords = (i: number) => {
+    const b = before?.get(i);
+    return b === undefined ? "" : `, ${opts.before!.name} ${fmt(b)}`;
+  };
 
   const wrap = parent.createDiv({ cls: "gz-chart" });
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "gz-chart-svg" }, wrap);
@@ -371,7 +384,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
       barAt.set(i, bar);
       barIndex.set(bar, i);
       oneBarRefs.push({ el: bar, i, y });
-      opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}: ${fmt(y)}${stacked ? ` (${parts(i)})` : ""}`);
+      opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}: ${fmt(y)}${stacked ? ` (${parts(i)})` : wasWords(i)}`);
     }
   } else {
     const m = series.length;
@@ -384,7 +397,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
         const x = sx(i) - (m * w + (m - 1) * GAP) / 2 + s * (w + GAP);
         const bar = svg("path", { d: barPath(x, w, zeroY, sy(y)), class: classes("gz-bar", colour(s)) }, root);
         multiBarRefs.push({ el: bar, i, s, y });
-        opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}, ${name(s)}: ${fmt(y, s)}`);
+        opts.mark?.(bar, label.get(keys[i]), `${pointName(i)}, ${name(s)}: ${fmt(y, s)}${s === 0 ? wasWords(i) : ""}`);
       }
     }
   }
@@ -394,6 +407,21 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   if (opts.goal !== undefined) {
     const y = sy(opts.goal);
     goalLine = svg("line", { x1: L, x2: W - right, y1: y, y2: y, class: "gz-goal" }, root);
+  }
+  /** Where the first series' bar at i spans, at the chart's width now. */
+  const firstBar = (i: number): [number, number] => {
+    const m = oneBar ? 1 : series.length;
+    const w = Math.max(1, Math.min(BAR_MAX, (bandW - GAP * m) / m));
+    const x = sx(i) - (m * w + (m - 1) * GAP) / 2;
+    return [x, x + w];
+  };
+  // The window before is a tick drawn as the goal is, across the bar it was: quiet beside the bar now.
+  const ticks: { el: SVGLineElement; i: number }[] = [];
+  if (!isLine) {
+    for (const [i, b] of before ?? []) {
+      const [x1, x2] = firstBar(i);
+      ticks.push({ el: svg("line", { x1, x2, y1: sy(b), y2: sy(b), class: "gz-goal gz-before" }, root), i });
+    }
   }
   const hoverDots = isLine ? series.map((_, s) => svg("circle", { r: 4, class: classes("gz-hover-dot", colour(s)), visibility: "hidden" }, root)) : [];
   if (isLine) {
@@ -464,7 +492,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
       const y = values[0].get(i);
       if (y !== undefined) {
         ySpan ??= readout.createSpan();
-        ySpan.textContent = ` · ${fmt(y)}`;
+        ySpan.textContent = ` · ${fmt(y)}${wasWords(i)}`;
       } else if (ySpan) {
         ySpan.remove();
         ySpan = undefined;
@@ -473,11 +501,14 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   }
   let hovered: SVGElement | undefined;
   let lastShown: number | undefined | null = null;
+  // A group only in the window before has a tick and no value: the point shown by default is the last with one.
+  let last = n - 1;
+  while (before && last > 0 && values.every((v) => v.get(last) === undefined)) last--;
   /** Shows the point at x position i, as under the pointer; none shows the last one. */
   const showPoint = (i?: number) => {
     if (i === lastShown) return;
     lastShown = i;
-    showValues(i ?? n - 1);
+    showValues(i ?? last);
     hovered?.classList.remove("is-hover");
     hovered = i === undefined ? undefined : barAt.get(i);
     hovered?.classList.add("is-hover");
@@ -543,7 +574,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     const summary = `${title}${opts.window ? `, ${opts.window}` : ""}: ${totalled ? oneSeries(totalled) : manySeries()}${goal}${latest}`;
     const box = describeChart(root, summary, {
       caption: title,
-      head: [opts.xName ?? "x", ...series.map((_, s) => name(s)), ...(stacked ? ["Total"] : [])],
+      head: [opts.xName ?? "x", ...series.map((_, s) => name(s)), ...(stacked ? ["Total"] : []), ...(opts.before ? [opts.before.name] : [])],
       rows: keys.map((_, i) => [
         pointName(i),
         ...values.map((byIndex, s) => {
@@ -551,6 +582,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
           return y === undefined ? "–" : fmt(y, s);
         }),
         ...(stacked ? [fmt(totals.get(i) ?? 0)] : []),
+        ...(before ? [before.has(i) ? fmt(before.get(i)!) : "–"] : []),
       ]),
     });
     if (opts.srCache) {
@@ -589,6 +621,11 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
           b.el.setAttribute("d", barPath(sx(b.i) - groupHalf + b.s * stepX, w, zeroY, sy(b.y)));
         }
       }
+      for (const t of ticks) {
+        const [x1, x2] = firstBar(t.i);
+        t.el.setAttribute("x1", String(x1));
+        t.el.setAttribute("x2", String(x2));
+      }
       if (lastShown !== null && lastShown !== undefined) {
         const curIdx = lastShown;
         lastShown = null;
@@ -614,6 +651,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   function oneSeries(byIndex: Map<number, number>): string {
     const pts = [...byIndex].sort((a, b) => a[0] - b[0]);
     const count = `${pts.length} ${noun(pts.length)}`;
+    // Only the window before has values.
+    if (!pts.length) return count;
     let lo = pts[0], hi = pts[0];
     for (let i = 1; i < pts.length; i++) {
       const pt = pts[i];
@@ -621,7 +660,8 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
       if (pt[1] >= hi[1]) hi = pt;
     }
     if (!times) {
-      if (pts.length <= NAMED) return pts.map(([i, y]) => `${xLabel(i)} ${fmt(y)}`).join(", ");
+      const was = (i: number) => (before?.has(i) ? ` (${opts.before!.name} ${fmt(before.get(i)!)})` : "");
+      if (pts.length <= NAMED) return pts.map(([i, y]) => `${xLabel(i)} ${fmt(y)}${was(i)}`).join(", ");
       return `${count}, highest ${xLabel(hi[0])} ${fmt(hi[1])}, lowest ${xLabel(lo[0])} ${fmt(lo[1])}`;
     }
     const [first, last] = [pts[0], pts[pts.length - 1]];
@@ -691,6 +731,12 @@ function buildRowLookup(data: unknown, x: string, series: Series[]): (at: unknow
   };
 }
 
+/** The series a chart draws: its y, else the columns of its `agg` set. */
+function drawnSeries(p: Panel): string[] {
+  const ys = seriesNames(p);
+  return ys.length ? ys : aggColumns(p)?.map((c) => c.name) ?? [];
+}
+
 /** `stack: true` stacks a y list; `stack: <field>` splits the one y of each group's bar by the field. */
 function stackErrors(p: Panel, ys: string[]): string[] {
   if (p.stack === true) return ys.length < 2 ? ["stack needs two or more y series"] : [];
@@ -712,13 +758,13 @@ function partSeries(p: Panel, data: unknown, x: string, by: string): Series[] {
 function chartView(kind: "line" | "bar"): ViewDef {
   return {
     id: kind,
-    keys: [...DATA_KEYS, ...GROUP_KEYS, "x", "y", "agg", "of", "label", "unit", "decimals", "format", "labels", "values", "goal", "alert", "empty", ...(kind === "bar" ? ["select", "detail", "stack"] : [])],
+    keys: [...DATA_KEYS, ...GROUP_KEYS, "x", "y", "agg", "of", "label", "unit", "decimals", "format", "labels", "values", "goal", "alert", "empty", ...(kind === "bar" ? ["select", "detail", "stack", "compare"] : [])],
     span: 4,
     needsSource: true,
     validate(p: Panel) {
-      const ys = seriesNames(p);
-      const many = ys.length > MAX_SERIES ? [`at most ${MAX_SERIES} series in y`] : [];
-      const other = [...formatErrors(p), ...stackErrors(p, ys)];
+      const ys = drawnSeries(p);
+      const many = ys.length > MAX_SERIES ? [`at most ${MAX_SERIES} series in ${seriesNames(p).length ? "y" : "agg"}`] : [];
+      const other = [...formatErrors(p), ...stackErrors(p, ys), ...groupedCompareErrors(p)];
       if (p.group) return [...(p.x ? ["leave out x: the x axis is the group"] : []), ...groupedTotals(p, ys, "y"), ...many, ...other];
       return [...(p.x && ys.length ? [] : [`${kind} needs x and y`]), ...groupedTotals(p, [], "y"), ...many, ...other];
     },
@@ -761,9 +807,9 @@ function chartView(kind: "line" | "bar"): ViewDef {
     mount(el, p, ctx, key): PanelHandle {
       let last: unknown;
       let width: number | undefined;
-      let prepared: { series: Series[]; lookup?: (at: unknown) => Row; hasRows: boolean; srCache: { summary?: string; box?: HTMLElement } } | undefined;
+      let prepared: { series: Series[]; before?: Point[]; lookup?: (at: unknown) => Row; hasRows: boolean; srCache: { summary?: string; box?: HTMLElement } } | undefined;
       const x = p.group ?? p.x!;
-      const ys = seriesNames(p);
+      const ys = drawnSeries(p);
       const by = typeof p.stack === "string" ? p.stack : undefined;
       const canPick = kind === "bar" && picks(p, ctx);
       const prepare = (data: unknown) => {
@@ -771,6 +817,8 @@ function chartView(kind: "line" | "bar"): ViewDef {
           : (ys.length ? ys : ["count"]).map((y) => ({ name: y, label: labelFor(p, y), points: seriesOf(data, x, y) }));
         prepared = {
           series,
+          // The column compared is the first series drawn, whose bars the window before is marked on.
+          before: p.compare && series[0]?.name === comparedColumn(p) ? seriesOf(data, x, "before") : undefined,
           lookup: canPick ? buildRowLookup(data, x, series) : undefined,
           hasRows: rowsOf(data).length > 0,
           srCache: {},
@@ -779,7 +827,7 @@ function chartView(kind: "line" | "bar"): ViewDef {
       let resizeInPlace: ((w: number) => void) | undefined;
       const draw = () => {
         if (!prepared) prepare(last);
-        const { series, lookup, hasRows, srCache } = prepared!;
+        const { series, before, lookup, hasRows, srCache } = prepared!;
         // Detach cached sr-only table before el.empty() so resize can re-insert it in O(1).
         if (srCache.box?.parentElement) srCache.box.remove();
         el.empty();
@@ -795,6 +843,7 @@ function chartView(kind: "line" | "bar"): ViewDef {
         resizeInPlace = undefined;
         const empty = renderChart(el, series, {
           kind, unit: p.unit, decimals: p.decimals, format, category, width: width ?? ctx.width(key), per: p.per, mark, goal: p.goal, stack: !!p.stack, now: ctx.now,
+          before: before && { name: labelOf(p, "before"), points: before },
           title: p.title ?? p.label, xName: labelOf(p, x), window: typeof within === "string" && dateWindow(within, ctx.now) ? within : undefined,
           // Rows with nothing to plot aren't an empty panel.
           empty: hasRows ? undefined : emptyText(p, ctx.now, "No data to chart yet."),

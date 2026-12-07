@@ -506,13 +506,14 @@ test("Vitals, on its sample rows: the health export comes in by itself, its step
   assert.equal(text(titled(root, "Weight, last 30 days").querySelector(".gz-compare")), "↓ 1% less than Sep 20 – Oct 19 · 81.2 kg");
   assert.equal(big(root, "Blood pressure, last 30 days"), "131/84");
   assert.deepEqual(byFirst(titled(root, "Each measure, last 30 days")), {
-    weight: ["30", "80.2", "79.6 to 80.9", "19"],
-    systolic: ["9", "131", "125 to 141", "4"],
-    diastolic: ["9", "83.9", "80 to 91", "8"],
-    pulse: ["9", "69.4", "67 to 76", "1"],
-    sleep: ["27", "7", "5.8 to 7.9", "14"],
+    weight: ["30", "80.2", "79.6", "80.9", "19"],
+    systolic: ["9", "131", "125", "141", "4"],
+    diastolic: ["9", "83.9", "80", "91", "8"],
+    pulse: ["9", "69.4", "67", "76", "1"],
+    sleep: ["27", "7.0", "5.8", "7.9", "14"],
   });
-  assert.deepEqual(byFirst(titled(root, "Each measure, last 90 days")).systolic, ["26", "133", "125 to 141", "16"]);
+  assert.deepEqual(cells(titled(root, "Each measure, last 30 days")).map((r) => r[0]), ["weight", "systolic", "diastolic", "pulse", "sleep"]);
+  assert.deepEqual(byFirst(titled(root, "Each measure, last 90 days")).systolic, ["26", "133", "125", "141", "16"]);
   assert.deepEqual(cells(titled(root, "Off target, last 90 days"))[0], ["Wed Nov 18", "sleep", "6.3", "7"]);
   assert.equal(cells(titled(root, "Blood pressure, each sitting, last 30 days")).length, 9);
   assert.deepEqual(cells(titled(root, "What I noted")).map((r) => r.slice(1)), [

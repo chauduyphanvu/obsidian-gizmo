@@ -1,7 +1,8 @@
 import type { Row } from "./data.ts";
 import type { Panel } from "./spec.ts";
-import type { TimerState } from "./views/registry.ts";
+import type { SessionAct, TimerState } from "./views/registry.ts";
 import { formatClock } from "./time.ts";
+import { discardSession, startSession, stopSession, type ActionDeps } from "./actions.ts";
 
 /** What an app's timers need of it. */
 export interface TimerSite {
@@ -10,11 +11,15 @@ export interface TimerSite {
   notify(message: string): void;
   runActions(p: Panel, row: Row): Promise<unknown>;
   redraw(key: string): void;
+  /** What a stopwatch's session writes with: the app's lists and kinds, each write kept in the activity log. */
+  deps(): ActionDeps;
+  /** Says what a session's write did under its panel, with Undo when the log kept it. */
+  said(p: Panel, text: string, entry: string | undefined): void;
 }
 
 /**
  * An app's countdown timers, by panel key. Their states are kept in the app's memory; one tick a
- * second serves them all, running only while one counts down.
+ * second serves them all, running only while one counts down. A stopwatch keeps nothing here.
  */
 export class Timers {
   private states: Map<string, TimerState>;
@@ -55,6 +60,24 @@ export class Timers {
   /** A panel that is gone takes its timer with it. */
   forget(key: string): void {
     this.states.delete(key);
+  }
+
+  /**
+   * Starts, stops or discards a stopwatch's session, which is an open row in the list it saves to
+   * (see startSession) rather than a state kept here, and says what it did under the panel.
+   */
+  async session(p: Panel, act: SessionAct, open?: Row): Promise<void> {
+    const deps = this.site.deps();
+    if (act === "start") {
+      const r = await startSession(p, deps);
+      if (r.ok) this.site.said(p, "Started the timer", await r.logged);
+    } else if (act === "stop") {
+      const r = await stopSession(p, open!, deps);
+      if (r.ok) this.site.said(p, `Logged ${r.minutes} ${r.minutes === 1 ? "minute" : "minutes"}`, await r.logged);
+    } else {
+      const r = await discardSession(p, open!, deps);
+      if (r.ok) this.site.said(p, "Discarded the session", await r.logged);
+    }
   }
 
   stop(): void {

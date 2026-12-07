@@ -231,9 +231,10 @@ export function fakeEnv(notes: Notes = {}, responses: Record<string, unknown> = 
       if (!path) throw new Error(`can't find [[${storeTarget(link)}]]`);
       return f.files.get(path)?.body ?? "";
     },
-    setTaskDone: async (path, line, text, done) => {
+    setTaskDone: async (path, line, text, done, opts?: { repeat?: boolean }) => {
       const note = f.files.get(path);
-      const next = note ? tickLine(note.body ?? "", line, text, done, env.now()) : undefined;
+      const next = note ? tickLine(note.body ?? "", line, text, done, env.now(), opts?.repeat) : undefined;
+      if (typeof next === "object") throw new Error(next.refused);
       if (!note || next === undefined) return false;
       writes.push(path);
       note.body = next;

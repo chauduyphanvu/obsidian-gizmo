@@ -24,6 +24,9 @@ export interface TimerState {
   endsAt?: number;
 }
 
+/** What a stopwatch's buttons do to its session: Start, Stop, and Discard for one left running. */
+export type SessionAct = "start" | "stop" | "discard";
+
 /** What a pick shows in the app's side sheet: the row, the element picked, and how to take the pick back. */
 export interface SheetPick {
   row: Row;
@@ -33,9 +36,14 @@ export interface SheetPick {
   label?: string;
   /** A record (a table row, list item, card or timeline mark), whose fields the sheet shows; not a day, bar, slice or dot. */
   record: boolean;
+  /** Rows chosen together, two or more, which the sheet shows as one; `row` and `el` are the one last reached. */
+  rows?: Row[];
   /** Takes the pick back, as picking the element again would. */
   clear(): void;
 }
+
+/** What is done to several rows at once: one field set to one value on each, or each deleted. */
+export type RowsChange = { set: string; value: unknown } | { delete: true };
 
 /** A verb button, in an app that keeps rhythms: whether what it logs is done, due or late now, and whether it is the one to press next. */
 export interface VerbState {
@@ -74,6 +82,11 @@ export interface PanelCtx {
   startTimer(key: string, p: Panel): void;
   pauseTimer(key: string): void;
   resetTimer(key: string, p: Panel): void;
+  /**
+   * A stopwatch's session, an open row in the list it saves to: Start saves it, Stop logs the
+   * minutes on `open`, Discard deletes it; each kept in the activity log. Absent outside an app.
+   */
+  session?(p: Panel, act: SessionAct, open?: Row): Promise<void>;
   /** Sets the selection `name` (a panel's `select`) to a row, or clears it; panels reading it follow. */
   select(name: string, row: Row | undefined): void;
   selected(name: string): Row | undefined;
@@ -100,6 +113,13 @@ export interface PanelCtx {
    * kind ("By Bo; only Bo can change it"). Undefined, or absent, when it can.
    */
   theirs?(row: Row): string | undefined;
+  /**
+   * Changes several rows this panel shows at once, in one write kept as one entry, and says so under
+   * the panel with Undo; rows that may not be changed are left as they are, and counted in what is
+   * said. Gives the log's entry, or undefined when nothing was changed (and why was told). Absent
+   * outside an app.
+   */
+  changeRows?(rows: Row[], change: RowsChange): Promise<{ entry?: string } | undefined>;
   /** Not mine: sets aside a row of a shared kind that someone else wrote, kept in the activity log; as deleteRow. Absent outside an app. */
   setAside?(row: Row): Promise<{ entry?: string } | undefined>;
   /** Whether this panel may change the saved rows it shows: not a kind's rows its app only reads. Absent: it may. */
@@ -121,6 +141,8 @@ export interface PanelCtx {
   undo?(entry: string): Promise<string>;
   /** Alerts true now across the vault, when the plugin's background service runs. */
   alerts?: AlertFeed;
+  /** In an app's own tab, opens the status of this panel's alert: why it tells you, or doesn't (see alert-status.ts). */
+  alertStatus?: () => void;
   /**
    * For `view: reconcile`: the rows the panel's kind read from a file that wait to be checked (no
    * card when none waits, and then what says a file waits unread while the kind isn't allowed), the

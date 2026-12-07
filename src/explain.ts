@@ -6,7 +6,7 @@
  */
 import { splitByWindow } from "./compare.ts";
 import { aggregate, compileWhere, getPath, toNumber, valueOf, type Agg, type Row } from "./data.ts";
-import { groupKeysOf, totalFields } from "./group.ts";
+import { aggColumns, fieldsTotalled, groupKeysOf, totalFields, type AggColumn } from "./group.ts";
 import { stableJson } from "./hash.ts";
 import { ROW_FIELDS } from "./kind.ts";
 import { rowIdOf } from "./ledger-store.ts";
@@ -43,6 +43,8 @@ export interface Explanation {
   direct?: string;
   /** A group that totals several fields (a chart's y list), each its own figure: there is no one value, and the rows are those of all of them. */
   fields?: string[];
+  /** A group of an `agg` set of several columns, each a figure of its own from the same rows; `fields` are those they read. */
+  figures?: AggColumn[];
 }
 
 /** The views whose one figure can be explained. */
@@ -69,7 +71,7 @@ function keysOf(rows: readonly Row[]): string[] {
 export function explain(p: Panel, raw: unknown, now: Date): Explanation | undefined {
   if (!EXPLAINED.includes(p.view) || p.agg === "streak") return undefined;
   const data = splitByWindow(p, compilePipeline(p, now)(raw), now).current;
-  const agg: Agg = p.agg ?? (p.field ? "last" : "count");
+  const agg: Agg = typeof p.agg === "string" ? p.agg : p.field ? "last" : "count";
   const value = valueOf(p, data, now);
   if (!Array.isArray(data)) {
     return { value, agg, field: p.field, parts: [], left: 0, additive: false, direct: "This value is read as it is from what the source gave; no rows add up to it." };
@@ -77,8 +79,13 @@ export function explain(p: Panel, raw: unknown, now: Date): Explanation | undefi
   return { value, agg, field: p.field, ...partsOf(data.filter(isPlainObject), agg, p.field, p.of && compileWhere(p.of, now)) };
 }
 
-/** The field a grouped panel totals for each group, when it totals one: its one y. None for a count, or for several. */
-export function groupField(p: Pick<Panel, "group" | "y" | "columns">): string | undefined {
+/**
+ * The field a grouped panel totals for each group, when it totals one: its one y, or the field of
+ * its `agg` set's one column. None for a count, or for several.
+ */
+export function groupField(p: Pick<Panel, "group" | "y" | "columns" | "agg" | "compare">): string | undefined {
+  const set = aggColumns(p);
+  if (set) return set.length === 1 ? set[0].field : undefined;
   const fields = totalFields(p);
   return fields.length === 1 ? fields[0] : undefined;
 }
@@ -87,10 +94,11 @@ export function groupField(p: Pick<Panel, "group" | "y" | "columns">): string | 
  * The rows behind one group a grouped panel shows (a bar, a day, a slice), given as the row the
  * panel drew for it: those that went into the group step of the panel's own stage with that row's
  * key (for `per`, the period their date falls in), in the order they went in, and the group's
- * figure worked out from them again: the total of its one y, else its count. With several y there
- * is no one figure. Undefined where the panel's own stage groups nothing (its rows came grouped from
- * the source or a block, or it counts a streak) or a row that went in isn't a record: no rows can
- * then be told for sure.
+ * figure worked out from them again: the total of its one y or one column, else its count. With
+ * several y, or an `agg` set of several columns, there is no one figure. A compare panel's group is
+ * its rows of this window. Undefined where the panel's own stage groups nothing (its rows came
+ * grouped from the source or a block, or it counts a streak) or a row that went in isn't a record:
+ * no rows can then be told for sure.
  */
 export function explainGroup(p: Panel, raw: unknown, now: Date, group: Row): Explanation | undefined {
   const own = p.upstream?.length ?? 0;
@@ -100,15 +108,19 @@ export function explainGroup(p: Panel, raw: unknown, now: Date, group: Row): Exp
   const want = getPath(group, keys.group);
   // A group's row names its period by the period's first day.
   const named = (key: unknown) => (keys.per ? stampParts(new Date(key as number)).date : key);
-  const rows = step.before.filter((row) => groupKeysOf(row, keys).some((key) => named(key) === want));
+  const went = keys.compare ? splitByWindow({ where: keys.where, compare: keys.compare }, step.before, now).current as unknown[] : step.before;
+  const rows = went.filter((row) => groupKeysOf(row, keys).some((key) => named(key) === want));
   if (!rows.every(isPlainObject)) return undefined;
-  const fields = totalFields(keys);
-  const agg: Agg = fields.length ? keys.agg ?? "count" : "count";
-  if (fields.length > 1) {
+  const set = aggColumns(keys);
+  const fields = set ? [] : totalFields(keys);
+  if ((set && set.length > 1) || fields.length > 1) {
     const ids = keysOf(rows);
-    return { value: undefined, agg, fields, parts: rows.map((row, i) => ({ key: ids[i], id: rowIdOf(row), row, value: undefined })), left: 0, additive: false };
+    const parts = rows.map((row, i): Part => ({ key: ids[i], id: rowIdOf(row), row, value: undefined }));
+    if (set) return { value: undefined, agg: "count", fields: fieldsTotalled(keys), figures: set, parts, left: 0, additive: false };
+    return { value: undefined, agg: typeof keys.agg === "string" ? keys.agg : "count", fields, parts, left: 0, additive: false };
   }
-  const field = fields[0];
+  const field = set ? set[0].field : fields[0];
+  const agg: Agg = set ? set[0].agg as Agg : fields.length && typeof keys.agg === "string" ? keys.agg : "count";
   const of = keys.of && compileWhere(keys.of, now);
   // As groupRows totals a group: an empty one has a count of 0 and sums to 0, and has no other value.
   const value = rows.length ? aggregate(rows, field, agg, of) ?? null : field === undefined || agg === "sum" ? 0 : null;

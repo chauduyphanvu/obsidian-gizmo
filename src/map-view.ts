@@ -16,7 +16,8 @@ import {
 import { writersOf as storedWriters } from "./stored.ts";
 import { describePermission } from "./permissions.ts";
 import { basename, dataPathOf, isKind } from "./store.ts";
-import { vaultFrontmatter, vaultStorePath } from "./host.ts";
+import { pluginFiles, vaultFrontmatter, vaultStorePath } from "./host.ts";
+import { beatsIn, otherTriggerFiles } from "./device.ts";
 import { dayIn } from "./time.ts";
 import { isFigure } from "./panel.ts";
 import { trashDataLeft } from "./vault-ops.ts";
@@ -25,6 +26,7 @@ export const MAP_VIEW = "gizmo-map";
 
 const STATE_WORDS: Record<MapApp["state"], string> = {
   "allowed": "Allowed", "not-opened": "Never opened", "revoked": "Not allowed: you revoked it", "paused": "Paused (asks for more)", "blocked": "Blocked by your policy",
+  "broken": "Needs a fix",
 };
 /** A state as the summary counts it: "2 allowed, 1 revoked". */
 const countWords = (s: MapApp["state"]) => (s === "revoked" ? "revoked" : STATE_WORDS[s].toLowerCase());
@@ -106,7 +108,7 @@ export class MapView extends ItemView {
     head.createEl("button", { text: "Save as canvas" }).addEventListener("click", () => void saveMapCanvas(plugin));
     this.drawPolicy(box, map);
     if (this.note) this.drawWriters(box, this.note, apps, activity);
-    const counts = (["allowed", "blocked", "not-opened", "revoked", "paused"] as const).map((s) => [s, map.apps.filter((a) => a.state === s).length] as const);
+    const counts = (["allowed", "broken", "blocked", "not-opened", "revoked", "paused"] as const).map((s) => [s, map.apps.filter((a) => a.state === s).length] as const);
     box.createDiv({
       cls: "gz-muted gz-map-summary",
       text: `${map.apps.length} ${map.apps.length === 1 ? "app" : "apps"}: ${counts.filter(([, n]) => n).map(([s, n]) => `${n} ${countWords(s)}`).join(", ") || "none yet"}`,
@@ -386,14 +388,14 @@ export class MapView extends ItemView {
     this.drawAsks(card, a.asks);
 
     const acts = card.createDiv({ cls: "gz-map-acts" });
-    if (a.shortcuts.length || a.acts.length || a.runBy.length) acts.createDiv({ cls: "gz-label", text: "Acts" });
+    if (a.shortcuts.length || a.acts.length || a.watches.length || a.runBy.length) acts.createDiv({ cls: "gz-label", text: "Acts" });
     const ul = acts.createEl("ul");
     for (const s of a.shortcuts) {
       const li = ul.createEl("li", { cls: "gz-map-shortcut" });
       const answers = isFigure(s);
       li.createSpan({ text: answers ? `Answers “${s.label}” (${s.id}) to its command or link` : `Shortcut “${s.label}” (${s.id}): from its command or link` });
       const row = li.createSpan({ cls: "gz-map-actions" });
-      if (!answers && a.state === "allowed") {
+      if (!answers && (a.state === "allowed" || a.state === "broken")) {
         row.createEl("button", { text: "Dry run" }).addEventListener("click", () => new DryRunModal(this.plugin, a.path, a.name, s).open());
       }
       row.createEl("button", { text: "Copy link" }).addEventListener("click", () => {
@@ -405,7 +407,14 @@ export class MapView extends ItemView {
         new Notice(`Links to “${s.label}” copied before now ask before they run`);
       }));
     }
-    for (const line of a.acts) ul.createEl("li", { text: line });
+    // An alert's line in acts has Status; a state rule's and a rhythm's lines follow, with it too.
+    const watches = [...a.watches];
+    for (const line of a.acts) {
+      const at = watches.findIndex((w) => w.line === line);
+      if (at < 0) ul.createEl("li", { text: line });
+      else this.watchLine(ul, a.path, watches.splice(at, 1)[0]);
+    }
+    for (const w of watches) this.watchLine(ul, a.path, w);
     for (const r of a.runBy) {
       const li = ul.createEl("li");
       li.createSpan({ text: `Runs “${r.do}” when ` });
@@ -413,6 +422,12 @@ export class MapView extends ItemView {
       li.createSpan({ text: " asks" });
     }
     if (a.last) card.createDiv({ cls: "gz-muted gz-map-last", text: `Last change: ${when(a.last.at, new Date())} · ${a.last.actor}: ${a.last.what}` });
+  }
+
+  private watchLine(ul: HTMLElement, path: string, w: MapApp["watches"][number]): void {
+    const li = ul.createEl("li", { cls: "gz-map-watch" });
+    li.createSpan({ text: w.line });
+    li.createSpan({ cls: "gz-map-actions" }).createEl("button", { text: "Status" }).addEventListener("click", () => openWatchStatus(this.plugin, path, w.key));
   }
 
   private drawAsks(card: HTMLElement, asks: Ask[]): void {
@@ -561,6 +576,58 @@ class DryRunModal extends Modal {
     list.empty();
     for (const line of dryLines(steps ?? [])) list.createEl("li", { text: line });
   }
+}
+
+/**
+ * The status of an alert, state rule or rhythm (see alert-status.ts), as this device knows it: the
+ * app's state as the map says it, every device's last word, and what the other devices kept.
+ */
+class WatchStatusModal extends Modal {
+  private plugin: GizmoPlugin;
+  private path: string;
+  private key: string;
+
+  constructor(plugin: GizmoPlugin, path: string, key: string) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.path = path;
+    this.key = key;
+  }
+
+  onOpen(): void {
+    const bg = this.plugin.background;
+    const app = bg?.list().find((a) => a.path === this.path);
+    const title = app?.watches?.find((w) => w.key === this.key)?.title;
+    this.titleEl.setText(app && title ? `Status of “${title}” in ${app.name}` : "Status");
+    const el = this.contentEl.createDiv({ cls: "gizmo gz-watch-status" });
+    const list = el.createEl("ul");
+    void this.lines().then((lines) => {
+      for (const line of lines ?? ["The app no longer has it."]) list.createEl("li", { text: line });
+    });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+
+  private async lines(): Promise<string[] | undefined> {
+    const plugin = this.plugin;
+    const bg = plugin.background;
+    if (!bg) return ["Background work isn't running on this device."];
+    const files = pluginFiles(plugin);
+    const [activity, beats, others] = await Promise.all([
+      plugin.activity.list(),
+      plugin.beat?.beats.length ? plugin.beat.beats : beatsIn(files).catch(() => []),
+      otherTriggerFiles(files, plugin.device.id).catch(() => []),
+    ]);
+    const state = buildMap(bg.list(), plugin.store.grants, plugin.lenses.lenses(), activity).apps.find((a) => a.path === this.path)?.state ?? "not-opened";
+    return bg.watchStatus(this.path, this.key, { state, beats, me: plugin.device.id, others });
+  }
+}
+
+/** Opens the status of an app's alert, state rule or rhythm, by its key: why it tells you, or doesn't. */
+export function openWatchStatus(plugin: GizmoPlugin, path: string, key: string): void {
+  new WatchStatusModal(plugin, path, key).open();
 }
 
 /** Saves the map as a new canvas at the vault's top, never over one already there, and opens it. */

@@ -7,7 +7,7 @@ import { unitFormat } from "./units.ts";
 import { fnv1a, stableJson } from "./hash.ts";
 import { rowsAreNotes, sourceDef } from "./sources/registry.ts";
 import { RESERVED, SOURCE_WORDS, appendPath, basename, definitionReason, isApp, isKind, kindName, notePath, runsAsApp, storeTarget } from "./store.ts";
-import { fieldsProblem, kindApp, kindProblem } from "./kind.ts";
+import { ROW_FIELDS, fieldsProblem, kindApp, kindProblem } from "./kind.ts";
 import { readShare, type ShareSpec } from "./share.ts";
 import { readSeal, type SealSpec } from "./seal.ts";
 import { readMatch, type MatchRule } from "./match.ts";
@@ -28,7 +28,9 @@ import { hasControl } from "./control.ts";
 import { CONTROL_PROBLEM, controlKey } from "./permissions.ts";
 import { VIEW_DEFS, viewDef } from "./views/registry.ts";
 import { aliasShortcut, backgroundKeyErrors, whatIfProblem } from "./alert-keys.ts";
-import { formFields, isFigure, keptFields, typedFields } from "./panel.ts";
+import { elapsedFields, formFields, isFigure, keptFields, typedFields } from "./panel.ts";
+import { COLUMN_AGGS, COMPARED, aggColumns } from "./group.ts";
+import { comparedColumn, comparesGroups } from "./compare.ts";
 import { listed } from "./text.ts";
 
 export { parseDuration };
@@ -52,7 +54,8 @@ export interface Panel {
   x?: string;
   y?: string | string[];
   field?: string;
-  agg?: Agg;
+  /** How rows become one value; grouped, it may be a set of columns, each `<agg> <field>` or `count` (see aggColumns). */
+  agg?: Agg | Record<string, string>;
   label?: string;
   unit?: string;
   decimals?: number;
@@ -424,23 +427,29 @@ const TOTALS = ["sum", "avg", "min", "max"];
  */
 function mixedUnits(p: Panel, stages: readonly PipelineKeys[]): string[] {
   const info = p.fieldInfo ?? {};
-  const figure = isFigure(p) && p.field !== undefined && TOTALS.includes(p.agg ?? "last");
+  const one = typeof p.agg === "string" ? p.agg : undefined;
+  const figure = isFigure(p) && p.field !== undefined && TOTALS.includes(one ?? "last");
   const series = p.y === undefined ? [] : [p.y].flat();
-  const read = [...(figure || (isFigure(p) && p.field !== undefined) ? [p.field!] : []), ...series];
+  // An agg set's column of a field shows in that field's unit, as the field would.
+  const columns = (aggColumns(p) ?? []).filter((c) => c.field !== undefined && c.agg !== "count");
+  const read = [...(figure || (isFigure(p) && p.field !== undefined) ? [p.field!] : []), ...series, ...columns.map((c) => c.field!)];
   const errors: string[] = [];
   for (const f of new Set(read)) {
     const by = info[f]?.unitBy;
     if (!by) continue;
     const pinned = [...stages, p].map((s) => s.where?.[by.field]).find((v) => typeof v === "string" && Object.hasOwn(by.units, v)) as string | undefined;
     if (pinned !== undefined) {
-      if (p.format === undefined) p.format = { [f]: unitFormat(by.units[pinned]) };
-      else if (typeof p.format !== "string" && !Object.hasOwn(p.format, f)) p.format = { ...p.format, [f]: unitFormat(by.units[pinned]) };
+      for (const name of [f, ...columns.filter((c) => c.field === f).map((c) => c.name)]) {
+        if (p.format === undefined) p.format = { [name]: unitFormat(by.units[pinned]) };
+        else if (typeof p.format !== "string" && !Object.hasOwn(p.format, name)) p.format = { ...p.format, [name]: unitFormat(by.units[pinned]) };
+      }
       continue;
     }
     const mixes = new Set(Object.values(by.units)).size > 1;
-    const totals = series.includes(f) || (figure && p.field === f);
+    const column = columns.find((c) => c.field === f && TOTALS.includes(c.agg));
+    const totals = series.includes(f) || (figure && p.field === f) || column !== undefined;
     if (!mixes || !totals || p.group === by.field) continue;
-    const what = series.includes(f) ? "a chart of" : `the ${p.agg ?? "last"} of`;
+    const what = series.includes(f) ? "a chart of" : `the ${column?.agg ?? one ?? "last"} of`;
     errors.push(`${what} ${f} would mix ${[...new Set(Object.values(by.units))].join(", ")}: the unit of ${f} depends on ${by.field}; add where: {${by.field}: ${Object.keys(by.units)[0]}}, or group: ${by.field}`);
   }
   return errors;
@@ -566,6 +575,7 @@ export function checkPanel(raw: Record<string, unknown>, strict: boolean, intern
     ...fieldProblems,
     ...schemaDefaults(p, def.keys),
     ...shareDefaults(p, def.keys),
+    ...aggSetProblems(p, def.id),
     ...(def.needsSource && !p.source ? [`${def.id} needs a source`] : []),
     ...(def.validate?.(p) ?? []),
     ...(p.source ? sourceDef(p.source).validate?.(p) ?? [] : []),
@@ -672,9 +682,63 @@ function shareDefaults(p: Panel, keys: readonly string[]): string[] {
   return [];
 }
 
+/** The views whose groups can show the several columns of an `agg` set. */
+const SET_VIEWS = ["table", "bar", "line"];
+
+/**
+ * `agg` as a set gives each group one column per name, `count` or an aggregate and a field, e.g.
+ * `{readings: count, average: avg value}` (that it needs `group` is the view's to tell). A share
+ * stays a panel's one agg, a stack splits one figure, and where the rows' fields are known a field
+ * typed wrong is told; columns and series then name its columns.
+ */
+function aggSetProblems(p: Panel, view: string): string[] {
+  const set = aggColumns(p);
+  if (!set || !p.group) return [];
+  if (!SET_VIEWS.includes(view)) return ["agg as a set works on table, bar and line"];
+  if (p.stack !== undefined) return ["stack splits one figure; give agg one word, e.g. agg: sum"];
+  const known = knownFields(p);
+  const problems = set.flatMap(({ name, agg, field }) => {
+    const at = `agg.${name}`;
+    if (name === "count") return [`${at}: each group has a count already; give the column another name`];
+    if (name === p.group) return [`${at}: ${name} is the group's own column; give the column another name`];
+    if (agg === "share" || agg === "streak") return [`${at}: ${agg} works only as the panel's one agg`];
+    if (!COLUMN_AGGS.includes(agg as Agg)) {
+      const close = nearMiss(agg, COLUMN_AGGS);
+      return [`${at}: "${agg}" isn't an aggregate${close === undefined ? "; use count, or sum, avg, min, max, first or last and a field, e.g. avg value" : ` (did you mean ${close}?)`}`];
+    }
+    if (agg === "count") return field === undefined ? [] : [`${at}: count takes no field`];
+    if (field === undefined) return [`${at}: ${agg} needs a field, e.g. ${name}: ${agg} value`];
+    const root = field.split(".")[0];
+    if (!known || known.includes(root)) return [];
+    const close = nearMiss(root, known);
+    return [`${at}: "${field}" isn't a field${close === undefined ? `; the rows have ${listed(known)}` : ` (did you mean ${close}?)`}`];
+  });
+  const shown = [p.group, "count", ...set.map((c) => c.name), ...(p.compare ? COMPARED : [])];
+  for (const key of ["columns", "y"] as const) {
+    for (const name of [p[key] ?? []].flat()) {
+      if (!shown.includes(name)) problems.push(`${key}: "${name}" isn't one of the columns agg makes${didYouMean(name, shown)}`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * The fields a kind's or a saved list's rows hold, where its fields are known: those, `at`, each
+ * formula's column, and what Gizmo keeps on a kind's rows. Undefined where they aren't known, or a
+ * stage above picks or groups them into rows of another shape.
+ */
+function knownFields(p: Panel): string[] | undefined {
+  const stages = [...(p.upstream ?? []), p];
+  if (!p.schema || !(p.kind || isListName(p.source)) || stages.some((s) => s.pick !== undefined || (s !== p && s.group !== undefined))) return undefined;
+  return [...new Set([
+    ...Object.keys(p.schema), "at", ...stages.flatMap((s) => Object.keys(s.compute ?? {})), ...(p.kind ? [...ROW_FIELDS, "settled"] : []),
+  ])];
+}
+
 /**
  * Labels and formats the fields give fill in for those the panel doesn't; a share reads as a
- * percent unless the panel gives a format.
+ * percent unless the panel gives a format. A column of an `agg` set, but a count, shows as its
+ * field does; a compare panel's before and change as the column of each group they compare.
  */
 function showFields(p: Panel): void {
   const info = Object.entries(p.fieldInfo ?? {});
@@ -683,6 +747,14 @@ function showFields(p: Panel): void {
   if (p.agg === "share" && p.format === undefined) p.format = p.group ? { share: "0%" } : "0%";
   const formats = Object.fromEntries(info.flatMap(([f, i]) => (i.format === undefined ? [] : [[f, i.format]])));
   if (typeof p.format !== "string" && Object.keys(formats).length) p.format = { ...formats, ...p.format };
+  for (const c of aggColumns(p) ?? []) if (c.field !== undefined && c.agg !== "count") formatAs(p, c.name, c.field);
+  if (comparesGroups(p)) for (const c of COMPARED) formatAs(p, c, comparedColumn(p));
+}
+
+/** Gives the column `to` the format the panel gives `from`, unless it has one of its own. */
+function formatAs(p: Panel, to: string, from: string): void {
+  if (typeof p.format === "string" || !p.format || Object.hasOwn(p.format, to) || !Object.hasOwn(p.format, from)) return;
+  p.format = { ...p.format, [to]: p.format[from] };
 }
 
 /**
@@ -947,6 +1019,7 @@ export function readSpec(
   } else {
     return { errors, empty: true };
   }
+  errors.push(...expander.shownErrors(scope));
   errors.push(...fieldTypos(panels, blocks, fm.store !== undefined && fm.store !== null));
   // A recorded block's problem is told once, under the panel that already shows it if there is one.
   errors.push(...recordErrors.filter((e) => !errors.some((x) => x.endsWith(e.slice(e.indexOf(": "))))));
@@ -1078,6 +1151,7 @@ export const FIELD_KEYS = ["field", "x", "y", "group", "sort", "columns", "edit"
 
 /** The fields saving a row from a panel writes besides `at`; undefined when it saves the whole row it sits on. */
 function writtenBy(p: Panel): string[] | undefined {
+  if (p.view === "timer" && p.minutes === undefined) return [...new Set([...Object.keys(p.row ?? {}), ...elapsedFields(p)])];
   if (p.row) return Object.keys(p.row);
   if (p.view === "form") return Object.keys(p.fields ?? {});
   if (p.view === "button") return [];

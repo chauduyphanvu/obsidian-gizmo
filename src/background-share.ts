@@ -453,6 +453,29 @@ export class Shares {
     return n;
   }
 
+  /**
+   * How many of a shared kind's own rows wait to be sent (new or changed since sent), or taken back,
+   * as this device's file and the other devices' have it; another device's file may be stale.
+   */
+  async waiting(entry: AppEntry): Promise<number> {
+    const kind = entry.spec.kind;
+    if (!kind?.share) return 0;
+    const st: KindState = structuredClone((await this.load()).kinds[entry.path] ?? fresh());
+    for (const other of await this.others()) if (other[entry.path]) takeIn(st, other[entry.path]);
+    const live = new Set<string>();
+    let n = 0;
+    for (const r of await storeOf(this.env.actionDeps(entry.path, entry.dataPath)).rows(kind.name)) {
+      const id = r.writer === undefined && lineOf(r) === "logged" ? rowIdOf(r) : undefined;
+      if (id === undefined) continue;
+      live.add(id);
+      // As push has it: a row sent before its content was kept counts as sent as it is now.
+      const sent = (st.sent[id] === "a" || st.sent[id] === "x") && (st.h[id] === undefined || st.h[id] === contentOfRow(r));
+      if (!sent) n++;
+    }
+    for (const [id, s] of Object.entries(st.sent)) if (s === "a" && !live.has(id)) n++;
+    return n;
+  }
+
   /** Whether one more row from a writer fits in its hour, counting it when it does. */
   private mayTake(st: KindState, writer: string, now: number): boolean {
     const [start, n] = st.hour[writer] ?? [now, 0];

@@ -17,6 +17,7 @@ data:
     source: https://query1.finance.yahoo.com/v8/finance/chart/$position.symbol?range=5d&interval=1d
     pick: chart.result.0.indicators.quote.0
     where: {close: "> 0"}
+    format: "$0,0.00"
   sorted:
     source: "[[Trade]]"
     compute:
@@ -107,7 +108,6 @@ tabs:
       compute:
         value: close * $position.held
       field: value
-      format: "$0,0.00"
       label: at the last close
     - view: number
       title: Against what I paid
@@ -115,7 +115,6 @@ tabs:
       compute:
         gain: close * $position.held - $position.basis
       field: gain
-      format: "$0,0.00"
       label: gain or loss at the last close, not counting what I sold
     - view: table
       title: Sells over what I hold

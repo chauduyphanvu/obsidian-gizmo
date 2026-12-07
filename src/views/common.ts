@@ -291,8 +291,9 @@ export function whyWords(p: Panel, trace: Trace, now: Date): { chain: string; lo
   const chain = [Array.isArray(trace.input) ? rowCount(trace.input.length) : "the answer"];
   let out = trace.input;
   for (const s of trace.steps) {
-    // A compare panel's own where keeps the window before too; it shows only the current one.
-    const after = s.step === "where" && s.stage === own && p.compare ? splitByWindow(p, s.after, now).current : s.after;
+    // A compare panel's own where keeps the window before too; it shows only the current one. Its
+    // rows are split before any group, so a grouped compare is split here as an ungrouped one is.
+    const after = s.step === "where" && s.stage === own && p.compare ? splitByWindow({ where: p.where, compare: p.compare }, s.after, now).current : s.after;
     out = s.after;
     const n = Array.isArray(after) ? after.length : undefined;
     const lost = after === undefined || (n === 0 && (!Array.isArray(s.before) || s.before.length > 0));
@@ -341,6 +342,13 @@ interface Own {
   p: Panel;
   ctx: PanelCtx;
   pick?: Row;
+  /** Rows chosen together: two or more, or any number while `checking`; the sheet shows them as one. */
+  chosen?: Row[];
+  /** The row a range of rows chosen starts from (Shift-click, Shift+↑↓), and the one it reaches. */
+  anchor?: Row;
+  lead?: Row;
+  /** Each row has a checkbox (Select, in the sheet on a phone): a tap checks a row rather than opening it. */
+  checking?: boolean;
 }
 
 /**
@@ -407,17 +415,34 @@ function sheetPick(el: Element, pick: Picker): SheetPick {
     clear() {
       if (p.select !== undefined) ctx.select(p.select, undefined);
       else if (root) OWN.get(root)!.pick = undefined;
+      if (root) unchoose(OWN.get(root)!);
       markAll(root ?? el);
+      if (root) checkboxes(root);
     },
   };
 }
 
 /**
  * After a panel is drawn again, the side sheet showing its pick shows the row as the panel shows it
- * now, or closes when the panel doesn't show it any more (deleted, filtered out).
+ * now, or closes when the panel doesn't show it any more (deleted, filtered out). Of rows chosen
+ * together, those it still shows stay chosen; one left is a pick again.
  */
 function reopen(root: Element): void {
   const d = OWN.get(root)!;
+  checkboxes(root);
+  if (d.chosen) {
+    const now = d.chosen.flatMap((row) => {
+      const el = shownIn(root, row);
+      return el ? [PICKS.get(el)!.row] : [];
+    });
+    if (now.length > 1) {
+      d.chosen = now;
+      return d.ctx.open!(severalPick(root), true);
+    }
+    setChosen(d, now);
+    markAll(root);
+    checkboxes(root);
+  }
   const shown = shownIn(root, pickedIn(d.p, d.ctx, root));
   d.ctx.open!(shown && sheetPick(shown, PICKS.get(shown)!), true);
 }
@@ -433,7 +458,7 @@ export function mountView(def: ViewDef, el: HTMLElement, p: Panel, ctx: PanelCtx
     OWN.delete(el);
     return def.mount(el, p, ctx, key);
   }
-  OWN.set(el, { p, ctx, pick: OWN.get(el)?.pick });
+  OWN.set(el, { ...OWN.get(el), p, ctx });
   const handle = def.mount(el, p, ctx, key);
   const after = () => (sheet ? reopen(el) : drawDetail(el));
   const resize = handle.resize;
@@ -519,7 +544,7 @@ function markAll(el: Element): void {
   for (const item of scope.querySelectorAll(".gz-selectable")) {
     const pick = PICKS.get(item);
     if (!pick) continue;
-    const on = sameRow(pick.p, pickedIn(pick.p, pick.ctx, pick.root), pick.row);
+    const on = isPicked(pick);
     mark(item, on, pick.keyboard);
     const group = MEMBERS.get(item);
     if (on && group && !stopped.has(group)) {
@@ -560,9 +585,17 @@ export function selectable(el: Element, p: Panel, ctx: PanelCtx, row: Row, label
   const pick: Picker = {
     p, ctx, row, root, label, record, keyboard,
     toggle() {
-      const next = sameRow(p, pickedIn(p, ctx, root), pick.row) ? undefined : pick.row;
+      const d = root && OWN.get(root);
+      // Picking one of several rows chosen picks it alone.
+      const several = d?.chosen !== undefined;
+      const next = !several && sameRow(p, pickedIn(p, ctx, root), pick.row) ? undefined : pick.row;
       if (name !== undefined) ctx.select(name, next);
-      else if (root) OWN.get(root)!.pick = next;
+      else if (d) d.pick = next;
+      if (d) {
+        unchoose(d);
+        d.anchor = d.lead = next;
+        if (several) checkboxes(root);
+      }
       markAll(el);
       if (!ctx.open) {
         if (root) drawDetail(root);
@@ -580,12 +613,29 @@ export function selectable(el: Element, p: Panel, ctx: PanelCtx, row: Row, label
     el.setAttribute("role", "button");
     if (label) el.setAttribute("aria-label", label);
   }
-  mark(el, sameRow(p, pickedIn(p, ctx, root), row), keyboard);
+  mark(el, isPicked(pick), keyboard);
   if (keyboard) rove(el);
-  el.addEventListener("click", (e) => { if (!fromControl(e, el)) pick.toggle(); });
+  if (root && OWN.get(root)!.checking) checkbox(el);
+  el.addEventListener("click", (e) => {
+    if (fromControl(e, el)) return;
+    const m = e as MouseEvent;
+    if (root && (m.shiftKey || m.metaKey || m.ctrlKey || OWN.get(root)!.checking) && several(pick)) {
+      e.preventDefault();
+      if (m.shiftKey) chooseTo(root, pick.row);
+      else chooseOne(root, pick.row);
+      return;
+    }
+    pick.toggle();
+  });
   el.addEventListener("keydown", (e) => {
-    const key = (e as KeyboardEvent).key;
-    if ((key !== "Enter" && key !== " ") || fromControl(e, el)) return;
+    const k = e as KeyboardEvent;
+    if (fromControl(e, el)) return;
+    if ((k.key === "ArrowDown" || k.key === "ArrowUp") && k.shiftKey && !k.altKey && !k.ctrlKey && !k.metaKey && root && several(pick)) {
+      e.preventDefault();
+      extend(root, el, k.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (k.key !== "Enter" && k.key !== " ") return;
     e.preventDefault();
     pick.toggle();
   });
@@ -595,6 +645,173 @@ export function selectable(el: Element, p: Panel, ctx: PanelCtx, row: Row, label
     const current = ctx.selected(name);
     if (current && current !== next && sameRow(p, current, next) && JSON.stringify(current) !== JSON.stringify(next)) ctx.select(name, next);
   };
+}
+
+/** Whether an element's row is picked in its panel, or is one of the rows chosen there together. */
+function isPicked(pick: Picker): boolean {
+  const chosen = pick.root && OWN.get(pick.root)?.chosen;
+  return sameRow(pick.p, pickedIn(pick.p, pick.ctx, pick.root), pick.row) || !!chosen?.some((r) => sameRow(pick.p, r, pick.row));
+}
+
+/**
+ * Whether rows of a panel can be chosen several at a time, to change or delete together: a table's
+ * or a list's rows of a saved list the app may change, in an app with a side sheet.
+ */
+export function choosesSeveral(p: Panel, ctx: PanelCtx): boolean {
+  return (p.view === "table" || p.view === "list") && p.group === undefined && ctx.open !== undefined && ctx.changeRows !== undefined
+    && !ctx.readOnly && rowsAreSaved(p.source) && ctx.rowsWritable?.() !== false;
+}
+
+const several = (pick: Picker) => pick.record && pick.root !== undefined && choosesSeveral(pick.p, pick.ctx);
+
+/** No rows chosen together any more, and no checkboxes; a pick stays. */
+function unchoose(d: Own): void {
+  d.chosen = d.anchor = d.lead = undefined;
+  d.checking = false;
+}
+
+/** Sets the rows chosen in a panel: two or more together, else the one as its pick; none takes the checkboxes away too. */
+function setChosen(d: Own, rows: Row[]): void {
+  if (!rows.length) d.checking = false;
+  d.chosen = rows.length > 1 || d.checking ? rows : undefined;
+  const one = rows.length === 1 ? rows[0] : undefined;
+  if (d.p.select !== undefined) d.ctx.select(d.p.select, one);
+  else d.pick = one;
+  if (!rows.length) d.anchor = d.lead = undefined;
+}
+
+/** The items of a panel that pick its rows from the keyboard, in their order. */
+function itemsIn(root: Element): Element[] {
+  return [...root.querySelectorAll(".gz-selectable")].filter((item) => {
+    const pick = PICKS.get(item);
+    return pick?.keyboard && pick.root === root;
+  });
+}
+
+/** The rows a panel shows from `from` to `to`, either way round; just `to` when `from` isn't shown. */
+function between(root: Element, from: Row, to: Row): Row[] {
+  const p = OWN.get(root)!.p;
+  const rows = itemsIn(root).map((item) => PICKS.get(item)!.row);
+  const a = rows.findIndex((r) => sameRow(p, r, from));
+  const b = rows.findIndex((r) => sameRow(p, r, to));
+  if (a < 0 || b < 0) return [to];
+  return rows.slice(Math.min(a, b), Math.max(a, b) + 1);
+}
+
+/** What the side sheet is given for rows chosen together: them, the one last reached, and how to take them all back. */
+function severalPick(root: Element, at?: Element): SheetPick {
+  const d = OWN.get(root)!;
+  const el = (at && PICKS.has(at) ? at : undefined) ?? shownIn(root, d.lead) ?? shownIn(root, d.chosen!.at(-1))!;
+  return {
+    row: PICKS.get(el)!.row, el, rows: d.chosen!, record: true,
+    clear() {
+      setChosen(d, []);
+      markAll(root);
+      checkboxes(root);
+    },
+  };
+}
+
+/** Chooses these rows in a panel and shows them: in the sheet as one when there are several, as a pick when one, or closes it. */
+function choose(root: Element, rows: Row[], at?: Element): void {
+  const d = OWN.get(root)!;
+  setChosen(d, rows);
+  markAll(root);
+  checkboxes(root);
+  if (rows.length > 1) return d.ctx.open!(severalPick(root, at));
+  const el = rows.length ? shownIn(root, rows[0]) : undefined;
+  d.ctx.open!(el && sheetPick(el, PICKS.get(el)!));
+}
+
+/**
+ * Cmd- or Ctrl-click, or a tap while checking: the row joins those chosen, or leaves them when it is
+ * one. A range then starts from the row that joined, or from the last one left.
+ */
+function chooseOne(root: Element, row: Row): void {
+  const d = OWN.get(root)!;
+  const picked = pickedIn(d.p, d.ctx, root);
+  const now = d.chosen ?? (picked ? [picked] : []);
+  const has = now.some((r) => sameRow(d.p, r, row));
+  const next = has ? now.filter((r) => !sameRow(d.p, r, row)) : [...now, row];
+  d.anchor = d.lead = next.at(-1);
+  choose(root, next);
+}
+
+/** Shift-click: the rows from the one a range started from (the one picked, or last chosen) to this one. */
+function chooseTo(root: Element, row: Row): void {
+  const d = OWN.get(root)!;
+  const from = (d.anchor && shownIn(root, d.anchor) ? d.anchor : undefined) ?? pickedIn(d.p, d.ctx, root) ?? row;
+  d.anchor = from;
+  d.lead = row;
+  choose(root, between(root, from, row), shownIn(root, row));
+}
+
+/** Shift+↑ or ↓ on `at`: the rows chosen reach one row further from it, starting from where they started, or from it. */
+function extend(root: Element, at: Element, step: 1 | -1): void {
+  const d = OWN.get(root)!;
+  const items = itemsIn(root);
+  const to = items[items.indexOf(at) + step];
+  if (!to) return;
+  const from = d.anchor && shownIn(root, d.anchor) ? d.anchor : PICKS.get(at)!.row;
+  d.anchor = from;
+  d.lead = PICKS.get(to)!.row;
+  choose(root, between(root, from, d.lead), to);
+}
+
+/**
+ * Shift+↑ or ↓ on the side sheet: the rows chosen reach one row further from `el`, the row it shows
+ * or the last one reached, as the keys do on a row; false where rows aren't chosen several at a time.
+ */
+export function extendAt(el: Element, step: 1 | -1): boolean {
+  const pick = PICKS.get(el);
+  if (!pick || !several(pick)) return false;
+  extend(pick.root!, el, step);
+  return true;
+}
+
+/** Select, in the sheet on a phone: a checkbox on each row of the panel `el` picks in, its own checked, so a tap checks a row. */
+export function startChecking(el: Element): void {
+  const pick = PICKS.get(el);
+  if (!pick?.root) return;
+  const d = OWN.get(pick.root)!;
+  d.checking = true;
+  d.chosen = [pick.row];
+  d.anchor = d.lead = pick.row;
+  checkboxes(pick.root);
+}
+
+/** Whether the rows of the panel `el` picks in have their checkboxes on. */
+export function checking(el: Element): boolean {
+  const root = PICKS.get(el)?.root;
+  return !!(root && OWN.get(root)?.checking);
+}
+
+/** A row's checkbox, first in it (in a table row, in its first cell): checking it chooses the row. */
+function checkbox(item: Element): HTMLInputElement {
+  const host = (item.tagName === "TR" ? item.firstElementChild : item) as HTMLElement;
+  const label = host.createEl("label", { cls: "gz-choose" });
+  host.insertBefore(label, host.firstChild);
+  const box = label.createEl("input", { type: "checkbox", attr: { "aria-label": "Choose this row" } });
+  box.checked = item.classList.contains("gz-selected");
+  box.addEventListener("change", () => {
+    const pick = PICKS.get(item);
+    if (pick?.root) chooseOne(pick.root, pick.row);
+  });
+  return box;
+}
+
+/**
+ * While a panel's rows are checked one by one, each has its checkbox, checked when it is chosen; a
+ * row drawn again in place gets its checkbox back. Otherwise none has one.
+ */
+function checkboxes(root: Element): void {
+  const on = !!OWN.get(root)?.checking;
+  root.classList.toggle("gz-checking", on);
+  for (const item of itemsIn(root)) {
+    const box = item.querySelector<HTMLInputElement>(".gz-choose input");
+    if (!on) box?.parentElement?.remove();
+    else (box ?? checkbox(item)).checked = item.classList.contains("gz-selected");
+  }
 }
 
 // ---- One Tab stop per panel ----------------------------------------------------------------------

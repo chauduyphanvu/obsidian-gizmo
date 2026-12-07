@@ -11,6 +11,7 @@ import { getPath, toNumber, type Row } from "./data.ts";
 import type { Explanation } from "./explain.ts";
 import { drawParts, howWords } from "./explain-view.ts";
 import { display, labelOf, localeDate } from "./format.ts";
+import { aggColumns } from "./group.ts";
 import { stableJson } from "./hash.ts";
 import { SHEET_PAD, sheetWidth } from "./layout.ts";
 import { rowIdOf } from "./ledger-store.ts";
@@ -20,9 +21,11 @@ import { rowsAreSaved } from "./sources/registry.ts";
 import { minuteIn, stampOf, toTime, wallTime } from "./time.ts";
 import { sayBelow } from "./views/addline.ts";
 import { itemText } from "./views/board.ts";
-import { busy, detailText, noteLink, pickAt, pickOf, rovingItems, rowNote, seriesNames } from "./views/common.ts";
+import {
+  busy, checking, choosesSeveral, detailText, extendAt, fieldControl, noteLink, pickAt, pickOf, rovingItems, rowNote, seriesNames, startChecking,
+} from "./views/common.ts";
 import type { PanelCtx, SheetPick } from "./views/registry.ts";
-import { fieldBox, listItem, rowAction, rowFields } from "./views/rows.ts";
+import { editFields, fieldBox, listItem, rowAction, rowFields } from "./views/rows.ts";
 
 /** Draws one of Obsidian's icons, by name, into an element: Obsidian's setIcon. */
 export type DrawIcon = (el: HTMLElement, name: string) => void;
@@ -42,12 +45,15 @@ export interface Opened {
 interface Shown extends Opened {
   /** What the parts drawn once (fields, actions) were drawn from; a refresh with another shape draws them again. */
   shape: string;
-  /** What shows the row's new values in each field. */
+  /** What shows the row's new values in each field; for rows chosen together, the value they share. */
   fields: ((row: Row) => void)[];
   title: HTMLElement;
   /** The rows behind a bar, day or slice as drawn, and what they were drawn from. */
   rows?: { el: HTMLElement; from: string };
 }
+
+/** What the sheet says once each row has its checkbox. */
+const TAP = "Tap rows to choose them";
 
 export class Sheet {
   readonly el: HTMLElement;
@@ -79,12 +85,18 @@ export class Sheet {
 
   /**
    * ↑ and ↓ on the sheet itself pick the item before or after the one it shows, in the panel it was
-   * picked in, as picking that item would; the sheet follows. Keys in a field of it are the field's.
+   * picked in, as picking that item would; the sheet follows. With Shift, the rows chosen reach one
+   * row further. Keys in a field of it are the field's.
    */
   private walk(e: KeyboardEvent): void {
     const s = this.shown;
-    if (!s || e.target !== this.el || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!s || e.target !== this.el || e.altKey || e.ctrlKey || e.metaKey) return;
     const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    if (step && e.shiftKey) {
+      if (extendAt(s.pick.el, step)) e.preventDefault();
+      return;
+    }
+    if (e.shiftKey) return;
     const items = step ? rovingItems(s.pick.el) : [];
     const i = items.indexOf(s.pick.el);
     const next = i < 0 ? undefined : items[i + step];
@@ -173,7 +185,7 @@ export class Sheet {
   refresh(o: Opened): void {
     const s = this.shown;
     if (!s) return;
-    if (o.p === s.p && o.pick.row === s.pick.row && o.behind === s.behind && o.ctx === s.ctx) {
+    if (o.p === s.p && o.pick.row === s.pick.row && !o.pick.rows && !s.pick.rows && o.behind === s.behind && o.ctx === s.ctx) {
       s.pick = o.pick;
       s.explain = o.explain;
       return;
@@ -230,6 +242,7 @@ export class Sheet {
     this.kicker.setText(kicker);
     this.el.setAttribute("aria-label", kicker);
     const title = before(this.body.createEl("h2", { cls: "gz-sheet-title" }));
+    if (pick.rows) return this.drawSeveral(o, title);
     const fields: ((row: Row) => void)[] = [];
     const own = ownRow(o);
     const shown = shownFields(o);
@@ -252,16 +265,63 @@ export class Sheet {
     const theirs = theirsOf(o);
     if (theirs) this.body.createEl("p", { cls: "gz-sheet-theirs gz-muted", text: `${theirs}.` });
     const asides = theirs !== undefined && ctx.setAside !== undefined && !ctx.readOnly && pick.row.line !== "dismissed";
-    if (p.action || note || deletes || asides) {
+    // On a phone, with no Shift or Cmd to hold, Select puts a checkbox on each row to choose several.
+    const selects = pick.record && choosesSeveral(p, ctx) && this.el.ownerDocument.body.classList.contains("is-mobile");
+    if (p.action || note || deletes || asides || selects) {
       const actions = this.body.createDiv({ cls: "gz-sheet-actions" });
       rowAction(actions, p, ctx, () => this.shown?.pick.row ?? pick.row);
       if (note) noteLink(actions, "Open", note, ctx);
       if (deletes) this.deleteButton(actions);
       if (asides) this.asideButton(actions);
+      if (selects && checking(pick.el)) actions.createSpan({ cls: "gz-sheet-hint gz-muted", text: TAP });
+      else if (selects) this.selectButton(actions);
     }
     this.shown = { ...o, shape: shapeOf(o), fields, title };
     this.fill();
     this.drawBehind();
+  }
+
+  /**
+   * Rows chosen together: how many, each field their panel edits with the value they share (or
+   * Mixed), which sets that value on all of them, and Delete. The panels that read a pick aren't shown.
+   */
+  private drawSeveral(o: Opened, title: HTMLElement): void {
+    const { p, ctx } = o;
+    const rows = () => this.shown?.pick.rows ?? o.pick.rows!;
+    this.panels.hidden = true;
+    const fields: ((row: Row) => void)[] = [];
+    const edits = ctx.changeRows ? editFields(p, o.pick.rows!) : [];
+    if (edits.length) {
+      const box = this.body.insertBefore(this.body.createDiv({ cls: "gz-sheet-fields" }), this.panels);
+      for (const [field, type] of edits) {
+        const line = box.createDiv({ cls: "gz-sheet-field gz-sheet-edits" });
+        const label = labelOf(p, field);
+        line.createSpan({ cls: "gz-sheet-label", text: label });
+        fields.push(sharedBox(line.createDiv({ cls: "gz-sheet-value" }), field, type, label, rows, (value) => ctx.changeRows!(rows(), { set: field, value })));
+      }
+    }
+    if (ctx.changeRows) {
+      const b = this.body.createDiv({ cls: "gz-sheet-actions" }).createEl("button", { cls: "gz-small gz-row-action mod-warning", text: "Delete", attr: { type: "button" } });
+      busy(b, async () => {
+        const s = this.shown;
+        if (!s?.pick.rows || !s.ctx.changeRows) return;
+        if (await s.ctx.changeRows(s.pick.rows, { delete: true })) this.closeAll();
+      });
+    }
+    this.shown = { ...o, shape: shapeOf(o), fields, title };
+    for (const show of fields) show(o.pick.row);
+    this.fill();
+  }
+
+  /** Select: a checkbox on each row of the panel, the one shown checked; a tap then checks a row rather than opening it. */
+  private selectButton(parent: HTMLElement): void {
+    const b = parent.createEl("button", { cls: "gz-small gz-row-action", text: "Select", attr: { type: "button" } });
+    b.addEventListener("click", () => {
+      if (!this.shown) return;
+      startChecking(this.shown.pick.el);
+      b.remove();
+      parent.createSpan({ cls: "gz-sheet-hint gz-muted", text: TAP });
+    });
   }
 
   /**
@@ -348,6 +408,7 @@ export class Sheet {
   /** Writes the title, and the line under it when there is something to say. */
   private fill(): void {
     const s = this.shown!;
+    if (s.pick.rows) return s.title.setText(`${s.pick.rows.length} rows`);
     const now = s.ctx.now;
     const names = s.pick.record ? rowFields(s.p, s.pick.row).map(([f]) => f) : [];
     s.title.setText(titleOf(s.p, s.pick, names, now));
@@ -367,7 +428,31 @@ export class Sheet {
  * is edited, the note it opens, and whether the row is its own list's.
  */
 function shapeOf(o: Opened): string {
+  if (o.pick.rows) return stableJson([o.p, "rows", editFields(o.p, o.pick.rows), !!o.ctx.changeRows]);
   return stableJson([o.p, shownFields(o), rowNote(o.p, o.pick.row) ?? null, ownRow(o), theirsOf(o) ?? null, o.pick.row.line ?? null]);
+}
+
+/**
+ * A field of rows chosen together: the control their panel edits it with, showing the value they
+ * share, or Mixed when they differ; a value set there is set on all of them.
+ */
+function sharedBox(
+  box: HTMLElement, field: string, type: string | string[], label: string, rows: () => Row[], write: (value: unknown) => Promise<unknown>,
+): () => void {
+  const show = fieldControl(box, type, async (value) => { await write(value); }, {
+    cls: "gz-edit", label, input: (t) => (["number", "date", "time"].includes(t) ? t : "text"),
+  });
+  const input = box.querySelector("input");
+  return () => {
+    const [first, ...rest] = rows().map((r) => getPath(r, field));
+    const mixed = rest.some((v) => stableJson(v) !== stableJson(first));
+    show(mixed ? undefined : first);
+    // No value is an empty choice at the top of a list, a checkbox left unticked, an empty field: each says Mixed.
+    const blank = box.querySelector("select > option");
+    if (mixed && blank?.textContent === "") blank.textContent = "Mixed";
+    if (input?.type === "checkbox") input.indeterminate = mixed;
+    else if (input) input.placeholder = mixed ? "Mixed" : "";
+  };
 }
 
 /** A record of one of the app's own saved lists, shown as it is now: one the sheet can move in time and delete. */
@@ -537,7 +622,11 @@ function lineOf(p: Panel, pick: SheetPick, now: Date): string {
   if (p.detail !== undefined) return detailText(p, pick.row, now);
   if (pick.record) return "";
   const row = pick.row;
-  const ys = seriesNames(p);
+  const drawn = seriesNames(p);
+  const ys = drawn.length ? drawn : aggColumns(p)?.map((c) => c.name) ?? [];
+  const was = getPath(row, "before");
+  // A grouped compare's bar is told with its figure over the window before.
+  const before = p.compare && p.group && was !== undefined && was !== null ? [...(ys.length ? ys : ["count"]), "before"] : undefined;
   const shown = (f: string) => {
     const v = getPath(row, f);
     return v === undefined || v === null ? undefined : `${display(p, f, v, now)}${p.unit ? ` ${p.unit}` : ""}`;
@@ -547,6 +636,7 @@ function lineOf(p: Panel, pick: SheetPick, now: Date): string {
     return s === undefined ? [] : [fields.length > 1 ? `${labelOf(p, f)} ${s}` : s];
   }).join(" · ");
   if (p.view === "scatter" && p.x) return named([p.x, ...ys]);
+  if (before) return named(before);
   if (ys.length) return named(ys);
   const n = toNumber(row.count);
   if (n === undefined) return "";

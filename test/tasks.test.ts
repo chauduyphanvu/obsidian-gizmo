@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { undoEntry } from "../src/activity.ts";
 import { AppController } from "../src/app.ts";
 import { DataLayer } from "../src/datalayer.ts";
-import { parseTasks, tickLine } from "../src/sources/tasks.ts";
+import { CANT_REPEAT, parseTasks, tickLine } from "../src/sources/tasks.ts";
 import { checkPanel, readSpec, type Panel } from "../src/spec.ts";
 import { describePermission, editPermissions, permissionsOf } from "../src/permissions.ts";
 import { rowKey } from "../src/views/common.ts";
@@ -120,8 +120,8 @@ test("tickLine finds a task that moved, and refuses when unsure", () => {
   assert.equal(tickLine("", 5, "Order timber", true), undefined);
 });
 
-/** A task's dates of the Tasks plugin, other than due, when it has none. */
-const NO_DATES = { completed: null, scheduled: null, start: null, created: null };
+/** A task's dates of the Tasks plugin, other than due, and its rule to repeat, when it has none. */
+const NO_DATES = { completed: null, scheduled: null, start: null, created: null, repeats: null };
 
 test("rows carry the note and line; a row is told apart by both", async () => {
   const f = fakeHost({
@@ -326,9 +326,114 @@ test("Undo of a tick finds the task by its text before the done date; Undo of an
     "- [x] Return the books [completion:: 2026-12-03] #errand", "- [x] Return the books completion:: 2026-12-03",
   ]) {
     const shown = line.slice(6);
-    const unticked = tickLine(line, 0, shown, false, now)!;
+    const unticked = tickLine(line, 0, shown, false, now) as string;
     assert.equal(tickLine(unticked, 0, shown, true, now), line);
   }
+});
+
+test("a task's repeats is the rule the Tasks plugin writes after 🔁, or null", () => {
+  const text = lines(
+    "- [ ] Water the plants 🔁 every week",
+    "- [ ] Pay rent 🔁 every month 📅 2026-12-01",
+    "- [ ] Service the bike 🔁️ every 2 months when done ⏳ 2026-12-10 #bike",
+    "- [ ] Call mum 🔁 every weekday ^call",
+    "- [ ] Buy milk",
+  );
+  assert.deepEqual(parseTasks(text).map((t) => t.repeats), ["every week", "every month", "every 2 months when done", "every weekday", null]);
+  assert.equal(parseTasks(text)[1].text, "Pay rent 🔁 every month 📅 2026-12-01", "the marker stays in the text");
+});
+
+test("ticking a repeating task adds its next occurrence above it, as the Tasks plugin does: the same text, open, its dates moved by the rule", () => {
+  const now = new Date(2026, 11, 6, 23, 30);
+  const tick = (line: string) => tickLine(line, 0, line.slice(6), true, now);
+  assert.equal(tick("- [ ] Water the plants 🔁 every day 📅 2026-12-06"), lines("- [ ] Water the plants 🔁 every day 📅 2026-12-07", "- [x] Water the plants 🔁 every day 📅 2026-12-06 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Bins out 🔁 every week ⏳ 2026-12-01"), lines("- [ ] Bins out 🔁 every week ⏳ 2026-12-08", "- [x] Bins out 🔁 every week ⏳ 2026-12-01 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Clean the filter 🔁 every 3 weeks 🛫 2026-11-30"), lines("- [ ] Clean the filter 🔁 every 3 weeks 🛫 2026-12-21", "- [x] Clean the filter 🔁 every 3 weeks 🛫 2026-11-30 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Take out the recycling 🔁 every 10 days 📅 2026-12-28"), lines("- [ ] Take out the recycling 🔁 every 10 days 📅 2027-01-07", "- [x] Take out the recycling 🔁 every 10 days 📅 2026-12-28 ✅ 2026-12-06"));
+  // A month keeps its day, or takes the last day of a shorter month; so does a year.
+  assert.equal(tick("- [ ] Pay rent 🔁 every month 📅 2027-01-31"), lines("- [ ] Pay rent 🔁 every month 📅 2027-02-28", "- [x] Pay rent 🔁 every month 📅 2027-01-31 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Pay rent 🔁 every 2 months 📅 2026-12-31"), lines("- [ ] Pay rent 🔁 every 2 months 📅 2027-02-28", "- [x] Pay rent 🔁 every 2 months 📅 2026-12-31 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Renew 🔁 every year 📅 2028-02-29"), lines("- [ ] Renew 🔁 every year 📅 2029-02-28", "- [x] Renew 🔁 every year 📅 2028-02-29 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Passport 🔁 every 10 years 📅 2026-12-15"), lines("- [ ] Passport 🔁 every 10 years 📅 2036-12-15", "- [x] Passport 🔁 every 10 years 📅 2026-12-15 ✅ 2026-12-06"));
+  // Several dates: the first of due, scheduled and start moves by the rule, the others keep their days from it.
+  assert.equal(tick("- [ ] Tax return 🔁 every year 🛫 2026-03-01 ⏳ 2026-04-01 📅 2026-04-15"),
+    lines("- [ ] Tax return 🔁 every year 🛫 2027-03-01 ⏳ 2027-04-01 📅 2027-04-15", "- [x] Tax return 🔁 every year 🛫 2026-03-01 ⏳ 2026-04-01 📅 2026-04-15 ✅ 2026-12-06"));
+  // No date: the next one has none either; the ticked one gets its done date, so the two are told apart.
+  assert.equal(tick("- [ ] Stretch 🔁 every day"), lines("- [ ] Stretch 🔁 every day", "- [x] Stretch 🔁 every day ✅ 2026-12-06"));
+  // The indent and bullet stay; the next one has no done, created or cancelled date, no id or block id, as the Tasks plugin writes it.
+  assert.equal(tickLine(lines("# Home", "\t* [/] Descale the kettle 🔁 every 4 weeks ➕ 2026-11-01 🆔 kettle 📅 2026-12-04 ^kettle\r", "- [ ] Next"), 1, "Descale the kettle 🔁 every 4 weeks ➕ 2026-11-01 🆔 kettle 📅 2026-12-04 ^kettle", true, now),
+    lines("# Home", "\t* [ ] Descale the kettle 🔁 every 4 weeks 📅 2027-01-01\r", "\t* [x] Descale the kettle 🔁 every 4 weeks ➕ 2026-11-01 🆔 kettle 📅 2026-12-04 ✅ 2026-12-06 ^kettle\r", "- [ ] Next"));
+});
+
+test("with when done, the next occurrence counts from the day it was done, and its other dates keep their days from the first of due, scheduled and start", () => {
+  const now = new Date(2026, 11, 6, 9);
+  const tick = (line: string) => tickLine(line, 0, line.slice(6), true, now);
+  assert.equal(tick("- [ ] Mow the lawn 🔁 every 2 weeks when done 📅 2026-11-20"), lines("- [ ] Mow the lawn 🔁 every 2 weeks when done 📅 2026-12-20", "- [x] Mow the lawn 🔁 every 2 weeks when done 📅 2026-11-20 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Haircut 🔁 every month when done 🛫 2026-11-25 ⏳ 2026-11-28 📅 2026-12-01"),
+    lines("- [ ] Haircut 🔁 every month when done 🛫 2026-12-31 ⏳ 2027-01-03 📅 2027-01-06", "- [x] Haircut 🔁 every month when done 🛫 2026-11-25 ⏳ 2026-11-28 📅 2026-12-01 ✅ 2026-12-06"));
+  assert.equal(tick("- [ ] Dentist 🔁 every year when done ⏳ 2026-12-01"), lines("- [ ] Dentist 🔁 every year when done ⏳ 2027-12-06", "- [x] Dentist 🔁 every year when done ⏳ 2026-12-01 ✅ 2026-12-06"));
+});
+
+test("a task that repeats in a way Gizmo can't follow isn't ticked, and says why", () => {
+  const now = new Date(2026, 11, 6, 9);
+  for (const rule of ["every weekday", "every 2nd Tuesday", "every week on Monday", "every month on the 1st", "every 0 days", "every fortnight"]) {
+    const line = `- [ ] Call mum 🔁 ${rule} 📅 2026-12-07`;
+    assert.deepEqual(tickLine(line, 0, line.slice(6), true, now), { refused: CANT_REPEAT }, rule);
+  }
+  assert.equal(CANT_REPEAT, "This task repeats in a way Gizmo can't follow: tick it in its note, where the Tasks plugin makes the next one.");
+  // Unticking such a line is as for any other.
+  assert.equal(tickLine("- [x] Call mum 🔁 every weekday ✅ 2026-12-01", 0, "Call mum 🔁 every weekday ✅ 2026-12-01", false, now), "- [ ] Call mum 🔁 every weekday");
+});
+
+test("unticking a repeated task takes away its done date only; Undo of the tick puts back the one line it was; Undo of an untick puts back the date, with no new occurrence", () => {
+  const now = new Date(2026, 11, 6, 9);
+  const before = lines("# Home", "- [ ] Pay rent 🔁 every month 📅 2026-12-01", "- [ ] Stretch 🔁 every day");
+  const rent = tickLine(before, 1, "Pay rent 🔁 every month 📅 2026-12-01", true, now) as string;
+  assert.equal(rent, lines("# Home", "- [ ] Pay rent 🔁 every month 📅 2027-01-01", "- [x] Pay rent 🔁 every month 📅 2026-12-01 ✅ 2026-12-06", "- [ ] Stretch 🔁 every day"));
+  // Unticked as a row shows it, with its done date: the next one stays, as with the Tasks plugin.
+  assert.equal(tickLine(rent, 2, "Pay rent 🔁 every month 📅 2026-12-01 ✅ 2026-12-06", false, now),
+    lines("# Home", "- [ ] Pay rent 🔁 every month 📅 2027-01-01", "- [ ] Pay rent 🔁 every month 📅 2026-12-01", "- [ ] Stretch 🔁 every day"));
+  // Undo of the tick gives the text from before it, on the line it was on, even on another day.
+  assert.equal(tickLine(rent, 1, "Pay rent 🔁 every month 📅 2026-12-01", false, new Date(2026, 11, 9)), before);
+  // With no date, the next one reads as the task did: Undo still finds the ticked one below it.
+  const stretch = tickLine(before, 2, "Stretch 🔁 every day", true, now) as string;
+  assert.equal(stretch, lines("# Home", "- [ ] Pay rent 🔁 every month 📅 2026-12-01", "- [ ] Stretch 🔁 every day", "- [x] Stretch 🔁 every day ✅ 2026-12-06"));
+  assert.equal(tickLine(stretch, 2, "Stretch 🔁 every day", false, now), before);
+  // when done counts from the done date on the ticked line, whatever day the Undo is.
+  const mow = tickLine("- [ ] Mow 🔁 every week when done 📅 2026-11-20", 0, "Mow 🔁 every week when done 📅 2026-11-20", true, now) as string;
+  assert.equal(tickLine(mow, 0, "Mow 🔁 every week when done 📅 2026-11-20", false, new Date(2026, 11, 20)), "- [ ] Mow 🔁 every week when done 📅 2026-11-20");
+  // The next one was changed meanwhile: it stays, and Undo takes back the tick alone.
+  const edited = rent.replace("📅 2027-01-01", "📅 2027-01-03");
+  assert.equal(tickLine(edited, 1, "Pay rent 🔁 every month 📅 2026-12-01", false, now),
+    lines("# Home", "- [ ] Pay rent 🔁 every month 📅 2027-01-03", "- [ ] Pay rent 🔁 every month 📅 2026-12-01", "- [ ] Stretch 🔁 every day"));
+  // Unticked, then Undo of the untick: the date comes back, and no second next one.
+  const unticked = tickLine(rent, 2, "Pay rent 🔁 every month 📅 2026-12-01 ✅ 2026-12-06", false, now) as string;
+  assert.equal(tickLine(unticked, 2, "Pay rent 🔁 every month 📅 2026-12-01 ✅ 2026-12-06", true, new Date(2026, 11, 9)), rent);
+});
+
+test("ticking a repeating task in an app adds its next one; Undo puts back the one line; one Gizmo can't follow says why, writes nothing and puts the box back", async () => {
+  const body = lines("- [ ] Pay rent 🔁 every month 📅 2026-12-01", "- [ ] Call mum 🔁 every weekday");
+  const t = openTasks(body);
+  await settle();
+  const boxes = [...t.root.querySelectorAll("tbody input")] as HTMLInputElement[];
+  boxes[0].checked = true;
+  change(boxes[0]);
+  await settle();
+  assert.equal(t.f.files.get("Projects/Shed.md")!.body, lines("- [ ] Pay rent 🔁 every month 📅 2027-01-01", "- [x] Pay rent 🔁 every month 📅 2026-12-01 ✅ 2026-11-18", "- [ ] Call mum 🔁 every weekday"));
+  for (const entry of await t.activity.list("Apps/T.md")) await undoEntry(entry, t.undoIO);
+  assert.equal(t.f.files.get("Projects/Shed.md")!.body, body);
+  t.changed("Projects/Shed.md");
+  await settle();
+  const writes = t.writes.length;
+  const call = [...t.root.querySelectorAll("tbody input")][1] as HTMLInputElement;
+  call.checked = true;
+  change(call);
+  await settle();
+  assert.deepEqual(t.notices, [CANT_REPEAT]);
+  assert.equal(t.writes.length, writes);
+  assert.equal(t.f.files.get("Projects/Shed.md")!.body, body);
+  assert.equal(([...t.root.querySelectorAll("tbody input")][1] as HTMLInputElement).checked, false);
+  assert.deepEqual([...t.root.querySelectorAll("tbody tr")].map((tr) => tr.textContent), ["Pay rent 🔁 every month 📅 2026-12-01", "Call mum 🔁 every weekday"]);
 });
 
 test("ticking a task in the Tasks plugin's format in an app stamps today's done date, which a panel counts as done this week; Undo takes the date back with the tick", async () => {

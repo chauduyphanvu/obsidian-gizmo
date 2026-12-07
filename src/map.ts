@@ -25,9 +25,13 @@ export interface AppSummary {
   writesSelf: boolean;
   /** For a shared kind: the relay its rows go through. */
   shared?: { host: string };
+  /** What is wrong with its keys, as the app's own error card says it. */
+  problems?: string[];
+  /** Its alerts, state rules and rhythms, each by the key its status is asked for (see Background.watchStatus). */
+  watches?: { key: string; title: string; kind: "alert" | "state" | "rhythm" }[];
 }
 
-export type AppState = "allowed" | "not-opened" | "revoked" | "paused" | "blocked";
+export type AppState = "allowed" | "not-opened" | "revoked" | "paused" | "blocked" | "broken";
 export type AskGroup = "Reads" | "Fetches" | "Sends" | "Changes" | "Runs";
 export const ASK_GROUPS: readonly AskGroup[] = ["Reads", "Fetches", "Sends", "Changes", "Runs"];
 
@@ -53,6 +57,8 @@ export interface MapApp {
   policy?: { violations: string[] };
   /** What makes it act on its own or from outside, as plain lines. */
   acts: string[];
+  /** Its alerts, state rules and rhythms, each with its line (an alert's is its line in `acts`) and the key its status is asked for. */
+  watches: { key: string; line: string }[];
   shortcuts: AppSummary["shortcuts"];
   /** Other apps whose `then` runs one of its shortcuts. */
   runBy: { path: string; name: string; do: string }[];
@@ -102,11 +108,12 @@ export function everyWords(ms: number): string {
 /**
  * `acted`: the activity log holds something the app did. Opening an app leaves a grant, even for one
  * that asks for nothing, and Revoke takes it away but leaves the app's activity; so an app with
- * activity and no grant was revoked, and one with neither was never opened.
+ * activity and no grant was revoked, and one with neither was never opened. An allowed one whose keys
+ * have a problem needs a fix.
  */
-function stateOf(grants: Record<string, string[]>, key: string, wanted: string[], verdict: Verdict | undefined, acted: boolean): AppState {
+function stateOf(grants: Record<string, string[]>, key: string, wanted: string[], verdict: Verdict | undefined, acted: boolean, broken: boolean): AppState {
   if (verdict?.violations.length) return "blocked";
-  if (verdict ? isAllowedUnder(grants, key, verdict.asked, true) : isAllowed(grants, key, wanted, true)) return "allowed";
+  if (verdict ? isAllowedUnder(grants, key, verdict.asked, true) : isAllowed(grants, key, wanted, true)) return broken ? "broken" : "allowed";
   if (grantedOf(grants, key) !== undefined) return "paused";
   return acted ? "revoked" : "not-opened";
 }
@@ -139,22 +146,32 @@ export function buildMap(apps: AppSummary[], grants: Record<string, string[]>, l
       isNew: beforeSet !== undefined && !beforeSet.has(perm) && !coveredSet?.has(perm),
       ...(coveredSet?.has(perm) && { covered: true }),
     }));
+    const alertLines = a.alerts.map((al) => al.then
+      ? `When “${al.title}” turns true, runs “${al.then.do}” in ${basename(al.then.path ?? al.then.app)}`
+      : `Tells you when “${al.title}” turns true`);
     const acts = [
       ...a.records.map((r) => `Records ${r.block} into ${r.list} ${everyWords(r.everyMs)}`),
-      ...a.alerts.map((al) => al.then
-        ? `When “${al.title}” turns true, runs “${al.then.do}” in ${basename(al.then.path ?? al.then.app)}`
-        : `Tells you when “${al.title}” turns true`),
+      ...alertLines,
       ...a.thens.map((t) => `“${t.from}” then runs “${t.do}” in ${basename(t.path ?? t.app)}`),
     ];
+    // A panel's alerts are listed in the order of its panels in both.
+    const panelAlerts = (a.watches ?? []).filter((w) => w.kind === "alert");
+    const watches = (a.watches ?? []).map((w) => ({
+      key: w.key,
+      line: w.kind === "alert" ? alertLines[panelAlerts.indexOf(w)] ?? `Tells you when “${w.title}” turns true`
+        : w.kind === "state" ? `Tells you when a row matches a state rule: “${w.title}”`
+        : `Tells you when a rhythm is missed: “${w.title}”`,
+    }));
     const last = lastOf.get(a.path);
     return {
       path: a.path,
       name: a.name,
       description: a.description,
-      state: stateOf(grants, a.path, a.wanted, a.verdict, last !== undefined),
+      state: stateOf(grants, a.path, a.wanted, a.verdict, last !== undefined, !!a.problems?.length),
       asks,
       ...(a.verdict && { policy: { violations: a.verdict.violations.map(violationText) } }),
       acts,
+      watches,
       shortcuts: a.shortcuts,
       runBy: (runBy.get(a.path) ?? []).sort((x, y) => x.name.localeCompare(y.name)),
       dataPath: a.dataPath,

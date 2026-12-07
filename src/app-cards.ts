@@ -1,5 +1,5 @@
 import { handler } from "./handler.ts";
-import type { AppEnv } from "./app.ts";
+import type { AppEnv, Break } from "./app.ts";
 import { VIEW_HINTS } from "./hints.ts";
 import { skeleton } from "./insert.ts";
 import type { Op } from "./ledger.ts";
@@ -9,6 +9,7 @@ import { svg } from "./views/chart.ts";
 import { isListName, savedFields, type AppSpec, type ComponentPreview } from "./spec.ts";
 import { basename } from "./store.ts";
 import { ROW_FIELDS } from "./kind.ts";
+import { RUNNING, isOpenRow } from "./sources/list.ts";
 import type { Row } from "./data.ts";
 import { viewDef } from "./views/registry.ts";
 import { labelOf, lineOf } from "./yamlpos.ts";
@@ -256,13 +257,13 @@ export function renameKey(appPath: string, r: Rename): string {
 export function findRenames(spec: AppSpec, lists: ReadonlyMap<string, { rows: Row[] }>, appFm: Record<string, unknown>): Rename[] {
   const { written, whole } = savedFields(spec.panels, new Map(Object.entries(spec.blocks)), spec.store !== undefined, spec.kind?.path);
   const out: Rename[] = [];
-  // What Gizmo keeps on a kind's rows is no field of the person's.
-  const kept = (field: string) => spec.kind !== undefined && ROW_FIELDS.includes(field);
+  // What Gizmo keeps on a kind's rows, and on a stopwatch's session while it runs, is no field of the person's.
+  const kept = (field: string, row: Row) => (spec.kind !== undefined && ROW_FIELDS.includes(field)) || (field === RUNNING && isOpenRow(row));
   for (const [list, known] of written) {
     const rows = lists.get(list)?.rows ?? [];
     if (whole.has(list) || !rows.length) continue;
     // A field saved empty is still there: an optional field nobody filled in isn't taken for a new name.
-    const had = new Set(rows.flatMap((r) => Object.keys(r).filter((k) => r[k] !== undefined && !kept(k))));
+    const had = new Set(rows.flatMap((r) => Object.keys(r).filter((k) => r[k] !== undefined && !kept(k, r))));
     const gone = [...had].filter((f) => f !== "at" && !known.has(f));
     const fresh = [...known].filter((f) => f !== "at" && !had.has(f));
     if (gone.length === 1 && fresh.length === 1) out.push({ kind: "field", list, from: gone[0], to: fresh[0], rows: rows.filter((r) => r[gone[0]] !== undefined).length });
@@ -379,6 +380,24 @@ async function showErrorSource(error: string, app: CardApp): Promise<void> {
   const line = lineOf(await app.env.sourceLines(), error);
   if (line === undefined) app.env.showSource();
   else app.env.showSourceAt(line);
+}
+
+/**
+ * On a kind or component note: the apps an edit of it gave a problem they didn't have, each problem
+ * with Show it, which opens that app's source at the line the problem names.
+ */
+export function renderBreaks(header: HTMLElement, breaks: Break[], show: (path: string, problem: string) => void): HTMLElement {
+  const card = header.createDiv({ cls: "gz-card gz-error gz-breaks" });
+  card.createDiv({ cls: "gz-title", text: `This edit gives ${breaks.length} ${breaks.length === 1 ? "app" : "apps"} a problem:` });
+  const ul = card.createEl("ul");
+  for (const b of breaks) {
+    for (const problem of b.problems) {
+      const li = ul.createEl("li");
+      li.createSpan({ text: `${b.name} — ${problem}` });
+      li.createEl("button", { cls: "gz-break-show", text: "Show it" }).addEventListener("click", () => show(b.path, problem));
+    }
+  }
+  return card;
 }
 
 export function renderUsage(header: HTMLElement, c: ComponentPreview, app: CardApp): void {

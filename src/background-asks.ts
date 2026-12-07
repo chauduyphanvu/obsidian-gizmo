@@ -3,18 +3,19 @@ import {
   type Ask, type Choice, type RowChange, type WriterDecision,
 } from "./asks.ts";
 import { storeOf } from "./actions.ts";
-import type { LineEdit } from "./activity.ts";
+import type { Change, LineEdit } from "./activity.ts";
 import type { FiredStore } from "./background-fired.ts";
 import { EXPECT_MISSED } from "./background-rhythms.ts";
 import type { Shares } from "./background-share.ts";
 import type { AppEntry, Background, BackgroundEnv } from "./background.ts";
-import type { CaptureIndex } from "./capture.ts";
+import { plannedAgain, type CaptureIndex } from "./capture.ts";
 import { rowsOf, type Row } from "./data.ts";
 import type { Edit } from "./datastore.ts";
 import { ASKS_DEP } from "./deps.ts";
 import { plannedPanel, type Rhythm, type Window } from "./expect.ts";
 import { withChoice } from "./kind-convert.ts";
 import { awayFor, leftOut, type Away } from "./away.ts";
+import { rowId } from "./ledger.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { settlements } from "./match.ts";
 import type { Panel } from "./spec.ts";
@@ -294,12 +295,19 @@ export class Asks {
       const edits: Edit[] = waiting.map((row) => ({ op: "set", list: kind.name, ref: { id: rowIdOf(row), shown: row }, field: "line", value }));
       // Accepted, they count as logged: each settles the planned row it matches, as a row logged here does.
       const logged = d.accept ? waiting.flatMap((row) => (rowIdOf(row) === undefined ? [] : [{ id: rowIdOf(row)!, row }])) : [];
-      for (const { plan, id } of settlements(logged, rows, kind.match)) edits.push({ op: "set", list: kind.name, ref: { id: rowIdOf(plan), shown: plan }, field: "matched", value: id });
+      for (const { plan, id } of settlements(logged, rows, kind.match)) {
+        edits.push({ op: "set", list: kind.name, ref: { id: rowIdOf(plan), shown: plan }, field: "matched", value: id });
+        // Its id comes from the row it follows, so two devices settling that row plan one next row.
+        const next = plannedAgain(plan, logged.find((l) => l.id === id)!.row);
+        if (next) edits.push({ op: "add", list: kind.name, row: next, id: rowId(`again\n${rowIdOf(plan)}`) });
+      }
       const done = await store.batch(edits);
       if ("refused" in done) return { ok: false, error: "Those rows have changed meanwhile" };
-      entryId = await deps.log?.(what, done.map((x, i) => {
-        const e = edits[i] as Extract<Edit, { op: "set" }>;
-        return { kind: "row-edited" as const, path: store.dataPath, list: kind.name, row: x.row, field: e.field, from: e.ref.shown[e.field], to: e.value, ...(x.event && { event: x.event }) };
+      entryId = await deps.log?.(what, done.flatMap((x, i): Change[] => {
+        const e = edits[i];
+        if (e.op === "add") return x.already ? [] : [{ kind: "row-added", path: store.dataPath, list: kind.name, row: x.row, ...(x.event && { event: x.event }), ...(e.id !== undefined && { id: e.id }) }];
+        const s = e as Extract<Edit, { op: "set" }>;
+        return [{ kind: "row-edited", path: store.dataPath, list: kind.name, row: x.row, field: s.field, from: s.ref.shown[s.field], to: s.value, ...(x.event && { event: x.event }) }];
       }))?.catch(() => undefined) ?? undefined;
     }
     void this.check(entry);

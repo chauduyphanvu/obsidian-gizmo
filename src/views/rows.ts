@@ -8,6 +8,8 @@ import {
 } from "./common.ts";
 import { ACTION_KEYS, DATA_KEYS, GROUP_KEYS } from "../keys.ts";
 import { editErrors } from "../edit.ts";
+import { COMPARED, aggColumns } from "../group.ts";
+import { groupedCompareErrors } from "../compare.ts";
 import type { PanelCtx, ViewDef } from "./registry.ts";
 
 const HIDDEN_COLUMNS = new Set(["path", "mtime", "ctime", "tags", "position"]);
@@ -26,10 +28,15 @@ function editProblems(p: Panel): string[] {
   return [...editErrors(p, p.edit), ...hidden];
 }
 
-/** The columns a table shows: as typed, a group's key and count, or its rows' first fields and every edited one. */
+/**
+ * The columns a table shows: as typed, a group's key and count (or its `agg` set's columns), or
+ * its rows' first fields and every edited one; a grouped compare panel's before and change come
+ * last, unless the columns typed place them.
+ */
 export function columnsOf(p: Panel, rows: Row[]): string[] {
-  if (p.columns) return p.columns;
-  if (p.group) return [p.group, "count"];
+  const compared = p.compare && p.group && !COMPARED.some((c) => p.columns?.includes(c)) ? COMPARED : [];
+  if (p.columns) return compared.length ? [...p.columns, ...compared] : p.columns;
+  if (p.group) return [p.group, ...(aggColumns(p)?.map((c) => c.name) ?? ["count"]), ...compared];
   const first = Object.keys(rows[0]).filter((k) => !HIDDEN_COLUMNS.has(k)).slice(0, 6);
   return [...first, ...(p.edit ?? []).filter((f) => !first.includes(f))];
 }
@@ -469,6 +476,11 @@ export function rowFields(p: Panel, row: Row): [field: string, type?: string | s
   return fields.map((f) => (edited.includes(f) ? [f, editType(p, f, [row])] : [f]));
 }
 
+/** The fields a table edits in place, each with how it is typed in, for rows chosen together in the side sheet; none for another view. */
+export function editFields(p: Panel, rows: Row[]): [field: string, type: string | string[]][] {
+  return p.view === "table" ? (p.edit ?? []).map((f) => [f, editType(p, f, rows)]) : [];
+}
+
 /**
  * One field of a row in `box`, for the side sheet: the control an edited cell gets when `type` is
  * given and the app isn't shown as it was, writing through the panel's editRow, else the value as
@@ -657,10 +669,13 @@ function drawRows(el: HTMLElement, p: Panel, ctx: PanelCtx, rows: Row[], news: A
 
 export const table: ViewDef = {
   id: "table",
-  keys: [...DATA_KEYS, ...GROUP_KEYS, "columns", "agg", "of", "max", "label", "decimals", "format", "labels", "values", "cells", "layout", "select", "detail", "action", ...ACTION_KEYS, "edit", "alert", "empty"],
+  keys: [...DATA_KEYS, ...GROUP_KEYS, "columns", "agg", "of", "max", "label", "decimals", "format", "labels", "values", "cells", "layout", "select", "detail", "action", ...ACTION_KEYS, "edit", "alert", "empty", "compare"],
   span: 4,
   needsSource: true,
-  validate: (p) => [...groupedTotals(p, p.columns ?? [], "columns"), ...rowActionErrors("table", p), ...editProblems(p), ...formatErrors(p), ...cellProblems(p)],
+  validate: (p) => [
+    ...groupedTotals(p, (p.columns ?? []).filter((c) => !(p.compare && COMPARED.includes(c))), "columns"), ...groupedCompareErrors(p),
+    ...rowActionErrors("table", p), ...editProblems(p), ...formatErrors(p), ...cellProblems(p),
+  ],
   examples: [
     { panel: { view: "table", source: "spending", columns: ["at", "amount", "category"], format: { amount: "$0,0.00", at: "date" } } },
     { panel: { view: "table", source: "spending", format: "0.0.0" }, errors: ['format "0.0.0" isn\'t a number pattern or one of date, time, datetime, relative, until, duration, bytes'] },

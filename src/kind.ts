@@ -21,10 +21,11 @@ export const LINES = ["logged", "planned", "attested", "dismissed"] as const;
 /**
  * Fields Gizmo keeps on a kind's rows, which no form sets: the line the row is on, the id of the
  * row it is paired with, for a row that came from another vault the name its writer gives and
- * the writer itself (its signing key's fingerprint), which says whose row it is, and for a row
- * read from a file and accepted the id the import gave it, which says it came from a file.
+ * the writer itself (its signing key's fingerprint), which says whose row it is, for a row
+ * read from a file and accepted the id the import gave it, which says it came from a file, and
+ * for a planned row how long after it's done the next one is planned (`3 months`).
  */
-export const ROW_FIELDS = ["line", "matched", "by", "writer", "imported"];
+export const ROW_FIELDS = ["line", "matched", "by", "writer", "imported", "again"];
 
 /** The line a kind's row is on: what its `line` says, else logged. */
 export function lineOf(row: Row): string {

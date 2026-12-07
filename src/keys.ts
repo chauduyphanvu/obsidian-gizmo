@@ -6,11 +6,12 @@ import type { Panel } from "./spec.ts";
 /**
  * `names` is one field name or a list of them (several chart series); `json` is text or any set of
  * keys; `format` is text or field → text; `valueMap` is field → (value → text); `alert` is a
- * condition or a `where`-style map; `compute` is name → formula; `textMap` is name → text.
+ * condition or a `where`-style map; `compute` is name → formula; `textMap` is name → text; `agg`
+ * is one aggregate, or column → aggregate and field.
  */
 export type KeyType =
   | "string" | "number" | "strings" | "names" | "stringMap" | "fieldMap" | "where"
-  | "boolean" | "json" | "format" | "valueMap" | "alert" | "compute" | "textMap" | "edit" | "then" | "stack";
+  | "boolean" | "json" | "format" | "valueMap" | "alert" | "compute" | "textMap" | "edit" | "then" | "stack" | "agg";
 
 /** Keys expansion adds to a panel. They have no YAML type, so typing one is an unknown key. */
 export const INTERNAL_KEYS = ["upstream", "schema", "vars", "rowVars", "target", "targetFields", "secrets", "kept", "fieldInfo", "kind"] as const;
@@ -23,7 +24,7 @@ export const KEY_TYPES: Record<PanelKey, KeyType> = {
   view: "string", title: "string", source: "string", headers: "stringMap", pick: "string",
   from: "string", where: "where", sort: "string", limit: "number", group: "string", per: "string",
   x: "string", y: "names",
-  field: "string", agg: "string", label: "string", unit: "string", decimals: "number",
+  field: "string", agg: "agg", label: "string", unit: "string", decimals: "number",
   tab: "string", span: "number", text: "string", item: "string", columns: "strings", max: "number", to: "string",
   minutes: "number", fields: "fieldMap", items: "strings", save: "string", append: "string",
   line: "string", notify: "string",
@@ -46,6 +47,7 @@ const EXPECTED: Partial<Record<KeyType, string>> = {
   fieldMap: "a set of name: type, or a list of field names",
   edit: "a list of fields, or true",
   stack: "true, or a field to split each bar by",
+  agg: "text, or a set of name: agg, e.g. {average: avg value}",
   then: 'a set like {app: "[[Task inbox]]", do: add, fill: {task: "Renew {what}"}}',
 };
 
@@ -85,6 +87,7 @@ function checkType(value: unknown, type: KeyType): boolean {
     case "compute": return isMap(value) && Object.values(value).every(isText);
     case "edit": return value === true || (Array.isArray(value) && value.every(scalar));
     case "stack": return typeof value === "boolean" || typeof value === "string";
+    case "agg": return isText(value) || (isMap(value) && Object.keys(value).length > 0 && Object.values(value).every(isText));
     case "then":
       return isMap(value) && typeof value.app === "string" && isText(value.do)
         && (value.fill === undefined || scalarMap(value.fill)) && Object.keys(value).every((k) => ["app", "do", "fill"].includes(k));
@@ -102,7 +105,9 @@ export function readValue(key: PanelKey, value: unknown): { value: unknown } | {
     case "json":
     case "alert":
       return { value: isText(value) ? String(value) : value };
-    case "format": return { value: isText(value) ? String(value) : textOf(value as Record<string, unknown>) };
+    case "format":
+    case "agg":
+      return { value: isText(value) ? String(value) : textOf(value as Record<string, unknown>) };
     case "textMap": return { value: textOf(value as Record<string, unknown>) };
     case "then": {
       const t = value as Record<string, unknown>;

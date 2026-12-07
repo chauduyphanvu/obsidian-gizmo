@@ -7,42 +7,40 @@ data:
   month:
     source: spend
     where: {at: this month}
+    field: amount
+    agg: sum
   lands:
     source: "[[Spend]]"
     lines: [logged, planned]
     where: {at: this month}
+    field: amount
+    agg: sum
   coming:
     source: "[[Spend]]"
     lines: planned
     where: {at: this month, matched: ""}
+    field: amount
+    agg: sum
 panels:
   - view: number
     title: The month lands at
     source: lands
-    field: amount
-    agg: sum
     label: spent so far, and the bills still to come
     alert: "> $this.limit"
     shortcut: lands
   - view: progress
     title: Against my limit
     source: lands
-    field: amount
-    agg: sum
     max: $this.limit
     format: "$0,0"
   - view: number
     title: Spent so far
     source: month
-    field: amount
-    agg: sum
     compare: previous
     shortcut: spent
   - view: number
     title: Still to come
     source: coming
-    field: amount
-    agg: sum
     label: in bills planned this month
   - view: form
     title: Spent something

@@ -582,6 +582,31 @@ test("a bar with neither select nor detail opens the sheet with the rows behind 
   assert.ok(bars()[0].classList.contains("gz-selected"));
 });
 
+test("a bar of an agg set names each figure in the sheet; a bar compared with the window before gives both, and only this window's rows", async () => {
+  const s = setup({
+    [APP]: { fm: { app: "x", panels: [
+      { view: "bar", title: "Spread", source: "spend", group: "category", agg: { least: "min amount", most: "max amount" }, format: "$0,0.00" },
+      { view: "bar", title: "This week", source: "spend", where: { at: "this week" }, group: "category", y: "amount", agg: "sum", compare: "previous", format: "$0,0.00" },
+    ] } },
+    [DATA]: { fm: { spend: [...structuredClone(WEEKS.spend), { at: "2026-11-11T08:00", amount: 12, category: "food", note: "Tea" }] } },
+  });
+  await settle();
+  const food = (title: string) => [...s.panel(title)!.querySelectorAll(".gz-bar")].find((b) => /^food/.test(b.getAttribute("aria-label") ?? ""))!;
+  click(food("Spread"));
+  await settle();
+  const aside = s.sheet()!;
+  assert.equal(text(aside.querySelector(".gz-sheet-line")), "least $5.00 · most $40.00");
+  assert.equal(text(aside.querySelector(".gz-sheet-rows .gz-explain-how")), "Least is the least amount and most the most amount, over 4 rows.");
+  assert.equal(rowsBehind(aside).length, 4);
+
+  // This week opens Monday Nov 16, against Nov 9 to Wednesday Nov 11 noon, when food was the tea.
+  assert.equal(food("This week").getAttribute("aria-label"), "food: $52.00, before $12.00");
+  click(food("This week"));
+  await settle();
+  assert.equal(text(aside.querySelector(".gz-sheet-line")), "amount $52.00 · before $12.00");
+  assert.deepEqual(adds(aside), ["$40.00", "$7.00", "$5.00"]);
+});
+
 test("a day and a slice open with their rows too; ↓ walks the days, and a slice picked by the pointer walks as its legend entry", async () => {
   const s = setup({
     [APP]: { fm: { app: "x", panels: [

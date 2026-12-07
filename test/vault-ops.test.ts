@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { undoEntry, type UndoIO } from "../src/activity.ts";
+import { CANT_REPEAT } from "../src/sources/tasks.ts";
 import { vaultWrites, type VaultFiles } from "../src/vault-ops.ts";
 
 /** Files in memory, as a folder on disk; `onRead` lets a test edit a file between a read and a write. */
@@ -55,6 +57,38 @@ test("a task is ticked from the text as it is when written; one that moved or ch
   d.log.length = 0;
   assert.equal(await w.setTaskDone("Tasks.md", 1, "Pay", true), true, "already ticked");
   assert.deepEqual(d.log, [], "nothing to write, so nothing written");
+});
+
+test("a repeating task is ticked with its next occurrence above it; one that repeats in a way Gizmo can't follow is refused and nothing is written", async () => {
+  const d = disk({ "Tasks.md": "- [ ] Bins out 🔁 every week 📅 2026-12-01\n- [ ] Call mum 🔁 every weekday\n" });
+  const w = vaultWrites(d.fs, JSON.stringify);
+  assert.equal(await w.setTaskDone("Tasks.md", 0, "Bins out 🔁 every week 📅 2026-12-01", true), true);
+  const [next, ticked, rest] = d.files.get("Tasks.md")!.split("\n");
+  assert.equal(next, "- [ ] Bins out 🔁 every week 📅 2026-12-08");
+  assert.match(ticked, /^- \[x\] Bins out 🔁 every week 📅 2026-12-01 ✅ \d{4}-\d{2}-\d{2}$/);
+  assert.equal(rest, "- [ ] Call mum 🔁 every weekday");
+  d.log.length = 0;
+  await assert.rejects(w.setTaskDone("Tasks.md", 2, "Call mum 🔁 every weekday", true), { message: CANT_REPEAT });
+  assert.deepEqual(d.log, []);
+  assert.equal(await w.setTaskDone("Tasks.md", 1, "Bins out 🔁 every week 📅 2026-12-01", false), true, "Undo of the tick");
+  assert.equal(d.files.get("Tasks.md"), "- [ ] Bins out 🔁 every week 📅 2026-12-01\n- [ ] Call mum 🔁 every weekday\n");
+});
+
+test("Undo of an untick on a repeating task ticks it again without a next occurrence, also one whose rule Gizmo can't follow", async () => {
+  const d = disk({ "Tasks.md": "- [x] Bins out 🔁 every week 📅 2026-12-01\n- [x] Call mum 🔁 every weekday\n" });
+  const w = vaultWrites(d.fs, JSON.stringify);
+  const io: UndoIO = { frontmatter: () => undefined, updateFrontmatter: w.updateFrontmatter, processText: w.processText, trashIf: w.trashIf, setTaskDone: w.setTaskDone };
+  const undo = (line: number, text: string) =>
+    undoEntry({ id: "e", at: 0, app: "Apps/A.md", actor: "you", what: "Tasks", undone: 0, changes: [{ kind: "task", path: "Tasks.md", line, text, done: false }] }, io);
+  assert.equal(await w.setTaskDone("Tasks.md", 0, "Bins out 🔁 every week 📅 2026-12-01", false), true);
+  assert.equal(await w.setTaskDone("Tasks.md", 1, "Call mum 🔁 every weekday", false), true);
+  assert.equal(d.files.get("Tasks.md"), "- [ ] Bins out 🔁 every week 📅 2026-12-01\n- [ ] Call mum 🔁 every weekday\n");
+  assert.deepEqual(await undo(0, "Bins out 🔁 every week 📅 2026-12-01"), { undone: 1, total: 1 });
+  assert.deepEqual(await undo(1, "Call mum 🔁 every weekday"), { undone: 1, total: 1 });
+  const [bins, mum, ...rest] = d.files.get("Tasks.md")!.split("\n");
+  assert.match(bins, /^- \[x\] Bins out 🔁 every week 📅 2026-12-01 ✅ \d{4}-\d{2}-\d{2}$/);
+  assert.match(mum, /^- \[x\] Call mum 🔁 every weekday ✅ \d{4}-\d{2}-\d{2}$/);
+  assert.deepEqual(rest, [""], "no next occurrence added");
 });
 
 test("writes to one note run one after another; the policy note is never written; a note made is never overwritten", async () => {

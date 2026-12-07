@@ -96,6 +96,9 @@ test("a compare panel's where counts only the window it shows, not the one befor
   // The where kept October's rows, for the comparison.
   assert.ok((tracePipeline(p, NOW, SPEND).steps.find((s) => s.step === "where")!.after as unknown[]).length > 0);
   assert.deepEqual(why(keys, SPEND), { chain: "34 rows → where kept 0", lost: ["where {at: this month} kept 0 of 34 rows"] });
+  // A table that sets each group against the window before counts the window it shows, too.
+  const grouped = { view: "table", source: "spend", group: "category", where: { at: "this month" }, compare: "previous" };
+  assert.deepEqual(why(grouped, SPEND), { chain: "34 rows → where kept 0", lost: ["where {at: this month} kept 0 of 34 rows"] });
 });
 
 test("a where in a block the panel reads says it is there", () => {

@@ -63,7 +63,7 @@ export interface AnswerGroups {
 }
 
 function valueKey(a: ValueKeys): string {
-  return `${a.source ?? ""}\0${a.field ?? ""}\0${a.agg ?? ""}\0${stableJson(a.where)}`;
+  return `${a.source ?? ""}\0${a.field ?? ""}\0${typeof a.agg === "string" ? a.agg : ""}\0${stableJson(a.where)}`;
 }
 
 /**

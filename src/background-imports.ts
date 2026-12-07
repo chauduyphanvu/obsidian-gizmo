@@ -1,8 +1,12 @@
 import { storeOf } from "./actions.ts";
 import type { Actor } from "./activity.ts";
 import type { AppEntry, BackgroundEnv } from "./background.ts";
+import type { Row } from "./data.ts";
+import type { Host } from "./datalayer.ts";
 import { textHash } from "./hash.ts";
-import { importable, importedText, runImport, type ImportMap, type Imported } from "./import.ts";
+import { fileRowIds, importable, importedText, runImport, type ImportMap, type Imported } from "./import.ts";
+import { rowIdOf } from "./ledger-store.ts";
+import type { KindSpec } from "./spec.ts";
 import { basename } from "./store.ts";
 
 /**
@@ -25,6 +29,14 @@ export class Imports {
     this.env = env;
     this.granted = host.granted;
     this.say = host.say;
+  }
+
+  /** The folder files that couldn't be read into a kind when last read, the way read with, and why, here where background work runs. */
+  failures(): { kindPath: string; way: string; file: string; error: string }[] {
+    return [...this.failed].map(([key, error]) => {
+      const [kindPath, way, file] = key.split("\n");
+      return { kindPath, way, file, error };
+    });
   }
 
   /** The folders a kind reads files from, as the data layer names their changes. */
@@ -87,4 +99,23 @@ export class Imports {
     this.queue = done.catch(() => undefined);
     return done;
   }
+}
+
+/**
+ * The files in a kind's import folders that hold rows the kind doesn't have (nor had and lost to an
+ * undo): what waits there while the kind isn't allowed to read them.
+ */
+export async function unreadFiles(
+  kind: KindSpec, state: { lists: Map<string, { rows: Row[] }>; gone(list: string, id: string): boolean }, host: Pick<Host, "filesIn" | "readFile">, now: Date,
+): Promise<string[]> {
+  const has = new Set((state.lists.get(kind.name)?.rows ?? []).map(rowIdOf));
+  const known = (id: string) => has.has(id) || state.gone(kind.name, id);
+  const files: string[] = [];
+  for (const map of kind.imports) {
+    for (const path of map.folder === undefined ? [] : (host.filesIn?.(map.folder) ?? []).filter(importable)) {
+      const text = await host.readFile(path).catch(() => "");
+      if (fileRowIds(kind, map, { path, text }, now).some((r) => !known(r.id) && !(r.was && known(r.was)))) files.push(path);
+    }
+  }
+  return files;
 }

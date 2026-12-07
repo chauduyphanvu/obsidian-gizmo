@@ -1,11 +1,11 @@
 import { aheadLines, discard, keep, lookAhead, readAsNow, whatIfNotes, whatIfRows } from "./ahead.ts";
 import { renderAheadCard, type AheadActions, type AheadCard } from "./ahead-card.ts";
 import type { AppEnv, Hosting } from "./app.ts";
-import { editWords, findRenames, renameKey, renderHandEdit, renderRename, renderSyncCopies, type KindToAllow, type SyncCopy } from "./app-cards.ts";
+import { editWords, findRenames, renameKey, renderBreaks, renderHandEdit, renderRename, renderSyncCopies, type KindToAllow, type SyncCopy } from "./app-cards.ts";
 import type { AppWrites } from "./app-writes.ts";
 import type { Row } from "./data.ts";
 import type { AppFiles } from "./datalayer.ts";
-import { fileRowIds, importable } from "./import.ts";
+import { unreadFiles } from "./background-imports.ts";
 import { rowIdOf } from "./ledger-store.ts";
 import { reconcileOf, ruleOf } from "./match.ts";
 import { checklistList } from "./panel.ts";
@@ -54,6 +54,10 @@ export class AppChecks {
   private aheadChecks = 0;
   private aheadTimer: number | undefined;
   private handEditChecks = 0;
+  /** On a kind or component note: the header its card of what an edit broke goes in, the card while it shows, and what it lists. */
+  private breaksHeader: HTMLElement | undefined;
+  private breaksCard: HTMLElement | undefined;
+  private breaksShown = "";
 
   constructor(app: ChecksApp) {
     this.app = app;
@@ -221,18 +225,33 @@ export class AppChecks {
     const fm = this.env.frontmatter(kindPath);
     const kind = !k || k.blocked || !fm ? undefined : readSpec(fm, { now: this.env.now(), notes: this.env.notes, path: kindPath })?.spec?.kind;
     if (!k || !kind) return undefined;
-    const has = new Set((state.lists.get(kind.name)?.rows ?? []).map(rowIdOf));
-    const known = (id: string) => has.has(id) || state.gone(kind.name, id);
-    const files: string[] = [];
-    for (const map of kind.imports) {
-      for (const path of map.folder === undefined ? [] : (this.env.data.host.filesIn?.(map.folder) ?? []).filter(importable)) {
-        const text = await this.env.data.host.readFile(path).catch(() => "");
-        if (fileRowIds(kind, map, { path, text }, this.env.now()).some((r) => !known(r.id) && !(r.was && known(r.was)))) files.push(path);
-      }
-    }
+    const files = await unreadFiles(kind, state, this.env.data.host, this.env.now());
     if (!files.length) return undefined;
     const where = [...new Set(files.map((f) => f.slice(0, f.lastIndexOf("/"))))].join(" and ");
     return files.length === 1 ? `${basename(files[0])} waits in ${where}; allow ${k.name} to read it.` : `${files.length} files wait in ${where}; allow ${k.name} to read them.`;
+  }
+
+  /**
+   * On a note opened on its own, a kind or component note above all: the apps an edit of it gave a
+   * problem they still have, each with Show it. Drawn in `header` as the note is drawn, and again in
+   * it whenever the apps are read again.
+   */
+  drawBreaks(header?: HTMLElement): void {
+    if (header) {
+      this.breaksHeader = header;
+      this.breaksCard = undefined;
+      this.breaksShown = "";
+    }
+    const at = this.breaksHeader;
+    if (!at || at.parentElement !== this.shell) return;
+    const list = this.frozen ? [] : this.env.breaks?.list(this.appPath) ?? [];
+    const shown = JSON.stringify(list);
+    if (shown === this.breaksShown && (this.breaksCard ? this.breaksCard.parentElement === at : !list.length)) return;
+    this.breaksShown = shown;
+    const was = this.breaksCard;
+    this.breaksCard = list.length ? renderBreaks(at, list, (path, problem) => this.env.showProblem?.(path, problem)) : undefined;
+    if (was && this.breaksCard) was.replaceWith(this.breaksCard);
+    else was?.remove();
   }
 
   /** Says so when the data note was edited by hand since the app's log was last written into it, with Import and Discard. */

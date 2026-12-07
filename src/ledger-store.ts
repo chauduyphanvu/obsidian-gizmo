@@ -112,6 +112,8 @@ interface LogFile {
   hash: number;
   bytes: number;
   events: LedgerEvent[];
+  /** Whole lines that aren't events: left out. */
+  bad: number;
   /** The newest event's time (ms); 0 for none. */
   newest: number;
   /** Expected byte size of the next self-triggered modify echo after our own append, consumed once. */
@@ -400,7 +402,8 @@ export class Ledger {
     if (had && end >= had.chars && fnv1a(text, 0x811c9dc5, 0, had.chars) === had.hash) {
       if (end > had.chars) {
         const more = text.slice(had.chars, end);
-        const events = parseLog(more).events;
+        const { events, bad } = parseLog(more);
+        had.bad += bad;
         for (let i = 0; i < events.length; i++) {
           const e = events[i];
           had.events.push(e);
@@ -418,13 +421,13 @@ export class Ledger {
       return;
     }
     const whole = text.slice(0, end);
-    const events = parseLog(whole).events;
+    const { events, bad } = parseLog(whole);
     let newest = 0;
     for (let i = 0; i < events.length; i++) {
       const w = wallOf(events[i]);
       if (w > newest) newest = w;
     }
-    n.files.set(p, { chars: end, hash: fnv1a(whole), bytes: bytesOf(whole), events, newest });
+    n.files.set(p, { chars: end, hash: fnv1a(whole), bytes: bytesOf(whole), events, bad, newest });
     // A file read for the first time only adds events; one that changed otherwise needs a new fold.
     if (had) n.reset = true;
     else for (let i = 0; i < events.length; i++) n.pending.push(events[i]);
@@ -502,6 +505,12 @@ export class Ledger {
     const lists = new NoteLists(version, fm);
     this.noteLists.set(path, lists);
     return lists;
+  }
+
+  /** A data note's log files, each with the lines in it that aren't events (left out) and its newest event's time (ms); every file is read for it. */
+  async logFiles(dataPath: string): Promise<{ path: string; bad: number; newest: number }[]> {
+    const n = await this.refresh(dataPath, true);
+    return [...n.files].map(([path, f]) => ({ path, bad: f.bad, newest: f.newest }));
   }
 
   /** When each of a data note's events was written (ms), every device's: the moments its lists changed. */
@@ -909,7 +918,7 @@ export class Ledger {
     const text = events.map(eventLine).join("");
     await this.io.append(path, text);
     this.onWrite(path);
-    const f = n.files.get(path) ?? { chars: 0, hash: fnv1a(""), bytes: 0, events: [], newest: 0 };
+    const f: LogFile = n.files.get(path) ?? { chars: 0, hash: fnv1a(""), bytes: 0, events: [], bad: 0, newest: 0 };
     f.hash = fnv1a(text, f.hash);
     f.chars += text.length;
     f.bytes += bytesOf(text);

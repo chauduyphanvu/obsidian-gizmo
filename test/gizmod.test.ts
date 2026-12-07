@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { stringify } from "yaml";
-import { ANSWER_MS, AnswerTokens, adminToken, ownHost, plist, runScript, serve } from "../scripts/gizmod/gizmod.ts";
+import { ANSWER_MS, AnswerTokens, adminToken, ownHost, plist, runScript, serve, statusText } from "../scripts/gizmod/gizmod.ts";
 import { gizmodEnv, pushText, secretFromEnv } from "../scripts/gizmod/host.ts";
 import { Background } from "../src/background.ts";
 import { identityText, kindKeys, newIdentity } from "../src/share-crypto.ts";
@@ -233,6 +233,32 @@ test("a caller with no key that runs the shortcut hears one answer, whatever is 
     const mine = await t.ask("POST", "/run/Inbox/add", { auth: LINK_KEY, from: "100.64.0.9", body: { drug: "zzz" } });
     assert.deepEqual([mine.status, mine.body.error], [422, "Inbox: drug must be one of Lisinopril, Metformin"]);
     assert.deepEqual(await t.rows(), []);
+  } finally {
+    await t.s.close();
+  }
+});
+
+test("gizmod's status says, for each alert of every app, why it tells you or doesn't; its command line prints the lines", async () => {
+  const inbox = { ...INBOX, panels: [...INBOX.panels, { view: "number", title: "Many open", source: "todo", agg: "count", alert: ">= 2" }] };
+  const t = await served({}, inbox);
+  try {
+    await t.ask("POST", "/run/Inbox/add", { auth: LINK_KEY, body: { task: "bins" } });
+    const r = await t.ask("GET", "/status", { auth: t.token });
+    assert.equal(r.status, 200);
+    const alerts = r.body.alerts as { app: string; path: string; title: string; lines: string[] }[];
+    assert.deepEqual(alerts.map((a) => [a.app, a.path, a.title]), [["Inbox", "Apps/Inbox.md", "Many open"]]);
+    assert.equal(alerts[0].lines[0], "On when the value is >= 2; it is 1 now, so it is off.");
+    assert.ok(alerts[0].lines.includes("gizmod pushes nothing to your phone: its ntfy topic (GIZMOD_NTFY_URL) isn't set."), alerts[0].lines.join("\n"));
+    // The vault's check, as Obsidian's Check the vault window says it.
+    const vault = r.body.check as { text: string; open?: string }[];
+    assert.match(vault[0].text, /^Background work runs on gizmod \(this device\), last heard from /);
+    assert.deepEqual(vault.slice(1), [{ text: "Everything looks fine." }]);
+    const text = statusText(r.body).split("\n");
+    const at = text.indexOf("Inbox · Many open");
+    assert.ok(at > 0, text.join("\n"));
+    assert.equal(text[at + 1], "  On when the value is >= 2; it is 1 now, so it is off.");
+    const check = text.indexOf("Check the vault");
+    assert.deepEqual(text.slice(check + 1, check + 3), [`  ${vault[0].text}`, "  Everything looks fine."]);
   } finally {
     await t.s.close();
   }

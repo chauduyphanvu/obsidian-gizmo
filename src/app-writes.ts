@@ -7,8 +7,9 @@ import { editErrors, editableSource } from "./edit.ts";
 import { ROW_INDEX } from "./row-marks.ts";
 import { sourceDef } from "./sources/registry.ts";
 import { kindFiles, kindOfPanel } from "./sources/kind.ts";
+import { CANT_REPEAT } from "./sources/tasks.ts";
 import type { Panel } from "./spec.ts";
-import type { RunResult } from "./views/registry.ts";
+import type { RowsChange, RunResult } from "./views/registry.ts";
 import { frontmatterStore, type DataStore, type Edit, type RowRef } from "./datastore.ts";
 import { asField } from "./units.ts";
 import { leftBehind, type Rename } from "./app-cards.ts";
@@ -18,7 +19,8 @@ import { toTime } from "./time.ts";
 import { lineOf } from "./kind.ts";
 import { hasRule, settledBy, type MatchRule } from "./match.ts";
 import { basename, kindName } from "./store.ts";
-import { textOf } from "./text.ts";
+import { listed, textOf } from "./text.ts";
+import { isPlainObject } from "./keys.ts";
 
 /** What a write to a note that was renamed or deleted since it was shown says. */
 const GONE = "That note is gone";
@@ -41,6 +43,15 @@ export interface WriteSite {
    * panel, or the list a checklist ticks), else under the app's header. Only an app open in its own tab says.
    */
   readonly said?: (at: Panel | string | undefined, text: string, entry: string | undefined) => void;
+}
+
+const rowCount = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`;
+
+/** Rows a change left as they were, by why: "2 rows by Sam and 1 row read from a file were left as they are"; nothing when none was. */
+function leftAsIs(left: ReadonlyMap<string, number>): string {
+  if (!left.size) return "";
+  const n = [...left.values()].reduce((a, b) => a + b, 0);
+  return `${listed([...left].map(([why, k]) => `${rowCount(k)} ${why}`))} ${n === 1 ? "was left as it is" : "were left as they are"}`;
 }
 
 /** What bringing rows along with a rename did, as the activity log says it. */
@@ -335,6 +346,40 @@ export class AppWrites {
     }
   }
 
+  /**
+   * Settings: sets properties of the app's own note and entries of its `with:`, in one write kept as
+   * one entry, so one Undo puts back every value it had (and takes out one it didn't have); gives
+   * what to say of it, and the entry. Not written when nothing changed, nor when the note is gone,
+   * which is told.
+   */
+  async setSettings(properties: Record<string, unknown>, given: Record<string, unknown>): Promise<{ written: boolean; text?: string; entry?: string }> {
+    const names = [...Object.keys(properties), ...Object.keys(given)];
+    if (!names.length) return { written: false };
+    const path = this.site.appPath;
+    const changes: Change[] = [];
+    try {
+      const written = await this.env.updateFrontmatter(path, (fm) => {
+        changes.length = 0;
+        const set = (field: string, to: unknown) => {
+          changes.push({ kind: "property", path, field, from: fm[field], to, had: Object.hasOwn(fm, field) });
+          fm[field] = to;
+        };
+        for (const [field, to] of Object.entries(properties)) set(field, to);
+        if (Object.keys(given).length) set("with", { ...(isPlainObject(fm.with) ? fm.with : {}), ...given });
+      });
+      if (!written) {
+        this.env.notify(GONE);
+        return { written };
+      }
+      const [first] = names;
+      const text = names.length === 1 ? `Set ${first} to ${textOf(properties[first] ?? given[first])}` : `Changed ${listed(names)}`;
+      return { written, text, entry: await this.log("Settings", changes) };
+    } catch (e) {
+      this.env.notify(`Couldn't save: ${(e as Error).message}`);
+      return { written: false };
+    }
+  }
+
   /** A kind's logged row moved to a time still to come: its time and its line, in one write and one entry. */
   private async planRow(m: Drawn, store: DataStore, name: string, row: Row, at: unknown, reload: () => void): Promise<void> {
     const index = (row as Record<symbol, unknown>)[ROW_INDEX];
@@ -386,6 +431,85 @@ export class AppWrites {
       this.env.notify(`Couldn't delete: ${(e as Error).message}`);
     }
     return undefined;
+  }
+
+  /**
+   * Several rows a panel shows, changed at once: one field set to one value on each, or each deleted,
+   * in one write kept as one entry, so one Undo puts them all back; said under the panel. A row that
+   * may not be changed (someone else's, one read from a file, one the app's rules refuse) is left as
+   * it is, and counted in what is said. Undefined when nothing was changed, which is told.
+   */
+  async changeRows(m: Drawn, rows: Row[], change: RowsChange, reload: () => void): Promise<{ entry?: string } | undefined> {
+    const del = "delete" in change;
+    if (!rows.length || editableSource(m.p) !== "list" || (!del && editErrors(m.p, [change.set]).length)) return undefined;
+    if (this.readOnly(m.p, del ? "deleted" : "saved")) return undefined;
+    try {
+      const { store, name, own, kind } = this.listOf(m.p);
+      const left = new Map<string, number>();
+      const skip = (why: string) => left.set(why, (left.get(why) ?? 0) + 1);
+      const edits: Edit[] = [];
+      let n = 0;
+      for (const row of rows) {
+        const index = (row as Record<symbol, unknown>)[ROW_INDEX];
+        const ref = { id: rowIdOf(row), index: typeof index === "number" ? index : undefined, shown: row };
+        if (ref.id === undefined && ref.index === undefined) {
+          skip("that can't be changed here");
+          continue;
+        }
+        if (this.theirs(m.p, row)) {
+          skip(`by ${typeof row.by === "string" && row.by ? row.by : "someone"}`);
+          continue;
+        }
+        if (del) {
+          if (kind && (lineOf(row) === "attested" || lineOf(row) === "dismissed")) {
+            skip("read from a file");
+            continue;
+          }
+          edits.push({ op: "delete", list: name, ref });
+          n++;
+          continue;
+        }
+        const { set: field, value } = change;
+        // As for one row: a saved row isn't moved to a time still to come, but a kind's logged or planned row is planned there.
+        const ahead = field === "at" && (toTime(value) ?? -Infinity) > this.env.now().getTime();
+        const plans = ahead && kind && (lineOf(row) === "logged" || lineOf(row) === "planned");
+        if (ahead && !plans && !this.env.ahead) {
+          skip("that can't move to a time still to come");
+          continue;
+        }
+        if (own && refusal(this.site.expect(), name, { ...row, [field]: value }, this.env.now())) {
+          skip("that the app's rules refuse");
+          continue;
+        }
+        edits.push({ op: "set", list: name, ref, field, value }, ...typedAsOf(m.p, row, field, value).map((f): Edit => ({ op: "set", list: name, ref, field: f, value: undefined })));
+        if (plans && lineOf(row) === "logged") edits.push({ op: "set", list: name, ref, field: "line", value: "planned" });
+        n++;
+      }
+      const leftSaid = leftAsIs(left);
+      if (!edits.length) {
+        this.env.notify(leftSaid);
+        return undefined;
+      }
+      const done = await store.batch(edits);
+      if ("refused" in done) {
+        this.env.notify("Those rows changed meanwhile; nothing was changed");
+        reload();
+        return undefined;
+      }
+      const path = store.dataPath;
+      const changes = edits.map((e, i): Change => {
+        const { row, event, index } = done[i];
+        const kept = { ...(event && { event }) };
+        if (e.op === "delete") return { kind: "row-deleted", path, list: name, row, ...(index !== undefined && { index }), ...kept };
+        const set = e as Extract<Edit, { op: "set" }>;
+        return { kind: "row-edited", path, list: name, row, field: set.field, from: set.ref.shown[set.field], to: set.value, ...kept };
+      });
+      const said = del ? `Deleted ${rowCount(n)}` : `Set ${change.set} to ${textOf(change.value)} on ${rowCount(n)}`;
+      return { entry: await this.logSaying(m.p, m.p.title ?? name, changes, leftSaid ? `${said}; ${leftSaid}` : said) };
+    } catch (e) {
+      this.env.notify(`Couldn't ${del ? "delete" : "save"}: ${(e as Error).message}`);
+      return undefined;
+    }
   }
 
   /**
@@ -510,7 +634,15 @@ export class AppWrites {
     const { path, line, text } = row;
     if (typeof path !== "string" || typeof line !== "number" || typeof text !== "string" || typeof done !== "boolean") return;
     if (!this.env.data.inScope(m.p.from ?? "", path)) return;
-    if (await this.env.setTaskDone(path, line, text, done)) {
+    let ticked: boolean;
+    try {
+      ticked = await this.env.setTaskDone(path, line, text, done);
+    } catch (e) {
+      if ((e as Error).message !== CANT_REPEAT) throw e;
+      this.env.notify(CANT_REPEAT);
+      return reload();
+    }
+    if (ticked) {
       void this.logSaying(m.p, m.p.title ?? "tasks", [{ kind: "task", path, line, text, done }]);
       return;
     }
