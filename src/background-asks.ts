@@ -264,11 +264,19 @@ export class Asks {
     const deps = this.env.actionDeps(entry.path, entry.dataPath, "you");
     const store = storeOf(deps);
     const row: Row = change.row;
-    const r = await store.set(change.list, { id: rowIdOf(row), shown: row }, change.field, change.value);
-    if (!("row" in r)) return { ok: false, error: r.refused === "gone" ? "That row is gone" : "That row has changed meanwhile" };
-    const entryId = await deps.log?.(change.what, [{
-      kind: "row-edited", path: store.dataPath, list: change.list, row: r.row, field: change.field, from: row[change.field], to: change.value, ...(r.event && { event: r.event }),
-    }])?.catch(() => undefined);
+    // A planned row with again that happened plans the next one, in the same change, as a row that settles it does.
+    const next = change.field === "line" && change.value === undefined && row.line === "planned" ? plannedAgain(row, row) : undefined;
+    const edits: Edit[] = [
+      { op: "set", list: change.list, ref: { id: rowIdOf(row), shown: row }, field: change.field, value: change.value },
+      ...(next ? [{ op: "add" as const, list: change.list, row: next, id: rowId(`again\n${rowIdOf(row)}`) }] : []),
+    ];
+    const done = await store.batch(edits);
+    if ("refused" in done) return { ok: false, error: done.refused === "gone" ? "That row is gone" : "That row has changed meanwhile" };
+    const [r, added] = done;
+    const entryId = await deps.log?.(change.what, [
+      { kind: "row-edited", path: store.dataPath, list: change.list, row: r.row, field: change.field, from: row[change.field], to: change.value, ...(r.event && { event: r.event }) },
+      ...(added && !added.already ? [{ kind: "row-added" as const, path: store.dataPath, list: change.list, row: added.row, ...(added.event && { event: added.event }), id: rowId(`again\n${rowIdOf(row)}`) }] : []),
+    ])?.catch(() => undefined);
     void this.check(entry);
     return { ok: true, entryId, what: change.what };
   }

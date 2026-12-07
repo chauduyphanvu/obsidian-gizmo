@@ -11,6 +11,7 @@ import type { PanelCtx, SessionAct } from "../src/views/registry.ts";
 import { runningText, sidebarModel } from "../src/sidebar.ts";
 import type { VaultMap } from "../src/map.ts";
 import { fakeBackground, fakeEnv, listsIn, savedAt } from "./support/fakes.ts";
+import { stampOf, toTime } from "../src/time.ts";
 
 // A timer without minutes is a stopwatch: Start saves an open row into the list it saves to, Stop
 // logs the minutes on that row. The session lives in the ledger, not in memory, and nothing counts
@@ -22,6 +23,8 @@ const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((r) =
 const text = (el: Element | null | undefined) => el?.textContent ?? "";
 const click = (el: Element) => el.dispatchEvent(new window.Event("click", { bubbles: true, cancelable: true }));
 const NOW = new Date(2026, 10, 18, 12, 0);
+/** A session's start as Start stamps it, to the second. */
+const startedAt = (local: string) => stampOf(new Date(toTime(local)!), true);
 
 const started: { dispose(): void }[] = [];
 afterEach(() => {
@@ -91,7 +94,7 @@ test("Start saves an open row at the time it started, and Undo takes it back", a
   await settle();
   click(t.button("Practice", "Start")!);
   await settle();
-  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: savedAt("2026-11-18T12:00"), running: true }]);
+  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: startedAt("2026-11-18T12:00"), running: true }]);
   assert.equal(text(t.under("Practice")?.querySelector(".gz-notice-text")), "Started the timer");
   assert.ok(t.button("Practice", "Stop"), "the timer shows its session running");
   click(t.under("Practice")!.querySelector("button.gz-undo")!);
@@ -108,14 +111,28 @@ test("Stop sets the minutes on the open row and takes the mark off, and Undo ope
   t.at(41.6);
   click(t.button("Practice", "Stop")!);
   await settle();
-  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: savedAt("2026-11-18T12:00"), minutes: 42 }]);
+  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: startedAt("2026-11-18T12:00"), minutes: 42 }]);
   assert.equal(text(t.under("Practice")?.querySelector(".gz-notice-text")), "Logged 42 minutes");
   assert.equal(text(t.panel("Total").querySelector(".gz-big")), "42");
   assert.equal(text(t.panel("Practice").querySelector(".gz-clock")), "0:00");
   click(t.under("Practice")!.querySelector("button.gz-undo")!);
   await settle();
-  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: savedAt("2026-11-18T12:00"), running: true }]);
+  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ at: startedAt("2026-11-18T12:00"), running: true }]);
   assert.ok(t.button("Practice", "Stop"), "the session runs again");
+});
+
+test("a session keeps the second it started: its clock starts at 0:00, and Stop counts from then", async () => {
+  const t = open(PRACTICE());
+  await settle();
+  t.at(40 / 60);
+  click(t.button("Practice", "Start")!);
+  await settle();
+  assert.match(String(t.list("practice")[0].at), /^2026-11-18T12:00:40[+-]\d\d:\d\d$/);
+  assert.equal(text(t.panel("Practice").querySelector(".gz-clock")), "0:00");
+  t.at(110 / 60);
+  click(t.button("Practice", "Stop")!);
+  await settle();
+  assert.equal(t.list("practice")[0].minutes, 1, "70 seconds, not the 110 since the start of the minute it began in");
 });
 
 test("a session stopped within a minute logs 1 minute", async () => {
@@ -162,12 +179,12 @@ test("row: may put the minutes in another field with {elapsed}, and two stopwatc
   await settle();
   click(t.button("Piano", "Start")!);
   await settle();
-  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ what: "piano", at: savedAt("2026-11-18T12:00"), running: true }]);
+  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ what: "piano", at: startedAt("2026-11-18T12:00"), running: true }]);
   assert.ok(t.button("Guitar", "Start"), "the other stopwatch's session isn't running");
   t.at(25);
   click(t.button("Piano", "Stop")!);
   await settle();
-  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ what: "piano", at: savedAt("2026-11-18T12:00"), value: 25 }]);
+  assert.deepEqual(t.list("practice").map((r) => ({ ...r })), [{ what: "piano", at: startedAt("2026-11-18T12:00"), value: 25 }]);
 });
 
 test("a session left running more than 12 hours asks whether it still is, with Stop and Discard; Discard deletes it, with Undo", async () => {
@@ -200,12 +217,12 @@ test("a stopwatch saving to a kind asks to change its rows, keeps its session th
   const kindRows = () => (listsIn(t.f.files.get("Kinds/Session data.md")?.fm)?.session ?? []) as Record<string, unknown>[];
   click(t.button("Practice", "Start")!);
   await settle();
-  assert.deepEqual(kindRows().map((r) => ({ ...r })), [{ what: "piano", at: savedAt("2026-11-18T12:00"), running: true }]);
+  assert.deepEqual(kindRows().map((r) => ({ ...r })), [{ what: "piano", at: startedAt("2026-11-18T12:00"), running: true }]);
   assert.equal(t.panel("Sessions").querySelectorAll("tbody tr").length, 0);
   t.at(30);
   click(t.button("Practice", "Stop")!);
   await settle();
-  assert.deepEqual(kindRows().map((r) => ({ ...r })), [{ what: "piano", at: savedAt("2026-11-18T12:00"), minutes: 30 }]);
+  assert.deepEqual(kindRows().map((r) => ({ ...r })), [{ what: "piano", at: startedAt("2026-11-18T12:00"), minutes: 30 }]);
   assert.equal(t.panel("Sessions").querySelectorAll("tbody tr").length, 1);
 });
 

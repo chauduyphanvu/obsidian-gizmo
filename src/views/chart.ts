@@ -651,8 +651,9 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
   function oneSeries(byIndex: Map<number, number>): string {
     const pts = [...byIndex].sort((a, b) => a[0] - b[0]);
     const count = `${pts.length} ${noun(pts.length)}`;
-    // Only the window before has values.
-    if (!pts.length) return count;
+    // A group with a tick for the window before but no bar now is said too, as the chart shows it.
+    const gone: [number, string][] = !times && before ? [...before].filter(([i]) => !byIndex.has(i)).map(([i, b]) => [i, `${xLabel(i)} none (${opts.before!.name} ${fmt(b)})`]) : [];
+    if (!pts.length) return gone.length && gone.length <= NAMED ? gone.sort((a, b) => a[0] - b[0]).map(([, w]) => w).join(", ") : count;
     let lo = pts[0], hi = pts[0];
     for (let i = 1; i < pts.length; i++) {
       const pt = pts[i];
@@ -661,7 +662,7 @@ export function renderChart(parent: HTMLElement, series: Series[], opts: ChartOp
     }
     if (!times) {
       const was = (i: number) => (before?.has(i) ? ` (${opts.before!.name} ${fmt(before.get(i)!)})` : "");
-      if (pts.length <= NAMED) return pts.map(([i, y]) => `${xLabel(i)} ${fmt(y)}${was(i)}`).join(", ");
+      if (pts.length + gone.length <= NAMED) return [...pts.map(([i, y]): [number, string] => [i, `${xLabel(i)} ${fmt(y)}${was(i)}`]), ...gone].sort((a, b) => a[0] - b[0]).map(([, w]) => w).join(", ");
       return `${count}, highest ${xLabel(hi[0])} ${fmt(hi[1])}, lowest ${xLabel(lo[0])} ${fmt(lo[1])}`;
     }
     const [first, last] = [pts[0], pts[pts.length - 1]];

@@ -35,6 +35,8 @@ export interface ShortcutResult {
   shown?: string;
   /** With `quiet`, what the run would have told in a notice (its `notify`, else that it's done), for the caller to tell once. */
   told?: string;
+  /** Refused only as one of several lines (see aloneWhy): alone, it runs. */
+  alone?: true;
 }
 
 /** A shortcut that answers: whether it had a value, or why not. */
@@ -378,7 +380,7 @@ export class Shortcuts {
       // A value it was given can't be used, which no choice in the app answers.
       if (r.waiting === undefined) return fail(`“${entry.name}”'s shortcut “${shortcut}” has a problem: ${r.errors.join("; ")}`);
       if (triggered) return fail(`${entry.name}: “${shortcut}” waits for a choice in the app, so it can't run from ${by(actor)}`);
-      if (batch) return fail(waitsAlone(entry.name));
+      if (batch) return { ...fail(waitsAlone(entry.name)), alone: true };
       openApp(entry.path);
       return { ok: false, error: `“${shortcut}” waits for a choice in ${entry.name}` };
     }
@@ -386,7 +388,7 @@ export class Shortcuts {
     const label = labelOf(p, shortcut);
     step.what = label;
     const alone = batch && aloneWhy(p);
-    if (alone) return fail(alone);
+    if (alone) return { ...fail(alone), alone: true };
     if (answers(p)) {
       if (!dry) return this.answer(entry, ps, p, shortcut, actor, link);
       step.remarks.push(`Answer with the value of “${label}”, changing nothing`);

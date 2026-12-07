@@ -77,6 +77,33 @@ test("accepting a writer whose row settles a planned row with again plans the ne
   assert.deepEqual((await store.rows("chore")).filter((x) => lineOf(x) === "planned").map((x) => [x.at, x.matched]), [[stampOf(new Date(2026, 10, 19, 8, 0)), undefined]]);
 });
 
+test("It happened in Next on a planned row with again plans the next one that long after, in the same change; Dismiss plans none", async () => {
+  const t = fakeBackground({ [KIND]: { fm: CHORE } });
+  await t.bg.start();
+  assert.ok((await t.bg.capture("chore Filter Sam upkeep @2026-11-19 08:00 again 3 months")).ok);
+  assert.ok((await t.bg.capture("chore Oven Alex kitchen @2026-11-19 09:00 again 2 weeks")).ok);
+  t.advance(26 * 3_600_000); // Thu 19th 14:00: both passed with nothing settling them
+  await t.bg.tick();
+  await settle();
+  const ask = (task: string) => t.bg.asks.list().find((a) => a.text.startsWith(task))!;
+  assert.ok(ask("Filter"), t.bg.asks.list().map((a) => a.text).join(" | "));
+  const r = await t.bg.settleAsk(ask("Filter"), "answer");
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.ok((await t.bg.settleAsk(ask("Oven"), "dismiss")).ok);
+  const store = t.env.store!("Kinds/Chore data.md", KIND);
+  const rows = await store.rows("chore");
+  const plan = rows.find((x) => x.task === "Filter" && x.at === stampOf(new Date(2026, 10, 19, 8, 0)))!;
+  const next = rows.find((x) => x !== plan && lineOf(x) === "planned")!;
+  assert.equal(lineOf(plan), "logged", "it happened, so it counts as logged");
+  assert.ok(next, JSON.stringify(rows));
+  assert.deepEqual({ ...next }, { task: "Filter", who: "Sam", area: "upkeep", at: stampOf(new Date(2027, 1, 19, 8, 0)), line: "planned", again: "3 months" });
+  assert.equal(rowIdOf(next), rowId(`again\n${rowIdOf(plan)}`));
+  assert.equal(rows.filter((x) => x.task === "Oven").length, 1, "a planned row set aside plans no next one");
+  const [entry] = await t.activity.list(KIND).then((l) => l.filter((e) => e.id === r.entryId));
+  await undoEntry(entry, t.undoIO);
+  assert.deepEqual((await store.rows("chore")).filter((x) => x.task === "Filter").map((x) => lineOf(x)), ["planned"]);
+});
+
 test("a row logged here that settles a planned row with again plans the next one that long after, in the same change, under an id from the row it follows", async () => {
   const t = fakeBackground({ [KIND]: { fm: CHORE } });
   await t.bg.start();

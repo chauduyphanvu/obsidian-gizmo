@@ -166,6 +166,16 @@ test("in Do…, each of several lines shows whether it's ready; Enter runs the r
   assert.equal(box.input.value, "? spend this month\nwhat if spend 5 food");
   await settle();
   assert.deepEqual(JSON.parse(kept.text!), ["dose A", "dose B", "spend 3 food coffee"], "the lines that ran, newest first");
+  // A line left only because it can't run among others is ready once it's alone: why it stayed isn't kept as its refusal.
+  box.input.value = "spend 4 food tea\njot call the bank";
+  await box.show();
+  assert.equal(await box.submit(), false);
+  assert.equal(box.input.value, "jot call the bank");
+  await box.show();
+  const hint = el.querySelector(".gz-capture-hint")!;
+  assert.equal(hint.classList.contains("gz-error-text"), false, text(hint));
+  assert.doesNotMatch(text(hint), /on its own/);
+  assert.equal(await box.submit(), true, "alone, it runs");
 });
 
 test("in Do…, with nothing typed, ↑ and ↓ bring back the lines run on this device, newest first; typing stops it", async () => {

@@ -421,7 +421,7 @@ export class LineBox {
         if (result?.ok) ran.push(line.trim());
         else if (!result?.partly) left.push(line);
         // A line that can't be read shows why as its preview says it; why one that reads well didn't run is known only from the run.
-        if (result && !result.ok && !result.partly && result.parsed.ok) this.refused.set(line.trim(), result.error ?? "it didn't run");
+        if (result && !result.ok && !result.partly && !result.alone && result.parsed.ok) this.refused.set(line.trim(), result.error ?? "it didn't run");
       }
       if (r.told !== undefined) capturedNotice(this.plugin, sent[0], r.told, r.entryIds);
       if (ran.length) void this.many?.recent.add(ran);

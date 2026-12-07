@@ -280,7 +280,7 @@ test("a grouped compare bar marks each bar's height before with a quiet tick, sa
   // Above the chart, the last group with a bar, not travel's bare name.
   assert.equal(text_(el.querySelector(".gz-readout")), "home · $700");
   const summary = el.querySelector("svg")!.getAttribute("aria-label") ?? "";
-  assert.match(summary, /food \$75 \(before \$60\), home \$700/);
+  assert.match(summary, /food \$75 \(before \$60\), home \$700, travel none \(before \$900\)$/);
   const table_ = [...el.querySelectorAll("table tr")].map((tr) => [...tr.querySelectorAll("th, td")].map(text_));
   assert.deepEqual(table_.slice(1), [["food", "$75", "$60"], ["home", "$700", "–"], ["travel", "–", "$900"]]);
   assert.equal(table_[0].at(-1), "before");

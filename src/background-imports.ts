@@ -62,7 +62,10 @@ export class Imports {
           }
           const sig = `${entry.definition.length}:${textHash(entry.definition)}:${textHash(text)}`;
           if (this.done.get(key) === sig) continue;
-          const r = await this.readText(entry, map, path, text, "import").catch((e: Error) => ({ error: e.message }));
+          const read = await this.readText(entry, map, path, text, "import").catch((e: Error) => ({ error: e.message }));
+          // A file none of whose lines can be read fails as one that can't be parsed does, so it is told and checked.
+          const r = "error" in read || read.added || read.there || read.gone || !read.skipped.length ? read
+            : { error: `no row could be read (${read.skipped[0]}${read.skipped.length > 1 ? ", …" : ""})` };
           if ("error" in r) {
             if (this.failed.get(key) !== r.error) this.say(`${entry.name}: couldn't import ${basename(path)}: ${r.error}`);
             this.failed.set(key, r.error);
@@ -70,7 +73,7 @@ export class Imports {
           }
           this.failed.delete(key);
           this.done.set(key, sig);
-          if (r.added) this.say(importedText(r, entry.name, basename(path)));
+          if (r.added || r.skipped.length) this.say(importedText(r, entry.name, basename(path)));
         }
       }
     });

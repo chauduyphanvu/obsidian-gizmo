@@ -219,11 +219,11 @@ export function stampParts(d: Date): { at: string; date: string; time: string } 
   return { at: `${date}T${time}`, date, time };
 }
 
-/** What a save stamps a row with: the local clock and its offset, `2026-11-19T08:14-08:00`. */
-export function stampOf(d: Date): string {
+/** What a save stamps a row with: the local clock and its offset, `2026-11-19T08:14-08:00`; with `seconds`, `08:14:05`. */
+export function stampOf(d: Date, seconds = false): string {
   const off = -d.getTimezoneOffset();
   const abs = Math.abs(off);
-  return `${stampParts(d).at}${off < 0 ? "-" : "+"}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  return `${stampParts(d).at}${seconds ? `:${pad(d.getSeconds())}` : ""}${off < 0 ? "-" : "+"}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
 // ---- Calendars ----------------------------------------------------------------------------------

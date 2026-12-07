@@ -159,6 +159,28 @@ test("a file that couldn't be imported is no longer reported once it is gone fro
   t.bg.stop();
 });
 
+test("a file in an import folder none of whose lines can be read is told once and reported, not taken in silently", async () => {
+  const t = fakeBackground({ "Kinds/Spend.md": { fm: structuredClone(SPEND) } });
+  t.f.others.set("Inbox/Bank/dates.csv", "Posted Date,Amount,Description\nnot a date,4.50,Tea\nsoon,9,Cake\n");
+  t.f.others.set("Inbox/Bank/good.csv", "Posted Date,Amount,Description\n2026-11-02,4.50,Tea\nsoon,9,Cake\n");
+  await t.bg.start();
+  await settle();
+  const failures = (await t.bg.vaultFacts({ me: "d1mac000", beats: [] })).failures ?? [];
+  assert.deepEqual(failures.map((x) => [x.file, x.error]), [["Inbox/Bank/dates.csv", "no row could be read (row 1: Posted Date isn't a date, …)"]]);
+  assert.deepEqual(t.notices.filter((n) => n.includes("dates.csv")), ["Spend: couldn't import dates.csv: no row could be read (row 1: Posted Date isn't a date, …)"]);
+  // One line read and one not: the row comes in, and the one skipped is told with it.
+  assert.deepEqual(t.notices.filter((n) => n.includes("good.csv")), ["Imported 1 row from good.csv into Spend; 1 row skipped (row 2: Posted Date isn't a date)"]);
+  await t.bg.tick();
+  await settle();
+  assert.equal(t.notices.filter((n) => n.includes("dates.csv")).length, 1, "told once");
+  // Taken out of the folder, it's no longer reported.
+  t.f.others.delete("Inbox/Bank/dates.csv");
+  t.changed("Inbox/Bank/dates.csv");
+  await settle();
+  assert.deepEqual((await t.bg.vaultFacts({ me: "d1mac000", beats: [] })).failures ?? [], []);
+  t.bg.stop();
+});
+
 test("Check the vault is a command; its window lists each item, and Open goes to the note where its fix is", async () => {
   const t = fakeBackground({ [APP]: { fm: CHORES } });
   await t.bg.start();

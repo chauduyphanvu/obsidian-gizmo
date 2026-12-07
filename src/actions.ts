@@ -372,7 +372,8 @@ function failed(deps: ActionDeps, e: unknown): ActionResult {
 export async function startSession(p: Panel, deps: ActionDeps): Promise<ActionResult> {
   const target = p.target as ListTarget;
   const when = deps.now();
-  const stamp = { ...stampParts(when), at: stampOf(when) };
+  // The second too: the clock counts from it, and Stop's minutes, rather than from the minute it began in.
+  const stamp = { ...stampParts(when), at: stampOf(when, true) };
   const waiting = elapsedFields(p);
   const fixed = Object.fromEntries(Object.entries(p.row ?? {}).filter(([f]) => !waiting.includes(f)));
   const typed = asTyped(fillRow(fixed, stamp, { prev: undefined, vars: p.rowVars ?? {}, now: when }), p.targetFields);
